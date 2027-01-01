@@ -20,6 +20,10 @@
 
 import { IWorkingMemory } from './IWorkingMemory';
 import { v4 as uuidv4 } from 'uuid';
+import { createContentSafeConsole } from '../../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('cognitive_memory');
 
 /**
  * Implements the {@link IWorkingMemory} interface using a simple in-memory Map.
@@ -81,7 +85,7 @@ export class InMemoryWorkingMemory implements IWorkingMemory {
    */
   public async initialize(gmiInstanceId: string, _config?: Record<string, any>): Promise<void> {
     if (this.isInitialized && this.gmiInstanceId && this.gmiInstanceId !== gmiInstanceId) {
-      console.warn(`InMemoryWorkingMemory (ID: ${this.id}) is being re-initialized for a different GMI instance (Old: ${this.gmiInstanceId}, New: ${gmiInstanceId}). Clearing existing data.`);
+      console.warn(`InMemoryWorkingMemory (ID: ${this.id}) is being re-initialized for a different GMI instance. Clearing existing data.`);
       this.memory.clear();
     } else if (this.isInitialized) {
       // console.log(`InMemoryWorkingMemory (ID: ${this.id}) for GMI ${gmiInstanceId} re-initialized.`);

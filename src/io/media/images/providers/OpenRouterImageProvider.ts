@@ -10,6 +10,10 @@ import {
   type OpenRouterImageProviderOptions,
 } from '../IImageProvider.js';
 import { ApiKeyPool } from '../../../../core/providers/ApiKeyPool.js';
+import { createContentSafeConsole } from '../../../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('media');
 
 export interface OpenRouterImageProviderConfig {
   apiKey: string;

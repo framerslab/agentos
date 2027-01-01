@@ -122,6 +122,10 @@ import type { VoiceSessionFactory, StartVoiceSession, ManagedVoiceSession } from
 import type { VoiceSession, VoiceSessionConfig } from '../io/voice/types.js';
 import type { VoiceAgent } from '../io/voice-platform/contracts/index.js';
 import { wikiPromptOf } from './runtime/wikiPrompt.js';
+import { createContentSafeConsole } from '../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('agent');
 
 /** Who a memory hook serves: filled by the runtime on every call of `getContext` and `observe`. */
 export interface MemoryHookContext {

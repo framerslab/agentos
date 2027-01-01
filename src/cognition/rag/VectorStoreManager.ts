@@ -37,6 +37,10 @@ import { PineconeVectorStore } from './vector_stores/PineconeVectorStore';
 // import { WeaviateVectorStore } from './vector_stores/WeaviateVectorStore';
 import { GMIError, GMIErrorCode } from '../../core/utils/errors.js';
 import { uuidv4 } from '../../core/utils/uuid';
+import { createContentSafeConsole } from '../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('rag');
 
 /**
  * Internal structure to hold information about a configured RAG Data Source.

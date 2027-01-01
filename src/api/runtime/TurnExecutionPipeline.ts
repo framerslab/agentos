@@ -68,6 +68,10 @@ import {
   turnLearningBeforePreparation,
   type TurnLearningBeforePreparation,
 } from '../../cognition/learning/toolContext.js';
+import { createContentSafeConsole } from '../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('runtime');
 
 /** The conversation metadata key that keeps the explicit users a conversation's compactions summarized. */
 const ROLLING_SUMMARY_CONTRIBUTORS_KEY = 'rollingSummaryContributors';

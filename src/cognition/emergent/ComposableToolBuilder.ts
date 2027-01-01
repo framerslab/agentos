@@ -30,6 +30,10 @@ import type {
   ToolExecutionContext,
   JSONSchemaObject,
 } from '../../core/tools/ITool.js';
+import { createContentSafeConsole } from '../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('emergent');
 
 // ============================================================================
 // INTERNAL TYPES

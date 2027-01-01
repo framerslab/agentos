@@ -19,6 +19,10 @@
 import { IAgentFactory, AgentDependencies, AgentClassConstructor } from './IAgentFactory';
 import { IAgent } from './IAgent';
 import { AgentConfig, AgentType } from './AgentCore'; // AgentConfig and AgentType
+import { createContentSafeConsole } from '../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('agents');
 
 /**
  * Custom error class for issues specific to agent instantiation or configuration

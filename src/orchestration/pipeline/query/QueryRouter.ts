@@ -92,6 +92,10 @@ import type { EmbeddingManager } from '../../../cognition/rag/EmbeddingManager.j
 import type { VectorStoreManager } from '../../../cognition/rag/VectorStoreManager.js';
 import type { AIModelProviderManager } from '../../../core/llm/providers/AIModelProviderManager.js';
 import type { VectorDocument } from '../../../core/vector-store/IVectorStore.js';
+import { createContentSafeConsole } from '../../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('orchestration');
 
 // ============================================================================
 // Configuration

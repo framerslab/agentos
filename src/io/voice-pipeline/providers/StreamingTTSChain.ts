@@ -34,6 +34,10 @@ import { VoicePipelineError, AggregateVoiceError, type HealthErrorClass } from '
 import type { CircuitBreaker } from '../CircuitBreaker.js';
 import type { VoiceMetricsReporter, VoiceMetricEvent } from '../VoiceMetricsReporter.js';
 import { authorizeProviderOpening, freezeProviderPolicy, legacyProviderPolicy, selectPolicyProviders, type ProviderSelectionPolicy } from '../ProviderPolicy.js';
+import { createContentSafeConsole } from '../../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('voice');
 
 /** Existing TTS selection event. */
 export interface TTSProviderSelectedEvent {

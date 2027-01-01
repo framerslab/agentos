@@ -61,6 +61,11 @@ import type {
 import { GMIError, GMIErrorCode, createGMIErrorFromError } from '../../utils/errors.js';
 import { ownValue } from '../../utils/propertyPath.js';
 import { uuidv4 } from '../../utils/uuid.js';
+import { createContentSafeConsole } from '../../logging/contentSafeConsole.js';
+import { gmiIdForLine } from '../../logging/gmiIdForLine.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('tools');
 
 /**
  * @class ToolPermissionManager
@@ -326,7 +331,7 @@ export class ToolPermissionManager implements IToolPermissionManager {
 
     if (!this.subscriptionService) {
       const reason = `Tool '${toolIdOrName}' requires subscription features [${requiredFeatureFlags.map((f) => f.flag).join(', ')}], but ISubscriptionService is not configured. To enable subscription-based access control, inject a subscription service via AgentOSConfig or use @framers/agentos-extensions/auth. Defaulting to ALLOW.`;
-      console.warn(`ToolPermissionManager (ID: ${this.managerId}, User: ${userId}): ${reason}`);
+      console.warn(`ToolPermissionManager (ID: ${this.managerId}): ${reason}`);
       // Default to allowing access when no subscription service configured
       return {
         isAllowed: true,
@@ -340,7 +345,7 @@ export class ToolPermissionManager implements IToolPermissionManager {
         : await this.subscriptionService.getUserSubscription(userId);
 
       if (!userTier) {
-        const reason = `User (ID: ${userId}) does not have an identifiable or active subscription tier. Access to tool '${toolIdOrName}' requiring features [${requiredFeatureFlags.map((f) => f.flag).join(', ')}] is denied.`;
+        const reason = `The user does not have an identifiable or active subscription tier. Access to tool '${toolIdOrName}' requiring features [${requiredFeatureFlags.map((f) => f.flag).join(', ')}] is denied.`;
         return { isAllowed: false, missingFeatures: requiredFeatureFlags, reason };
       }
 
@@ -354,26 +359,23 @@ export class ToolPermissionManager implements IToolPermissionManager {
       }
 
       if (missingFeaturesAccumulator.length > 0) {
-        const reason = `User (ID: ${userId}) lacks required subscription features for tool '${toolIdOrName}': [${missingFeaturesAccumulator.map((f) => `'${f.flag}'`).join(', ')}]. Current tier: '${userTier.name}'.`;
+        const reason = `The user lacks required subscription features for tool '${toolIdOrName}': [${missingFeaturesAccumulator.map((f) => `'${f.flag}'`).join(', ')}]. Current tier: '${userTier.name}'.`;
         return { isAllowed: false, missingFeatures: missingFeaturesAccumulator, reason };
       }
 
       return {
         isAllowed: true,
-        reason: `User (ID: ${userId}) possesses all required subscription features for tool '${toolIdOrName}' via tier '${userTier.name}'.`,
+        reason: `The user possesses all required subscription features for tool '${toolIdOrName}' via tier '${userTier.name}'.`,
       };
     } catch (error: unknown) {
       const wrappedError = createGMIErrorFromError(
         error,
         GMIErrorCode.SUBSCRIPTION_ERROR,
-        { userId, toolIdOrName, serviceCalled: 'ISubscriptionService.getUserSubscriptionTier' },
+        { toolIdOrName, serviceCalled: 'ISubscriptionService.getUserSubscriptionTier' },
         `An error occurred while checking subscription features for tool '${toolIdOrName}'.`,
         this.managerId
       );
-      console.error(
-        `ToolPermissionManager (ID: ${this.managerId}): ${wrappedError.message}`,
-        wrappedError.toJSON()
-      );
+      console.error(`ToolPermissionManager (ID: ${this.managerId}): ${wrappedError.message}`, error);
       throw wrappedError;
     }
   }
@@ -419,7 +421,7 @@ export class ToolPermissionManager implements IToolPermissionManager {
     const permission = this.checkPersonaToolList(personaId, tool);
     if (!permission.isAllowed) return permission;
 
-    const logPreamble = `ToolPermissionManager (ID: ${this.managerId}, GMI: ${gmiId || 'N/A'}, Persona: ${personaId}, User: ${userContext.userId}, Tool: ${tool.name} [ID: ${tool.id}])`;
+    const logPreamble = `ToolPermissionManager (ID: ${this.managerId}, GMI: ${gmiIdForLine(gmiId)}, Persona: ${personaId}, Tool: ${tool.name} [ID: ${tool.id}])`;
 
     if (this.config.strictCapabilityChecking) {
       if (!this.hasRequiredCapabilities(personaCapabilities, tool.requiredCapabilities)) {
@@ -466,7 +468,7 @@ export class ToolPermissionManager implements IToolPermissionManager {
       if (!subscriptionAccessResult.isAllowed) {
         const reason =
           subscriptionAccessResult.reason ||
-          `User (ID: '${userContext.userId}') subscription does not grant access to tool '${tool.name}'.`;
+          `The user's subscription does not grant access to tool '${tool.name}'.`;
         if (this.config.logToolCalls) {
           console.warn(
             `${logPreamble}: User subscription feature check FAILED. ${reason}`,

@@ -45,6 +45,10 @@ import {
 } from './memoryCopies.js';
 import type { Neo4jConnectionManager } from '../neo4j/Neo4jConnectionManager.js';
 import { Neo4jCypherRunner } from '../neo4j/Neo4jCypherRunner.js';
+import { createContentSafeConsole } from '../../../../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('cognitive_memory');
 
 // ============================================================================
 // Constants

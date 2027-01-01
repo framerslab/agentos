@@ -8,6 +8,10 @@
 import type { IStreamClient, StreamClientId } from './IStreamClient';
 import type { AgentOSResponse } from '../../api/types/AgentOSResponse';
 import { uuidv4 } from '../utils/uuid.js';
+import { createContentSafeConsole } from '../logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('streaming');
 
 /**
  * Acts as an IStreamClient to bridge push-based data flow from StreamingManager

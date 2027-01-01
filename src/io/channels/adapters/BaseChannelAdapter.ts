@@ -26,6 +26,10 @@ import type {
   ChannelSendResult,
   MessageContent,
 } from '../types.js';
+import { createContentSafeConsole } from '../../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('channels');
 
 // ============================================================================
 // Retry Configuration

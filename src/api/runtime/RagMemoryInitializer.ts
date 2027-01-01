@@ -46,6 +46,10 @@ import type {
   AgentOSConfig,
   AgentOSMemoryToolsConfig,
 } from './AgentOS';
+import { createContentSafeConsole } from '../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('runtime');
 
 /**
  * Dependencies injected into the initializer at construction time.

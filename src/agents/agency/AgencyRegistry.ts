@@ -134,7 +134,6 @@ export class AgencyRegistry {
     this.logger?.info?.('Created Agency session', {
       agencyId,
       workflowId: args.workflowId,
-      conversationId: args.conversationId,
       memoryEnabled: args.memoryConfig?.enabled ?? false,
     });
     return session;

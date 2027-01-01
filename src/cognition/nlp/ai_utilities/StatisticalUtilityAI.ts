@@ -27,6 +27,10 @@ import { checkValue, type SchemaCheck } from '../../../core/utils/schemaChecks';
 import { detectLanguageTrigram } from './trigram-language-profiles';
 import { targetSchemaChecks } from './targetSchemaChecks';
 import { parseReplyJson } from './replyJson';
+import { createContentSafeConsole } from '../../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('utility_ai');
 
 /**
  * The `natural` library's runtime members.

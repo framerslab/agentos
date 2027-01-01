@@ -49,6 +49,10 @@ import type {
   RemoteUser,
 } from '../types.js';
 import { BaseChannelAdapter } from './BaseChannelAdapter.js';
+import { createContentSafeConsole } from '../../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('channels');
 
 // ============================================================================
 // WebChat Auth Params
@@ -292,7 +296,7 @@ export class WebChatChannelAdapter extends BaseChannelAdapter<WebChatAuthParams>
 
     if (targets.length === 0) {
       throw new Error(
-        `[WebChat] No connected clients for conversation ${conversationId}.`,
+        '[WebChat] No client of this conversation is connected.',
       );
     }
 
@@ -488,7 +492,7 @@ export class WebChatChannelAdapter extends BaseChannelAdapter<WebChatAuthParams>
     this.clients.set(clientId, client);
 
     console.log(
-      `[WebChat] Client ${clientId} connected (${this.clients.size} total, auth: ${client.authenticated ? 'yes' : 'pending'})`,
+      `[WebChat] Client connected (${this.clients.size} total, auth: ${client.authenticated ? 'yes' : 'pending'})`,
     );
 
     // If no auth required, emit connection event immediately
@@ -512,7 +516,7 @@ export class WebChatChannelAdapter extends BaseChannelAdapter<WebChatAuthParams>
     });
 
     ws.on('error', (err: Error) => {
-      console.error(`[WebChat] Client ${clientId} error:`, err.message);
+      console.error('[WebChat] Client error:', err.message);
       this.handleClientDisconnect(client);
     });
 
@@ -639,7 +643,7 @@ export class WebChatChannelAdapter extends BaseChannelAdapter<WebChatAuthParams>
         data: { clientId: client.id, user: client.user },
       });
 
-      console.log(`[WebChat] Client ${client.id} authenticated`);
+      console.log('[WebChat] Client authenticated');
     } else {
       this.safeSend(
         client.ws,
@@ -722,7 +726,7 @@ export class WebChatChannelAdapter extends BaseChannelAdapter<WebChatAuthParams>
     }
 
     console.log(
-      `[WebChat] Client ${client.id} disconnected (${this.clients.size} remaining)`,
+      `[WebChat] Client disconnected (${this.clients.size} remaining)`,
     );
   }
 

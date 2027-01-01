@@ -13,6 +13,10 @@
  */
 import { imagePartType } from '../../io/media/images/blobPart.js';
 import type { AudioInputData, GMITurnInput, VisionInputData } from './IGMI';
+import { createContentSafeConsole } from '../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('gmi');
 
 /** A part of a user message, in the shape the providers take. */
 export type TurnContentPart =

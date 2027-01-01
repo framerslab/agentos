@@ -6,6 +6,10 @@ import type {
 } from './types';
 import { listedErrorFields, safePath } from '../core/logging/events';
 import { moduleLogger } from '../core/logging/loggerFactory';
+import { createContentSafeConsole } from '../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('extensions');
 
 const log = moduleLogger('extensions', 'library');
 

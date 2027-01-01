@@ -211,16 +211,14 @@ describe("a guard's failure is a typed event", () => {
     evaluateInput: async () => { throw Object.assign(new Error(MARKER), { name: 'PrivateWordsError', code: 'PRIVATE_WORDS' }); },
   });
 
-  it('closed: one guardrail.failed line, no console line, no error text', async () => {
+  it('closed: one guardrail.failed line and no other, no error text', async () => {
     const lines = capture();
-    const warned = vi.spyOn(console, 'warn');
     const outcome = await ParallelGuardrailDispatcher.evaluateInput([throwing({ failClosed: true })], input, context);
     expect(outcome.outcome).toBe('block');
     expect(outcome.evaluation?.reasonCode).toBe('GUARDRAIL_ERROR');
-    expect(lines.filter((line) => line.event === 'guardrail.failed')).toEqual([
-      expect.objectContaining({ guardrailId: 'thrower', stage: 'input', posture: 'closed', cause: 'error', type: 'unknown', code: 'unknown' }),
+    expect(lines).toEqual([
+      expect.objectContaining({ event: 'guardrail.failed', guardrailId: 'thrower', stage: 'input', posture: 'closed', cause: 'error', type: 'unknown', code: 'unknown' }),
     ]);
-    expect(warned).not.toHaveBeenCalled();
     expect(JSON.stringify(lines).toLowerCase()).not.toContain('private');
   });
 

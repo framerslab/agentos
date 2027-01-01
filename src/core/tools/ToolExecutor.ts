@@ -23,6 +23,11 @@ import { executeWithinLimit } from './executeWithinLimit.js';
 import { ExtensionRegistry, EXTENSION_KIND_TOOL, ToolDescriptor } from '../../extensions';
 import type { CallerTurnContext } from '../../api/runtime/agencyLaunch/types.js';
 import { listedErrorFields } from '../logging/events.js';
+import { createContentSafeConsole } from '../logging/contentSafeConsole.js';
+import { gmiIdForLine } from '../logging/gmiIdForLine.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('tools');
 
 /**
  * @interface ToolExecutionRequestDetails
@@ -328,13 +333,13 @@ export class ToolExecutor {
     
     if (!toolCallRequest || !toolCallRequest.name || typeof toolCallRequest.name !== 'string') {
         const errorMsg = "Invalid ToolCallRequest provided to ToolExecutor: 'name' is missing or invalid.";
-        console.error(`ToolExecutor: ${errorMsg}`, logToolCalls ? requestDetails : { gmiId, personaId });
+        console.error(`ToolExecutor: ${errorMsg}`, logToolCalls ? requestDetails : { personaId });
         return { success: false, error: errorMsg, details: { receivedRequest: toolCallRequest, code: GMIErrorCode.VALIDATION_ERROR } };
     }
     const toolName = toolCallRequest.name;
     const tool = this.getTool(toolName);
 
-    const logContext = `ToolExecutor (GMI: ${gmiId}, Persona: ${personaId}, Tool: ${toolName}, LLMCallID: ${toolCallRequest.id || 'N/A'})`;
+    const logContext = `ToolExecutor (GMI: ${gmiIdForLine(gmiId)}, Persona: ${personaId}, Tool: ${toolName}, LLMCallID: ${toolCallRequest.id || 'N/A'})`;
 
     if (!tool) {
       const errorMsg = `Tool '${toolName}' not found in ToolExecutor registry. Cannot execute.`;

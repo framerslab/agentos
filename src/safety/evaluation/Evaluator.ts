@@ -19,6 +19,10 @@ import {
   BuiltInScorer,
 } from './IEvaluator';
 import { wordErrorRate } from './wordErrorRate';
+import { createContentSafeConsole } from '../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('evaluation');
 
 // ============================================================================
 // Built-in Scorers

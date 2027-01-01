@@ -29,6 +29,10 @@ import {
   type ReplicateErrors,
   type ReplicatePrediction,
 } from '../../replicatePredictions.js';
+import { createContentSafeConsole } from '../../../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('media');
 
 const predictionErrors: ReplicateErrors = {
   create: (status, text) => new Error(`Replicate image generation failed (${status}): ${text}`),

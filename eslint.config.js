@@ -24,7 +24,9 @@ export default tseslint.config(
       '@typescript-eslint/no-empty-function': 'off',
       '@typescript-eslint/ban-ts-comment': 'off',
       '@typescript-eslint/no-unused-expressions': 'off',
-      'no-console': 'off',
+      // A module writes through a console of its own (createContentSafeConsole), which goes to the logger a host
+      // handed over. The rule reports the global console alone.
+      'no-console': 'error',
       // These three entered js.configs.recommended in ESLint 10. They report
       // at warning level, like no-unused-vars above, until the code they flag
       // is cleaned up in a sweep of its own.
@@ -32,6 +34,12 @@ export default tseslint.config(
       'preserve-caught-error': 'warn',
       'no-unassigned-vars': 'warn',
     },
+  },
+  {
+    // What these print is for a person at a terminal: the approval question, and the address a sign-in opens. The third
+    // is a host's program, which the package check runs.
+    files: ['src/api/hitl.ts', 'src/core/llm/auth/BrowserOAuthFlow.ts', 'src/io/channels/meetings/__tests__/package-consumer.ts'],
+    rules: { 'no-console': 'off' },
   },
   {
     // gray-matter's own engines evaluate a front-matter block marked as

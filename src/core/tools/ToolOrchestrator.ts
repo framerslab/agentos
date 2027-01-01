@@ -74,6 +74,11 @@ import type {
 } from '../../cognition/emergent/ForgeTrace.js';
 import { checkStepPermissions, type StepGate } from '../../cognition/emergent/StepGate.js';
 import type { SelfImprovementToolDeps } from '../../cognition/emergent/EmergentCapabilityEngine.js';
+import { createContentSafeConsole } from '../logging/contentSafeConsole.js';
+import { gmiIdForLine } from '../logging/gmiIdForLine.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('tools');
 
 /**
  * @class ToolOrchestrator
@@ -277,7 +282,7 @@ export class ToolOrchestrator implements IToolOrchestrator {
           const errorMsg = `Failed to register initial tool '${tool.name || tool.id}': ${registrationError.message}`;
           console.error(
             `ToolOrchestrator (ID: ${this.orchestratorId}): ${errorMsg}`,
-            registrationError.details || registrationError
+            registrationError
           );
         }
       }
@@ -836,7 +841,7 @@ export class ToolOrchestrator implements IToolOrchestrator {
     // Check if toolCallRequest and toolCallRequest.name are valid
     if (!toolCallRequest || !toolCallRequest.name || typeof toolCallRequest.name !== 'string') {
       const errorMsg = "Invalid ToolCallRequest: 'name' is missing or not a string.";
-      console.error(`ToolOrchestrator (ID: ${this.orchestratorId}): ${errorMsg}`, this.config.logToolCalls ? { requestDetails } : { gmiId: requestDetails?.gmiId, personaId: requestDetails?.personaId });
+      console.error(`ToolOrchestrator (ID: ${this.orchestratorId}): ${errorMsg}`, this.config.logToolCalls ? { requestDetails } : { personaId: requestDetails?.personaId });
       return {
         toolCallId: toolCallRequest?.id || `invalid-call-${uuidv4()}`,
         toolName: 'unknown',
@@ -861,7 +866,7 @@ export class ToolOrchestrator implements IToolOrchestrator {
       return result;
     };
 
-    const logPrefix = `ToolOrchestrator (ID: ${this.orchestratorId}, GMI: ${gmiId}, Persona: ${personaId}, LLMCallID: ${llmProvidedCallId}, Tool: ${toolName}):`;
+    const logPrefix = `ToolOrchestrator (ID: ${this.orchestratorId}, GMI: ${gmiIdForLine(gmiId)}, Persona: ${personaId}, LLMCallID: ${llmProvidedCallId}, Tool: ${toolName}):`;
     /** The refusal of a call whose stop came before it was delegated (its turn stopped, or its time ran out): nothing ran. */
     const stopped = (): ToolCallResult => {
       const errorMsg = `step_aborted: the call to '${toolName}' was stopped before it ran (its turn stopped or its time ran out); nothing ran.`;
@@ -1392,7 +1397,7 @@ export class ToolOrchestrator implements IToolOrchestrator {
         }),
       );
       console.log(
-        `ToolOrchestrator (ID: ${this.orchestratorId}): Cleaned up emergent session "${sessionId}".`
+        `ToolOrchestrator (ID: ${this.orchestratorId}): Cleaned up an emergent session.`
       );
     }
   }

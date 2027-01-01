@@ -13,7 +13,6 @@
  * @module @framers/agentos/channels/ChannelRouter
  */
 
-import { createHash } from 'node:crypto';
 import type { IChannelAdapter } from './IChannelAdapter.js';
 import { evaluateGroupPolicy } from './group-policy.js';
 import type {
@@ -25,6 +24,11 @@ import type {
   ChannelSession,
   MessageContent,
 } from './types.js';
+import { withoutPeople } from './withoutPeople.js';
+import { createContentSafeConsole } from '../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('channels');
 
 // ============================================================================
 // Handler Types
@@ -266,9 +270,9 @@ export class ChannelRouter {
         );
         results.push(result);
       } catch (err) {
+        const reason = err instanceof Error ? err.message : typeof err === 'string' ? err : 'the channel gave no message';
         console.error(
-          `[ChannelRouter] Broadcast to ${binding.platform}:${binding.channelId} failed:`,
-          err,
+          `[ChannelRouter] Broadcast failed platform=${binding.platform} binding=${binding.bindingId}: ${withoutPeople(reason)}`,
         );
       }
     }
@@ -421,7 +425,7 @@ export class ChannelRouter {
           await Promise.resolve(handler(message, binding, session));
         } catch (err) {
           console.error(
-            `[ChannelRouter] Handler error for ${message.platform}:${createHash('sha256').update(message.conversationId).digest('hex').slice(0, 8)}:`,
+            `[ChannelRouter] Handler error for ${message.platform}:`,
             err instanceof Error
               ? { name: err.name, message: err.message }
               : { name: 'Error', message: 'Inbound message handler failed.' },

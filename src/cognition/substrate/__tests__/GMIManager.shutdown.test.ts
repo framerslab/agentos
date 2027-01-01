@@ -353,9 +353,8 @@ describe('GMIManager.shutdown', () => {
         .map(([message]) => String(message))
         .filter((message) => message.includes('did not finish shutting down'));
       expect(warnings).toHaveLength(3);
-      for (const sessionId of ['session-1', 'session-2', 'session-3']) {
-        expect(warnings.filter((message) => message.includes(`session ${sessionId}`))).toHaveLength(1);
-      }
+      expect(new Set(warnings).size).toBe(3);
+      for (const warning of warnings) expect(warning).not.toMatch(/session-\d/);
       expect(manager.activeGMIs.size).toBe(0);
       expect(manager.gmiSessionMap.size).toBe(0);
     } finally {

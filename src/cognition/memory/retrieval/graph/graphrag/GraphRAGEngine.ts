@@ -19,6 +19,10 @@ import { bracedText } from '../../../../../safety/validation/jsonText.js';
 import { v4 as uuidv4 } from 'uuid';
 import type { StorageAdapter } from '@framers/sql-storage-adapter';
 import { contentSafeConsole } from '../../../../../core/logging/contentSafeConsole.js';
+import { createContentSafeConsole } from '../../../../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('cognitive_memory');
 
 /**
  * Lightweight zero-dependency undirected graph fallback used when optional

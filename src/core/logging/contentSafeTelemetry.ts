@@ -15,6 +15,9 @@ export const CONTENT_SAFE_COMPONENTS = Object.freeze([
   'ollama_provider', 'openai_provider', 'openrouter_provider', 'requesty_provider', 'together_provider',
   'xai_provider', 'venice_provider', 'bf16_provider', 'cache_leak_detector', 'listen_session', 'reconnecting_stt', 'streaming_stt_chain', 'livekit_transport',
   'gmi_launch_tool', 'agentos_server', 'language_service', 'cognitive_memory', 'guardrails', 'action_governance', 'agency',
+  // An area of the library whose modules share one word.
+  'agent', 'agents', 'channels', 'config', 'conversation', 'discovery', 'emergent', 'evaluation', 'extensions', 'gmi', 'learning', 'media',
+  'orchestration', 'personas', 'prompt_engine', 'provenance', 'rag', 'runtime', 'skills', 'storage', 'streaming', 'tools', 'utility_ai', 'voice',
 ] as const);
 /** Closed source module vocabulary available to host budget declarations. */
 export type ContentSafeLogComponent = (typeof CONTENT_SAFE_COMPONENTS)[number];

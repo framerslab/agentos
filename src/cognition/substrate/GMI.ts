@@ -106,6 +106,11 @@ import { moduleLogger } from '../../core/logging/loggerFactory';
 import { errorFields } from '../../core/logging/events.js';
 import { memoryLog } from '../memory/log.js';
 import { SOUL_TURN_NOTHING, type SoulTurnAnswer, type SoulTurnMemory } from './soulTurnMemory';
+import { createContentSafeConsole } from '../../core/logging/contentSafeConsole.js';
+import { gmiIdForLine } from '../../core/logging/gmiIdForLine.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('gmi');
 
 const DEFAULT_MAX_CONVERSATION_HISTORY_TURNS = 20;
 const DEFAULT_SELF_REFLECTION_INTERVAL_TURNS = 5;
@@ -750,7 +755,7 @@ export class GMI implements IGMI {
    */
   public async initialize(persona: IPersonaDefinition, config: GMIBaseConfig): Promise<void> {
     if (this.isInitialized && this.state !== GMIPrimeState.ERRORED) {
-      console.warn(`GMI (ID: ${this.gmiId}) already initialized (state: ${this.state}). Re-initializing parts.`);
+      console.warn(`GMI (ID: ${gmiIdForLine(this.gmiId)}) already initialized (state: ${this.state}). Re-initializing parts.`);
       // Selective re-initialization logic can be more granular if needed
       this.reasoningTrace = { gmiId: this.gmiId, personaId: '', entries: [] };
       this.conversationHistoryManager.clear();
@@ -902,7 +907,7 @@ export class GMI implements IGMI {
     this.isInitialized = true; // Set after all essential initializations
     this.state = GMIPrimeState.READY;
     this.addTraceEntry(ReasoningEntryType.LIFECYCLE, 'GMI Initialization complete. State: READY.');
-    console.log(`GMI (ID: ${this.gmiId}, Persona: ${this.activePersona.id}) initialized successfully.`);
+    console.log(`GMI (ID: ${gmiIdForLine(this.gmiId)}, Persona: ${this.activePersona.id}) initialized successfully.`);
   }
 
   /**
@@ -4322,7 +4327,7 @@ export class GMI implements IGMI {
           // without the method, goes in as it is.
           const reason = summaryError?.message ?? String(summaryError);
           this.addTraceEntry(ReasoningEntryType.WARNING, "Turn summary failed; ingesting the turn as it is.", { method: summarizationOptions.method, error: reason });
-          console.warn(`GMI (ID: ${this.gmiId}): Turn summary failed (${reason}); ingesting the turn as it is.`);
+          console.warn(`GMI (ID: ${gmiIdForLine(this.gmiId)}): Turn summary failed (${reason}); ingesting the turn as it is.`);
         }
       }
       
@@ -4353,7 +4358,7 @@ export class GMI implements IGMI {
 
       const gmiError = createGMIErrorFromError(error, GMIErrorCode.RAG_INGESTION_FAILED, undefined, "Error during post-turn RAG ingestion.");
       this.addTraceEntry(ReasoningEntryType.ERROR, gmiError.message, gmiError.toPlainObject());
-      console.error(`GMI (ID: ${this.gmiId}): RAG Ingestion Error - ${gmiError.message}`, gmiError.details);
+      console.error(`GMI (ID: ${gmiIdForLine(this.gmiId)}): RAG Ingestion Error - ${gmiError.message}`, error);
     }
   }
 
@@ -4593,7 +4598,7 @@ export class GMI implements IGMI {
   /** The work of {@link GMI.shutdown}, run by one call at a time. */
   private async shutDownOnce(): Promise<void> {
     if (this.state === GMIPrimeState.SHUTDOWN || (this.state === GMIPrimeState.IDLE && !this.isInitialized)) {
-      console.log(`GMI (ID: ${this.gmiId}) already shut down or was never fully initialized.`);
+      console.log(`GMI (ID: ${gmiIdForLine(this.gmiId)}) already shut down or was never fully initialized.`);
       this.state = GMIPrimeState.SHUTDOWN; return;
     }
     this.state = GMIPrimeState.SHUTTING_DOWN;
@@ -4618,12 +4623,12 @@ export class GMI implements IGMI {
     } catch (error: any) {
         const shutdownError = createGMIErrorFromError(error, GMIErrorCode.INTERNAL_SERVER_ERROR, undefined, "Error during GMI component shutdown.");
         this.addTraceEntry(ReasoningEntryType.ERROR, shutdownError.message, shutdownError.toPlainObject());
-        console.error(`GMI (ID: ${this.gmiId}): Error during component shutdown:`, shutdownError);
+        console.error(`GMI (ID: ${gmiIdForLine(this.gmiId)}): Error during component shutdown:`, shutdownError);
     } finally {
       this.state = GMIPrimeState.SHUTDOWN;
       this.isInitialized = false; // Mark as not initialized
       this.addTraceEntry(ReasoningEntryType.LIFECYCLE, "GMI shutdown complete.");
-      console.log(`GMI (ID: ${this.gmiId}) shut down.`);
+      console.log(`GMI (ID: ${gmiIdForLine(this.gmiId)}) shut down.`);
     }
   }
 
@@ -4640,6 +4645,6 @@ export class GMI implements IGMI {
     if (await settlesWithin(Promise.all(turns.map((turn) => turn.ended)), bound)) return;
     const message = `${this.runningTurns.size} turn(s) still running after ${bound} ms; closing the memories anyway.`;
     this.addTraceEntry(ReasoningEntryType.WARNING, message);
-    console.warn(`GMI (ID: ${this.gmiId}): ${message}`);
+    console.warn(`GMI (ID: ${gmiIdForLine(this.gmiId)}): ${message}`);
   }
 }

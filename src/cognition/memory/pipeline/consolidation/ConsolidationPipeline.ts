@@ -23,6 +23,10 @@ import { traceOwnerOf } from '../../retrieval/store/tracePersistence.js';
 import { CONVERSATION_SCOPE } from '../../retrieval/store/conversationScopeKey.js';
 import { AsyncFactSupersession } from '../../retrieval/fact-supersession/AsyncFactSupersession.js';
 import { uuid } from '../../core/util/crossPlatformCrypto.js';
+import { createContentSafeConsole } from '../../../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('cognitive_memory');
 
 function truncateProvenanceValue(text: string): string {
   let collapsed = '';

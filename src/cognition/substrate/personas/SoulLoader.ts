@@ -68,6 +68,10 @@ import type { WikiPage } from '../memory/wiki/types.js';
 import type { IPersonaDefinition } from './IPersonaDefinition.js';
 import { normalizeHexacoTraits } from './hexaco.js';
 import { stableIdOfName } from './stableId.js';
+import { createContentSafeConsole } from '../../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('personas');
 
 /**
  * Result of loading a soul workspace. The `personaDefinition` is suitable for

@@ -14,6 +14,10 @@ import {
   type FaceEmbedding,
   type IFaceEmbeddingService,
 } from './IFaceEmbeddingService.js';
+import { createContentSafeConsole } from '../../../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('media');
 
 // ---------------------------------------------------------------------------
 // Configuration

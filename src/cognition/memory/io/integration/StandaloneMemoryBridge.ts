@@ -37,6 +37,10 @@ import { uuid } from '../../core/util/crossPlatformCrypto.js';
 import type { TraceSnapshot } from '../../retrieval/store/tracePersistence.js';
 import { taggedScopeId } from '../../../learning/scopes.js';
 import type { TurnScopes } from '../../../learning/types.js';
+import { createContentSafeConsole } from '../../../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('cognitive_memory');
 
 type RuntimeStandaloneMemory = Pick<Memory, 'remember' | 'forget'> &
   Partial<Pick<Memory, 'close'>>;

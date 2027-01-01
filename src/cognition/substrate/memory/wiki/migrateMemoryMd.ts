@@ -15,6 +15,10 @@ import {
 import { MIGRATED_START_MARKER, MIGRATED_END_MARKER } from './wikiCatalogText.js';
 
 export { MIGRATED_START_MARKER, MIGRATED_END_MARKER, migratedBlockOf, withoutMigratedEndMarker, withMigratedText } from './wikiCatalogText.js';
+import { createContentSafeConsole } from '../../../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('cognitive_memory');
 
 /**
  * What {@link MIGRATED_END_MARKER} becomes where `MEMORY.md` itself holds it, so the copied text cannot close its own

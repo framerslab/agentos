@@ -8,6 +8,10 @@
 
 import { createHash, randomUUID } from 'node:crypto';
 import type { IStorageAdapter } from './EmergentToolRegistry.js';
+import { createContentSafeConsole } from '../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('emergent');
 
 /** How a capability call ended. A row with no outcome is unknown. */
 export type EffectOutcome = 'ok' | 'error' | 'aborted' | 'timed_out' | 'refused';

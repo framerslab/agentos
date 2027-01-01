@@ -2,6 +2,10 @@
 /// <reference lib="dom" />
 
 import { EventEmitter } from 'events';
+import { createContentSafeConsole } from '../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('voice');
 
 /**
  * @fileoverview Environmental noise calibration and adaptation system for Web Browsers.

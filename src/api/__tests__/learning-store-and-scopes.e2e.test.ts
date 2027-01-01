@@ -5351,7 +5351,7 @@ describe("a learner's trait row and its ledger, on gmi(), the full runtime and a
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const doesNotVerify = (reason: string) =>
       warn.mock.calls.some((call) =>
-        String(call[0]).includes(`the learning record of learner 'ana' of agent 'tutor' in namespace '' does not verify (${reason})`),
+        String(call[0]).includes(`a learner's record of agent 'tutor' in namespace '' does not verify (${reason})`),
       );
 
     // The trait row edited inside its band: the edited 0.6 would render extraversion moderate.

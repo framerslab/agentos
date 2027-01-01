@@ -53,6 +53,10 @@ import {
   STATE_ORDER,
   TERMINAL_CALL_STATES,
 } from './types.js';
+import { createContentSafeConsole } from '../../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('channels');
 
 /** The event kinds that end a call. */
 const ENDING_EVENT_KINDS: ReadonlySet<NormalizedCallEvent['kind']> = new Set<NormalizedCallEvent['kind']>([

@@ -43,6 +43,10 @@ import type {
 } from '../types.js';
 import { headerValue, type WebhookRequest } from '../webhookSignatures.js';
 import { BaseChannelAdapter } from './BaseChannelAdapter.js';
+import { createContentSafeConsole } from '../../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('channels');
 
 /** The account that signs for a Chat app that is not a Workspace add-on, and where its certificates are. */
 const CHAT_ACCOUNT = 'chat@system.gserviceaccount.com';

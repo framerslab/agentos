@@ -42,6 +42,10 @@ import {
 } from '../HealthyProvider.js';
 import { VoicePipelineError } from '../VoicePipelineError.js';
 import { spokenMatch, type SpokenMatch } from '../spokenMatch.js';
+import { createContentSafeConsole } from '../../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('voice');
 
 async function defaultOpenAIProbe(apiKey: string, inspectFailure: boolean) {
   const start = Date.now();

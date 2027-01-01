@@ -89,6 +89,10 @@ import {
 import { VoicePipelineError } from '../VoicePipelineError.js';
 import { drawSpeechKey, readUpgradeRefusal, SpeechRequestError } from './speechKeyPool.js';
 import { probeElevenLabsKey, type ElevenLabsHealthProbeResult } from './elevenLabsHealthProbe.js';
+import { createContentSafeConsole } from '../../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('voice');
 
 /** How long a socket has to open before the open is given up. */
 const CONNECT_TIMEOUT_MS = 8_000;

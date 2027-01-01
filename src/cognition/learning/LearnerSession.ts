@@ -53,6 +53,10 @@ import type {
   TurnScopes,
 } from './types.js';
 import { sessionChainKey, userChainKey, type WriteChains } from './writeChains.js';
+import { createContentSafeConsole } from '../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('learning');
 
 /** What a learner session reads from the layer that made it. */
 export interface LearnerSessionHost {
@@ -152,7 +156,7 @@ function traceIdsOf(after: SessionSelfChange['after'] | undefined): string[] {
 /** Where what a write wrote lies: its brain and its traces, as far as the session knows them. */
 function placeOf(touched: Touched): string {
   const traces = touched.traceIds?.length ? ` (traces ${touched.traceIds.join(', ')})` : '';
-  return touched.brainId ? `brain ${touched.brainId}${traces}` : `the memory store it was written to${traces}`;
+  return `${touched.brainId ? 'its Brain' : 'the memory store it was written to'}${traces}`;
 }
 
 export class LearnerSession implements ILearnerSession {
@@ -472,7 +476,7 @@ export class LearnerSession implements ILearnerSession {
     if (this.traits.status !== 'unavailable') this.host.noteChain(key, this.traits.status === 'broken');
     if (this.traits.status === 'broken') {
       console.warn(
-        `[agentos] learning: the learning record of learner '${key.userId}' of agent '${key.agentKey}' in namespace '${key.namespace}' does not verify (${this.traits.reason}); the persona's authored traits render until an operator calls operatorSet.`,
+        `[agentos] learning: a learner's record of agent '${key.agentKey}' in namespace '${key.namespace}' does not verify (${this.traits.reason}); the persona's authored traits render until an operator calls operatorSet.`,
       );
     }
   }

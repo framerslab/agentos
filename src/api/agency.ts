@@ -122,6 +122,10 @@ import {
   type AgencyProvenanceTrail,
 } from './agency-provenance.js';
 import type { RawData, WebSocket } from 'ws';
+import { createContentSafeConsole } from '../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('agency');
 
 /** The agency's own lines, to the host's logger factory whenever the host set it. */
 const agencyLogger = lazyLogger('agency');

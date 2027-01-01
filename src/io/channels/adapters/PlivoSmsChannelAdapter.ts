@@ -53,6 +53,10 @@ import type {
 import { headerValue } from '../webhookSignatures.js';
 import { BaseChannelAdapter } from './BaseChannelAdapter.js';
 import type { RetryConfig } from './BaseChannelAdapter.js';
+import { createContentSafeConsole } from '../../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('channels');
 
 // ============================================================================
 // PlivoSmsChannelAdapter
@@ -153,7 +157,7 @@ export class PlivoSmsChannelAdapter extends BaseChannelAdapter<PlivoSmsAuthParam
           phoneNumber: this.phoneNumber,
           accountName: data.name,
         };
-        console.log(`[Plivo SMS] Connected (${data.name ?? this.authId}, ${this.phoneNumber})`);
+        console.log(`[Plivo SMS] Connected${data.name ? ` (${data.name})` : ''}`);
         return;
       }
       if (resp.status === 401 || resp.status === 403) {
@@ -167,7 +171,7 @@ export class PlivoSmsChannelAdapter extends BaseChannelAdapter<PlivoSmsAuthParam
       console.warn(`[Plivo SMS] Account verification failed: ${err}`);
     }
     this.platformInfo = { provider: 'plivo', authId: this.authId, phoneNumber: this.phoneNumber };
-    console.log(`[Plivo SMS] Connected (${this.phoneNumber})`);
+    console.log('[Plivo SMS] Connected');
   }
 
   protected async doSendMessage(

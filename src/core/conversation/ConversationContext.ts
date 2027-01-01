@@ -15,6 +15,10 @@ import { toolRoundBounds, type ToolRoundBounds } from './toolRounds';
 import { IUtilityAI, SummarizationOptions } from '../../cognition/nlp/ai_utilities/IUtilityAI';
 import { uuidv4 } from '../utils/uuid.js';
 import { GMIError, GMIErrorCode } from '../utils/errors.js'; // Corrected path
+import { createContentSafeConsole } from '../logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('conversation');
 
 // Constants for summarization logic
 const DEFAULT_MAX_HISTORY_MESSAGES = 100;
@@ -345,7 +349,7 @@ export class ConversationContext {
     this.sessionMetadata['_lastAccessed'] = this.createdAt; // Initialize last accessed time
 
     if (this.config.enableAutomaticSummarization && !this.utilityAI) {
-      console.warn(`ConversationContext (ID: ${this.sessionId}): Automatic summarization is enabled, but no IUtilityAI service was provided. Summarization will be disabled for this context.`);
+      console.warn(`ConversationContext: Automatic summarization is enabled, but no IUtilityAI service was provided. Summarization will be disabled for this context.`);
       // Update the effective configuration for this instance
       (this.config as { -readonly [K in keyof Required<ConversationContextConfig>]: Required<ConversationContextConfig>[K] }).enableAutomaticSummarization = false;
     }
@@ -367,7 +371,7 @@ export class ConversationContext {
 
     // Asynchronously manage history length to avoid blocking the addMessage call.
     this.manageHistoryLength().catch(error => {
-      console.error(`ConversationContext (ID: ${this.sessionId}): Error during background history management after adding message:`, error);
+      console.error(`ConversationContext: Error during background history management after adding message:`, error);
       // Fallback to simple truncation if manageHistoryLength fails critically
       if (this.messages.length > this.config.maxHistoryLengthMessages) {
         this.truncateHistorySimple(this.config.maxHistoryLengthMessages);
@@ -537,7 +541,7 @@ export class ConversationContext {
       this.sessionMetadata = newMetadata;
     }
     this.sessionMetadata['_lastAccessed'] = Date.now();
-    console.log(`ConversationContext (ID: ${this.sessionId}): History cleared with options. New message count: ${this.messages.length}. Metadata kept: ${keepMetadata}.`);
+    console.log(`ConversationContext: History cleared with options. New message count: ${this.messages.length}. Metadata kept: ${keepMetadata}.`);
   }
 
   /**
@@ -654,21 +658,21 @@ export class ConversationContext {
 
           // A history cleared while the summary was made no longer holds the messages it summarizes.
           if (this.messages !== messages) {
-            console.log(`ConversationContext (ID: ${this.sessionId}): Summary of ${messagesToSummarize.length} messages dropped: the history was cleared while it was made.`);
+            console.log(`ConversationContext: Summary of ${messagesToSummarize.length} messages dropped: the history was cleared while it was made.`);
             return;
           }
           // A result recorded meanwhile for a call in the chunk, after other messages, ends the call's round past the
           // chunk: the summary would leave the result without its call. It is dropped, and the pass the result
           // started, which found this one making the summary, runs once the lock is released.
           if (toolRoundBounds(messages).end[chunkEndIndex - 1] >= chunkEndIndex) {
-            console.log(`ConversationContext (ID: ${this.sessionId}): Summary of ${messagesToSummarize.length} messages dropped: a tool result recorded while it was made answers a call in its chunk.`);
+            console.log(`ConversationContext: Summary of ${messagesToSummarize.length} messages dropped: a tool result recorded while it was made answers a call in its chunk.`);
             return;
           }
           // A message of the chunk rewritten meanwhile (an output guardrail rewrites a stored reply) is no longer what
           // the summary read, and a summary of what it held could keep what the rewrite removed. The summary is
           // dropped, and a pass of its own makes it again from the message as it is once the lock is released.
           if (messagesToSummarize.some((m, index) => m.content !== summarizedContents[index])) {
-            console.log(`ConversationContext (ID: ${this.sessionId}): Summary of ${messagesToSummarize.length} messages dropped: a message of its chunk was rewritten while it was made, so it is made again.`);
+            console.log(`ConversationContext: Summary of ${messagesToSummarize.length} messages dropped: a message of its chunk was rewritten while it was made, so it is made again.`);
             this.deferredHistoryPasses += 1;
             return;
           }
@@ -691,7 +695,7 @@ export class ConversationContext {
           // The summary takes the chunk's place. While it was made the history could only grow, so the messages after
           // the chunk, with any recorded meanwhile, stay as they are.
           this.messages = [...messages.slice(0, middleSectionStartIndex), summaryMessage, ...messages.slice(chunkEndIndex)];
-          console.log(`ConversationContext (ID: ${this.sessionId}): History summarized. New length: ${this.messages.length}.`);
+          console.log(`ConversationContext: History summarized. New length: ${this.messages.length}.`);
 
           if (this.messages.length > this.config.maxHistoryLengthMessages) {
             // The messages between the summary and the kept tail, the ones recorded meanwhile counted in. Too few for
@@ -707,7 +711,7 @@ export class ConversationContext {
           this.truncateHistorySimple(this.config.maxHistoryLengthMessages);
         }
       } catch (error: any) {
-        console.error(`ConversationContext (ID: ${this.sessionId}): Summarization failed: ${error.message}. Falling back to simple truncation.`, error);
+        console.error(`ConversationContext: Summarization failed: ${error.message}. Falling back to simple truncation.`, error);
         this.truncateHistorySimple(this.config.maxHistoryLengthMessages);
       } finally {
         this.isSummarizing = false;
@@ -798,7 +802,7 @@ export class ConversationContext {
       this.messages = keptByTrim(this.messages, cuts);
     }
 
-    console.log(`ConversationContext (ID: ${this.sessionId}): History truncated simply. New length: ${this.messages.length}. Target: ${targetMessageCount}.`);
+    console.log(`ConversationContext: History truncated simply. New length: ${this.messages.length}. Target: ${targetMessageCount}.`);
   }
 
   /**
@@ -849,7 +853,7 @@ export class ConversationContext {
     if (utilityAIProvider && jsonData.config.utilityAIServiceId) {
         utilityAIInstance = utilityAIProvider(jsonData.config.utilityAIServiceId);
     } else if (jsonData.config.utilityAIServiceId && !utilityAIProvider) {
-        console.warn(`ConversationContext.fromJSON (ID: ${jsonData.sessionId}): Config contained utilityAIServiceId '${jsonData.config.utilityAIServiceId}', but no utilityAIProvider function was given to resolve the instance. Summarization may be unavailable.`);
+        console.warn(`ConversationContext.fromJSON: Config contained utilityAIServiceId '${jsonData.config.utilityAIServiceId}', but no utilityAIProvider function was given to resolve the instance. Summarization may be unavailable.`);
     }
     
     const configForNewInstance: Partial<ConversationContextConfig> = {

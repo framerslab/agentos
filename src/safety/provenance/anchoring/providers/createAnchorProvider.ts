@@ -10,6 +10,10 @@
 import type { AnchorTarget, AnchorProvider } from '../../types.js';
 import { NoneProvider } from './NoneProvider.js';
 import { CompositeAnchorProvider } from './CompositeAnchorProvider.js';
+import { createContentSafeConsole } from '../../../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('provenance');
 
 // =============================================================================
 // Provider Registry

@@ -44,6 +44,10 @@ import { ChatMessage, MessageContent, MessageContentPart } from './providers/IPr
 import { ITool, JSONSchemaObject } from '../tools/ITool'; // Corrected import path
 import { sha256Hex } from '../utils/sha256';
 import { providersWhere } from './providers/provider-rows';
+import { createContentSafeConsole } from '../logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('prompt_engine');
 
 /**
  * Text of `value` for a prompt cache key, built by JSON.stringify so each

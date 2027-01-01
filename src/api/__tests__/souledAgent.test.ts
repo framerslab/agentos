@@ -59,9 +59,8 @@ function logLines(): Array<Record<string, unknown>> {
   setLogger(pino({ level: 'debug', base: undefined }, { write(line: string) { lines.push(JSON.parse(line)); } }));
   return lines;
 }
-/** The console lines of souledAgent's own among a spy's calls. */
-const ownConsoleLines = (warn: { mock: { calls: unknown[][] } }) =>
-  warn.mock.calls.filter((call) => typeof call[0] === 'string' && call[0].includes('souledAgent'));
+/** The lines in which souledAgent wrote free text. */
+const ownTextLines = (lines: Array<Record<string, unknown>>) => lines.filter((line) => String(line.event).includes('souledAgent'));
 
 describe.each(RUNTIMES)('with %s', (_name, runtime) => {
   beforeAll(() => {
@@ -127,7 +126,7 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
           expect.objectContaining({ type: 'Error', code: 'unknown' }),
         ]);
         expect(JSON.stringify(log)).not.toContain('disk full');
-        expect(ownConsoleLines(warn)).toEqual([]);
+        expect(ownTextLines(log)).toEqual([]);
         expect(agentClose).toHaveBeenCalledTimes(1);
         expect(storeClose).toHaveBeenCalled();
       } finally {
@@ -153,7 +152,7 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
         expect(log.filter((line) => line.event === 'memory.close_compile_failed')).toEqual([
           expect.objectContaining({ type: expect.any(String), code: 'unknown' }),
         ]);
-        expect(ownConsoleLines(warn)).toEqual([]);
+        expect(ownTextLines(log)).toEqual([]);
         expect(agentClose).toHaveBeenCalledTimes(1);
         expect(storeClose).toHaveBeenCalled();
       } finally {
@@ -184,7 +183,7 @@ describe.each(RUNTIMES)('with %s', (_name, runtime) => {
           expect.objectContaining({ type: 'Error', code: 'unknown' }),
         ]);
         expect(JSON.stringify(log)).not.toContain('disk full');
-        expect(ownConsoleLines(warn)).toEqual([]);
+        expect(ownTextLines(log)).toEqual([]);
         expect(agentClose).toHaveBeenCalledTimes(1);
         expect(storeClose).toHaveBeenCalled();
       } finally {

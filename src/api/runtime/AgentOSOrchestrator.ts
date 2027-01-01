@@ -106,6 +106,10 @@ import type {
   AgentOSOrchestratorConfig,
   AgentOSOrchestratorDependencies,
 } from '../types/OrchestratorConfig';
+import { createContentSafeConsole } from '../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('runtime');
 
 type ResolvedLongTermMemoryRecallConfig = {
   profile: LongTermMemoryRecallProfile;
@@ -553,7 +557,7 @@ export class AgentOSOrchestrator {
       throw error;
     }
     console.log(
-      `AgentOSOrchestrator: Starting turn for AgentOS Stream ${agentOSStreamId}, User ${input.userId}, Session ${input.sessionId}`
+      `AgentOSOrchestrator: Starting turn for AgentOS Stream ${agentOSStreamId}`
     );
 
     const rootSpan = startAgentOSSpan('agentos.turn', {
@@ -643,7 +647,7 @@ export class AgentOSOrchestrator {
       throw error;
     }
     console.log(
-      `AgentOSOrchestrator: Resuming external tool request for conversation ${pendingRequest.conversationId} on new stream ${agentOSStreamId}.`
+      `AgentOSOrchestrator: Resuming external tool request on new stream ${agentOSStreamId}.`
     );
 
     const rootSpan = startAgentOSSpan('agentos.resume_external_tool_request', {

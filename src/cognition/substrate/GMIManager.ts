@@ -45,6 +45,10 @@ import { traitOverlayPatch } from './personas/personalityPrompt';
 import { deferLearnerSession } from '../learning/LearnerSession.js';
 import { releaseLearningMemory } from '../learning/LearningLayer.js';
 import type { ILearnerSession, ILearningLayer, LearnerContext } from '../learning/types.js';
+import { createContentSafeConsole } from '../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('gmi');
 
 /**
  * How long GMI acquisition waits for the learning layer to open a GMI's learner session, in milliseconds: the budget a
@@ -909,7 +913,7 @@ export class GMIManager {
     // It is checked first, and again after each wait in which a seat could take the session.
     const seatSessionRefused = (): GMIManagerError =>
       new GMIManagerError(
-        `Session '${sessionId}' is a seat of a team a GMI launched; no request runs in it.`,
+        'The session is a seat of a team a GMI launched; no request runs in it.',
         GMIErrorCode.PERMISSION_DENIED,
         { sessionId },
       );
@@ -974,7 +978,7 @@ export class GMIManager {
     if (gmi && (gmi.getPersona().id !== requestedPersonaId || overlayChanged)) {
       onPersonaRefresh?.();
       console.log(
-        `GMIManager (ID: ${this.managerId}): Persona refresh requested for session ${sessionId} (base '${requestedPersonaId}', overlayChanged=${overlayChanged}). Recreating GMI.`,
+        `GMIManager (ID: ${this.managerId}): Persona refresh requested for a session (base '${requestedPersonaId}', overlayChanged=${overlayChanged}). Recreating GMI.`,
       );
       await this.deactivateGMIForSession(sessionId);
       this.ensureInitialized();
@@ -987,7 +991,7 @@ export class GMIManager {
 
     if (gmi && gmiInstanceId) {
       this.lastAcquiredAt.set(sessionId, Date.now());
-      console.log(`GMIManager (ID: ${this.managerId}): Reusing GMI instance ${gmiInstanceId} for session ${sessionId}.`);
+      console.log(`GMIManager (ID: ${this.managerId}): Reusing GMI instance ${gmiInstanceId}.`);
       currentConversationContext = await this.conversationManager.getOrCreateConversationContext(
         conversationIdInput || sessionId,
         userId,
@@ -998,7 +1002,7 @@ export class GMIManager {
       this.ensureInitialized();
     } else {
       const newGmiInstanceId = `gmi-instance-${uuidv4()}`;
-      console.log(`GMIManager (ID: ${this.managerId}): Creating new GMI instance ${newGmiInstanceId} for session ${sessionId} with persona ${requestedPersonaId}.`);
+      console.log(`GMIManager (ID: ${this.managerId}): Creating new GMI instance ${newGmiInstanceId} with persona ${requestedPersonaId}.`);
 
       const completeGMIBaseConfig = await this.assembleGMIBaseConfig(
         effectivePersona,
@@ -1028,7 +1032,7 @@ export class GMIManager {
         // maps, so it is shut down here and never registered.
         await this.shutDownGMI(newGMI, newGmiInstanceId, sessionId);
         throw new GMIManagerError(
-          `GMIManager (ID: ${this.managerId}) shut down while GMI ${newGmiInstanceId} was being created for session ${sessionId}.`,
+          `GMIManager (ID: ${this.managerId}) shut down while GMI ${newGmiInstanceId} was being created.`,
           GMIErrorCode.NOT_INITIALIZED,
           { sessionId, gmiInstanceId: newGmiInstanceId },
         );
@@ -1227,7 +1231,7 @@ export class GMIManager {
   /** Builds a seat with private working memory and registers it only after initialization succeeds. */
   private async buildAgencySeat(spec: AgencySeatSpec, workflow?: GMIAgencyContextOptions): Promise<{ gmi: IGMI; personaId: string; release(): Promise<void> }> {
     const taken = (): GMIManagerError =>
-      new GMIManagerError(`Session '${spec.seatSessionId}' already has a GMI; a seat runs in a session of its own.`, GMIErrorCode.INVALID_STATE, { sessionId: spec.seatSessionId });
+      new GMIManagerError('The seat\'s session already has a GMI; a seat runs in a session of its own.', GMIErrorCode.INVALID_STATE, { sessionId: spec.seatSessionId });
     if (this.gmiSessionMap.has(spec.seatSessionId)) throw taken();
     const registryPersona = await this.agencySeatPersona(spec);
     let { persona } = this.resolvePersonaWithAgencyOverlay(registryPersona, workflow);
@@ -1279,7 +1283,7 @@ export class GMIManager {
     if (!this.isInitialized) {
       // shutdown() began while the seat was built: it is shut down here and never registered.
       await this.shutDownGMI(gmi, gmiInstanceId, spec.seatSessionId);
-      throw new GMIManagerError(`GMIManager (ID: ${this.managerId}) shut down while the agency seat ${spec.seatSessionId} was being created.`, GMIErrorCode.NOT_INITIALIZED, { sessionId: spec.seatSessionId });
+      throw new GMIManagerError(`GMIManager (ID: ${this.managerId}) shut down while an agency seat was being created.`, GMIErrorCode.NOT_INITIALIZED, { sessionId: spec.seatSessionId });
     }
     if (this.gmiSessionMap.has(spec.seatSessionId)) {
       // Another build took the session while this one ran: this GMI is shut down and never registered.
@@ -1349,23 +1353,23 @@ export class GMIManager {
   private async shutDownSessionGMI(sessionId: string): Promise<boolean> {
     const gmiInstanceId = this.gmiSessionMap.get(sessionId);
     if (!gmiInstanceId) {
-        console.warn(`GMIManager (ID: ${this.managerId}): No GMI instance ID found for session ${sessionId} during deactivation attempt.`);
+        console.warn(`GMIManager (ID: ${this.managerId}): No GMI instance ID found for a session during deactivation attempt.`);
         return false;
     }
 
     const gmi = this.activeGMIs.get(gmiInstanceId);
     if (gmi) {
-      console.log(`GMIManager (ID: ${this.managerId}): Deactivating GMI instance ${gmiInstanceId} for session ${sessionId}.`);
+      console.log(`GMIManager (ID: ${this.managerId}): Deactivating GMI instance ${gmiInstanceId}.`);
       try {
         await this.shutDownGMI(gmi, gmiInstanceId, sessionId);
       } finally {
         this.activeGMIs.delete(gmiInstanceId);
         this.removeSessionBinding(sessionId);
-        console.log(`GMIManager (ID: ${this.managerId}): GMI instance ${gmiInstanceId} (session ${sessionId}) maps removed.`);
+        console.log(`GMIManager (ID: ${this.managerId}): GMI instance ${gmiInstanceId} maps removed.`);
       }
       return true;
     } else {
-      console.warn(`GMIManager (ID: ${this.managerId}): GMI instance ${gmiInstanceId} for session ${sessionId} was in session map but not active map. Cleaning map.`);
+      console.warn(`GMIManager (ID: ${this.managerId}): GMI instance ${gmiInstanceId} was in session map but not active map. Cleaning map.`);
       this.removeSessionBinding(sessionId);
       return false;
     }
@@ -1401,7 +1405,7 @@ export class GMIManager {
         : gmiShutdown;
       if (await settlesWithin(shutdown, bound)) return;
       console.warn(
-        `GMIManager (ID: ${this.managerId}): GMI ${gmiInstanceId}${sessionId ? ` (session ${sessionId})` : ''} did not finish shutting down within ${bound} ms; going on without it.`,
+        `GMIManager (ID: ${this.managerId}): GMI ${gmiInstanceId} did not finish shutting down within ${bound} ms; going on without it.`,
       );
       // It goes on in the background; a failure it ends with is still logged.
       shutdown.catch(logFailure);
@@ -1469,12 +1473,12 @@ export class GMIManager {
         const running = state === GMIPrimeState.PROCESSING || state === GMIPrimeState.AWAITING_TOOL_RESULT;
         const lastUsed = Math.max(this.lastAcquiredAt.get(sessionId) ?? now, gmi.lastTurnEndedAt ?? 0);
         if (now - lastUsed > (running ? Math.max(thresholdMs, RUNNING_TURN_KEPT_MS) : thresholdMs)) {
-          console.log(`GMIManager (ID: ${this.managerId}): GMI ${gmiInstanceId} (session ${sessionId}) inactive since ${new Date(lastUsed).toISOString()}. Deactivating.`);
+          console.log(`GMIManager (ID: ${this.managerId}): GMI ${gmiInstanceId} inactive since ${new Date(lastUsed).toISOString()}. Deactivating.`);
           await this.deactivateGMIForSession(sessionId);
           cleanedUpCount++;
         }
       } catch (error: any) {
-        console.error(`GMIManager (ID: ${this.managerId}): Error processing GMI ${gmiInstanceId} for session ${sessionId} during cleanup: ${error.message}`, error);
+        console.error(`GMIManager (ID: ${this.managerId}): Error processing GMI ${gmiInstanceId} during cleanup: ${error.message}`, error);
       }
     }
 
@@ -1502,7 +1506,7 @@ export class GMIManager {
     await Promise.allSettled([
       ...sessionIdsToDeactivate.map((sessionId) =>
         this.deactivateSession(sessionId).catch((error: any) => {
-          console.error(`GMIManager (ID: ${this.managerId}): Error deactivating GMI for session ${sessionId} during manager shutdown: ${error.message}`, error);
+          console.error(`GMIManager (ID: ${this.managerId}): Error deactivating GMI for a session during manager shutdown: ${error.message}`, error);
         }),
       ),
       ...unmappedGMIs.map(([gmiInstanceId, gmi]) => this.shutDownGMI(gmi, gmiInstanceId)),
@@ -1534,7 +1538,7 @@ export class GMIManager {
    */
   public async processUserFeedback(userId: string, sessionId: string, personaId: string, feedbackData: any): Promise<void> {
     this.ensureInitialized();
-    console.log(`GMIManager (ID: ${this.managerId}): Received feedback for User: ${userId}, Session: ${sessionId}, Persona: ${personaId}`, {
+    console.log(`GMIManager (ID: ${this.managerId}): Received feedback for persona ${personaId}`, {
       fields: feedbackData && typeof feedbackData === 'object' ? Object.keys(feedbackData) : [],
       textLength: typeof feedbackData?.text === 'string' ? feedbackData.text.length : 0,
     });

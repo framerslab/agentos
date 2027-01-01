@@ -128,6 +128,10 @@ import { traceUsersOf } from './retrieval/store/tracePersistence.js';
 
 // HyDE (Hypothetical Document Embedding) for improved memory retrieval
 import type { HydeRetriever } from '../rag/HydeRetriever.js';
+import { createContentSafeConsole } from '../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('cognitive_memory');
 
 // ---------------------------------------------------------------------------
 // Interface
@@ -1416,8 +1420,7 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
           this.typedNetworkStore.addFact(fact);
         }
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        process.stderr.write(`[CognitiveMemoryManager.encode typed-network extraction failed] ${msg}\n`);
+        console.warn('[CognitiveMemoryManager] typed-network extraction failed:', err);
       }
     }
 
@@ -1743,10 +1746,7 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
             this.typedNetworkStore.addFact(fact);
           }
         } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          process.stderr.write(
-            `[CognitiveMemoryManager.encodeBatch typed-network extraction failed] ${msg}\n`,
-          );
+          console.warn('[CognitiveMemoryManager] typed-network extraction failed:', err);
         }
       }
     }
@@ -1940,8 +1940,7 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
           scope: typedScope,
         });
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        process.stderr.write(`[CognitiveMemoryManager.retrieve typed-network failed] ${msg}\n`);
+        console.warn('[CognitiveMemoryManager] typed-network retrieval failed:', err);
         retrievedTypedTraces = [];
       }
     }

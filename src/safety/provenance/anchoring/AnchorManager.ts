@@ -11,6 +11,10 @@ import type { AnchorRecord, AnchorProvider, ProvenanceSystemConfig } from '../ty
 import type { SignedEventLedger } from '../ledger/SignedEventLedger.js';
 import { AgentKeyManager } from '../crypto/AgentKeyManager.js';
 import { MerkleTree } from '../crypto/MerkleTree.js';
+import { createContentSafeConsole } from '../../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('provenance');
 
 // =============================================================================
 // Anchor Storage Interface (subset)

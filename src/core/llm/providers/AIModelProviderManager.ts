@@ -229,7 +229,7 @@ export class AIModelProviderManager {
           { providerId: providerEntry.providerId },
           `Failed to initialize provider '${providerEntry.providerId}'`
         );
-        console.error(gmiError.message, gmiError.details);
+        console.error(gmiError.message, error);
       }
     }
 
@@ -276,7 +276,7 @@ export class AIModelProviderManager {
           { providerId: provider.providerId },
           `Error caching models from provider '${provider.providerId}'`
         );
-        console.error(gmiError.message, gmiError.details);
+        console.error(gmiError.message, error);
       }
     }
   }

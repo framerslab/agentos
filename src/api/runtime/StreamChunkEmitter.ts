@@ -24,6 +24,10 @@ import {
   getActiveTraceMetadata,
   shouldIncludeTraceInAgentOSResponses,
 } from '../../safety/evaluation/observability/otel';
+import { createContentSafeConsole } from '../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('runtime');
 
 type TurnExecutionLifecyclePhase =
   | 'planned'

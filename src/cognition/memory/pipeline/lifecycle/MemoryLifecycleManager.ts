@@ -34,6 +34,11 @@ import {
   LifecycleAction,
   LifecycleActionResponse,
 } from '../../../substrate/IGMI';
+import { createContentSafeConsole } from '../../../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('cognitive_memory');
+
 // import * as path from 'path'; // Only if dealing with file paths for archiveTargetId
 
 /**
@@ -264,7 +269,7 @@ export class MemoryLifecycleManager implements IMemoryLifecycleManager {
         }
       } catch (error: any) {
         const gmiErr = GMIError.wrap(error, GMIErrorCode.PROCESSING_ERROR, `Error enforcing policy '${policy.policyId}'.`);
-        console.error(`${this.managerId}: ${gmiErr.message}`, gmiErr.details?.underlyingError);
+        console.error(`${this.managerId}: ${gmiErr.message}`, error);
         report.errors?.push({ policyId: policy.policyId, message: gmiErr.message, details: gmiErr.toPlainObject() });
       }
       this.addTraceToReport(report, undefined, policy.policyId, undefined, `Finished processing policy. Candidates found: ${policyCandidatesFound}.`);
@@ -418,15 +423,15 @@ export class MemoryLifecycleManager implements IMemoryLifecycleManager {
               setTimeout(() => reject(new GMIError("GMI negotiation timed out", GMIErrorCode.TIMEOUT, { itemId: candidate.id })), timeout)
             )
           ]);
-          console.log(`MLM (${this.managerId}): GMI '${candidate.gmiOwnerId}' responded with '${response.actionTaken}' for item '${candidate.id}'.`);
+          console.log(`MLM (${this.managerId}): The owning GMI responded with '${response.actionTaken}' for item '${candidate.id}'.`);
           return response.actionTaken;
         } catch (error: any) {
-          const gmiErr = GMIError.wrap(error, GMIErrorCode.PROCESSING_ERROR, `Error/timeout negotiating with GMI '${candidate.gmiOwnerId}' for item '${candidate.id}'.`);
-          console.error(`${this.managerId}: ${gmiErr.message}`, gmiErr.details?.underlyingError);
+          const gmiErr = GMIError.wrap(error, GMIErrorCode.PROCESSING_ERROR, `Error/timeout negotiating with the owning GMI for item '${candidate.id}'.`);
+          console.error(`${this.managerId}: ${gmiErr.message}`, error);
           return policy.gmiNegotiation.defaultActionOnTimeout || 'ALLOW_ACTION'; // Fallback
         }
       } else {
-         console.warn(`MLM (${this.managerId}): Owning GMI '${candidate.gmiOwnerId}' for item '${candidate.id}' not found/resolved. Applying configured action directly.`);
+         console.warn(`MLM (${this.managerId}): The owning GMI of item '${candidate.id}' was not found/resolved. Applying configured action directly.`);
          return policy.action.type as LifecycleAction;
       }
     }
@@ -473,7 +478,7 @@ export class MemoryLifecycleManager implements IMemoryLifecycleManager {
      *  - Summarization re-runs will regenerate summary text; ingest step currently conceptual (logged only).
      */
     const dryRunPrefix = this.config.dryRunMode ? "[DRY RUN] " : "";
-  const logPreamble = `${dryRunPrefix}MLM (${this.managerId}): Item '${candidate.id}' from '${candidate.dataSourceId}/${candidate.collectionName}'. Action: '${determinedAction}'. Policy: '${policyId}'.`;
+  const logPreamble = `${dryRunPrefix}MLM (${this.managerId}): Item '${candidate.id}' from '${candidate.dataSourceId}'. Action: '${determinedAction}'. Policy: '${policyId}'.`;
     console.log(logPreamble);
   this.addTraceToReport(report, candidate.id, policyId, determinedAction, "Preparing to execute action.");
 
@@ -600,7 +605,7 @@ export class MemoryLifecycleManager implements IMemoryLifecycleManager {
     } catch (error: any) {
       const gmiErr = GMIError.wrap(error, GMIErrorCode.PROCESSING_ERROR, `Failed to execute lifecycle action '${effectiveConfigActionType}' on item '${candidate.id}'.`);
   this.addTraceToReport(report, candidate.id, policyId, determinedAction, `Error: ${gmiErr.message}`);
-      console.error(`MLM (${this.managerId}): Error during executeLifecycleAction for item '${candidate.id}', action '${effectiveConfigActionType}': ${gmiErr.message}`, gmiErr.details?.underlyingError);
+      console.error(`MLM (${this.managerId}): Error during executeLifecycleAction for item '${candidate.id}', action '${effectiveConfigActionType}': ${gmiErr.message}`, error);
       throw gmiErr;
     }
   }

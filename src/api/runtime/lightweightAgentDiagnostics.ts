@@ -6,6 +6,10 @@ import {
   type CapabilityKey,
   type CapabilitySurface,
 } from './capabilityContract.js';
+import { createContentSafeConsole } from '../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('agent');
 
 /**
  * A config the capability contract is read against: the fields of {@link BaseAgentConfig}, and `agencies`, which

@@ -3,7 +3,7 @@
  *
  * @module
  */
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { expect, it } from 'vitest';
 
 /** All paths are relative to the upstream repository, all values are library-authored words. */
@@ -51,6 +51,12 @@ const handles = {
   'src/api/runtime/agencyLog.ts': ['agency', 'agency'],
 } as const;
 
+/** Areas of the library whose modules share one word. */
+const areas = [
+  'agent', 'agents', 'channels', 'config', 'conversation', 'discovery', 'emergent', 'evaluation', 'extensions', 'gmi', 'learning', 'media',
+  'orchestration', 'personas', 'prompt_engine', 'provenance', 'rag', 'runtime', 'skills', 'storage', 'streaming', 'tools', 'utility_ai', 'voice',
+] as const;
+
 it('binds a fixed component at every covered source module', async () => {
   const module = await import('../../src/core/logging/contentSafeTelemetry.js');
   const components: unknown = Reflect.get(module, 'CONTENT_SAFE_COMPONENTS');
@@ -66,7 +72,14 @@ it('binds a fixed component at every covered source module', async () => {
   // The library has four of its own. Hosts can still name two retired console origins.
   expect(components).toContain('requesty_provider');
   expect(components).toContain('tool_loop');
-  expect(components).toHaveLength(owners.size + 6);
+  const sources = readdirSync('src', { recursive: true, encoding: 'utf8' })
+    .filter((path) => path.endsWith('.ts') && !path.includes('__tests__'))
+    .map((path) => readFileSync(`src/${path}`, 'utf8'));
+  for (const area of areas) {
+    expect(sources.some((source) => source.includes(`const console = createContentSafeConsole('${area}');`)), area).toBe(true);
+    expect(components).toContain(area);
+  }
+  expect(components).toHaveLength(owners.size + areas.length + 6);
   expect(new Set(components).size).toBe(components.length);
 });
 

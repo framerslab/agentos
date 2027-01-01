@@ -145,7 +145,7 @@ export class LiteLLMProvider implements IProvider {
 
     this.isInitialized = true;
     console.log(
-      `LiteLLMProvider initialized. Proxy: ${this.proxyBaseURL}, default model: ${this.defaultModelId}.`,
+      `LiteLLMProvider initialized. Default model: ${this.defaultModelId}.`,
     );
   }
 

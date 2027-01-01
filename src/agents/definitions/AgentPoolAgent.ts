@@ -29,6 +29,10 @@ import { Tool } from './tools/Tool';
 import { IUtilityAI } from '../../cognition/nlp/ai_utilities/IUtilityAI';
 import { IAgentFactory, AgentDependencies } from './IAgentFactory';
 import { MessageRole } from '../../core/conversation/ConversationMessage'; // Ensure ConversationMessage is imported if used directly
+import { createContentSafeConsole } from '../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('agents');
 
 /**
  * Configuration specific to an `AgentPoolAgent`.

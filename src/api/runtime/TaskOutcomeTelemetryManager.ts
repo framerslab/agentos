@@ -12,6 +12,10 @@ import type {
   ITaskOutcomeTelemetryStore,
 } from '../types/OrchestratorConfig';
 import type { TurnPlan, ToolFailureMode } from '../../orchestration/turn-planner/TurnPlanner';
+import { createContentSafeConsole } from '../../core/logging/contentSafeConsole.js';
+
+/** This module's fixed diagnostic origin; no runtime name enters telemetry. */
+const console = createContentSafeConsole('runtime');
 
 // ---------------------------------------------------------------------------
 // Internal types
@@ -314,7 +318,7 @@ export class TaskOutcomeTelemetryManager {
     if (this.store) {
       void this.store
         .saveWindow(scopeKey, window.map((e) => ({ ...e })))
-        .catch((err: any) => console.warn(`Failed to persist KPI window for '${scopeKey}'.`, err));
+        .catch((err: any) => console.warn('Failed to persist a KPI window.', err));
     }
 
     return this.summarizeWindow(scopeKey);
