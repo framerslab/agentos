@@ -2395,14 +2395,25 @@ export function agent(opts: AgentOptions): Agent {
         return { ...relBindings, ...avatarBindingOverrides } as any;
       }
 
-      const overridePad = avatarBindingOverrides.pad as MoodPadPoint | undefined;
+      const overridePad = avatarBindingOverrides.pad as
+        | { pleasure?: number; valence?: number; arousal?: number; dominance?: number }
+        | undefined;
       const hasValidPad =
         Boolean(overridePad) &&
         typeof overridePad === 'object' &&
-        typeof overridePad.pleasure === 'number' &&
+        (typeof overridePad.pleasure === 'number' || typeof overridePad.valence === 'number') &&
         typeof overridePad.arousal === 'number' &&
         typeof overridePad.dominance === 'number';
-      const derived = hasValidPad ? padToAvatarMoodMetrics(overridePad!) : null;
+      const derived = hasValidPad
+        ? padToAvatarMoodMetrics({
+            valence:
+              typeof overridePad!.valence === 'number'
+                ? overridePad!.valence
+                : (overridePad!.pleasure as number),
+            arousal: overridePad!.arousal as number,
+            dominance: overridePad!.dominance as number,
+          })
+        : null;
 
       const base: Record<string, unknown> = {
         speaking: false,

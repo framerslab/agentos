@@ -23,7 +23,7 @@ flowchart TD
     P --> Read["Read snapshot + applyDecay() + hysteresis bands"]
 
     Read --> C1["Prompt posture (<= 120 tokens, locked boundaries verbatim)"]
-    Read --> C2["PAD mood coupling (moodCoupling)"]
+    Read --> C2["Affective mood coupling (moodCoupling)"]
     Read --> C3["Memory encoding & retrieval salience (memorySalience)"]
     Read --> C4["Avatar bindings getAvatarBindings(userId) (avatarBindings)"]
 
@@ -182,7 +182,7 @@ When `axes.affection.enabled` is `false` (the `'professional'` default), `affect
 Each of the five downstream consumers can be toggled independently under `relationship.consumers`:
 
 1. **Prompt posture (`promptContext`):** Injects a compact `## Relationship Context` section (hard-capped at `<= 120` tokens / `480` chars) before the agent's `hardLimits` tail across both GMI turns and legacy `agent().session().send()` / `.stream()` (including multi-step tool loops and structured `SystemContentBlock[]` system prompts).
-2. **PAD mood coupling (`moodCoupling`):** Maps relational warmth and tension into bounded Pleasure-Arousal-Dominance offsets on the GMI's emotional state (scoped strictly to the active turn's `userId`).
+2. **Affective mood coupling (`moodCoupling`):** Maps relational warmth and tension into bounded valence, activation, and assertiveness offsets on the GMI's emotional state (scoped strictly to the active turn's `userId`).
 3. **Memory salience (`memorySalience`):** Feeds both pre-turn relational warmth/tension and a synchronous lexical `turnImpactDelta` preview into `EncodingModel` and `RetrievalPriorityScorer` so emotionally significant exchanges boost memory encoding and recall before filing runs.
 4. **Avatar bindings (`avatarBindings`):** Exposes synchronous `agent.getAvatarBindings(userId?)` / `gmi.getAvatarBindings(userId?)` reading cached live `trust`, `affection`, and `relationshipWarmth` normalized to `[0, 1]`. Unscoped calls without `userId` always return neutral zeros so shared multi-user agents never leak another user's live state.
 5. **Consolidation persona drift (`driftFeed`):** Exposes commit-ordered net deltas via `sumDeltasAfterCursor()` / `consumeConsolidationDriftWindow()` to `ConsolidationPipeline` (wired on both standard and `souledAgent()` GMI cognitive memory) while `filterLearnableDriftProposals()` locks operator-only HEXACO traits against uncontrolled drift.
@@ -243,7 +243,7 @@ When backed by an AgentOS `Brain` (SQLite via `better-sqlite3`/`sql.js` or Postg
 
 3. **Cold DSAR export (`exportUserMemory`):** Drains pending writes within the export deadline (reporting deadline timeouts truthfully in `unread` with store name `'relationship store'`), and includes `held.relationship` and `profiling.relationship` (with truthful `affection: null` and `disabledAxes` when affection is disabled).
 4. **Per-agent retention pruning:** Automatic age/count pruning (`retentionDays`, `maxEventsPerPair`) and retention sweeps scope strictly to `(brain_id, agent_id, counterparty_kind)` so one agent's shorter retention window cannot delete a peer agent's provenance on a shared Brain.
-5. **Fail-closed crisis bypass (`onCrisisSignal`):** Runs before lexical scoring and relational modulation; when active (or if the hook throws), relational prompt posture, PAD mood coupling, and automatic lexical scoring freeze for that turn and emit zero-PII `relationship.crisis_bypassed` / `onCrisisBypassed`.
+5. **Fail-closed crisis bypass (`onCrisisSignal`):** Runs before lexical scoring and relational modulation; when active (or if the hook throws), relational prompt posture, affective mood coupling, and automatic lexical scoring freeze for that turn and emit zero-PII `relationship.crisis_bypassed` / `onCrisisBypassed`.
 6. **Turn-driven AI disclosure (`onDisclosureDue`):** Fires purely from turn timestamps (zero background `setInterval` timers) at `session_start` and after `disclosureIntervalMs` elapses, advancing the cadence timestamp only after the callback resolves.
 
 ---

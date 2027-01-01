@@ -141,6 +141,7 @@ export {
   type MoodMediaManifest,
   type MoodMediaMatchReason,
   type MoodMediaQuery,
+  type MoodPadInput,
   type MoodPadPoint,
   type ResolvedMoodMedia,
   type ResolveMoodMediaOptions,

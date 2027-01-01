@@ -215,6 +215,11 @@
       "import": "./dist/cognition/memory/io/ingestion/OfficeLoader.js",
       "default": "./dist/cognition/memory/io/ingestion/OfficeLoader.js"
     },
+    "./cognition/memory/page-atlas": {
+      "import": "./dist/cognition/memory/page-atlas/index.js",
+      "default": "./dist/cognition/memory/page-atlas/index.js",
+      "types": "./dist/cognition/memory/page-atlas/index.d.ts"
+    },
     "./cognition/memory/retrieval/typed-network": {
       "import": "./dist/cognition/memory/retrieval/typed-network/index.js",
       "default": "./dist/cognition/memory/retrieval/typed-network/index.js",
@@ -570,6 +575,11 @@
       "import": "./dist/cognition/memory/index.js",
       "default": "./dist/cognition/memory/index.js",
       "types": "./dist/cognition/memory/index.d.ts"
+    },
+    "./memory/page-atlas": {
+      "import": "./dist/cognition/memory/page-atlas/index.js",
+      "default": "./dist/cognition/memory/page-atlas/index.js",
+      "types": "./dist/cognition/memory/page-atlas/index.d.ts"
     },
     "./memory/retrieval/typed-network": {
       "import": "./dist/cognition/memory/retrieval/typed-network/index.js",

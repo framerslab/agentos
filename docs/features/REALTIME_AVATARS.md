@@ -111,7 +111,7 @@ import {
 const manifest = normalizeMoodMediaManifest(identityPackage);
 const resolved = resolveMoodMedia(
   manifest!,
-  { mood: 'skeptical', pad: { pleasure: -0.2, arousal: 0.25, dominance: 0.4 } },
+  { mood: 'skeptical', pad: { valence: -0.2, arousal: 0.25, dominance: 0.4 } },
   { preferredKinds: ['video', 'animated_emote', 'image'], minDwellMs: 1200, hysteresisMargin: 0.12 },
 );
 const catalog = inspectMoodMediaCatalog(manifest!);
@@ -133,7 +133,7 @@ if (manifest) {
     },
   });
   a.setAvatarBindingOverrides({
-    pad: { pleasure: -0.78, arousal: 0.82, dominance: 0.65 },
+    pad: { valence: -0.78, arousal: 0.82, dominance: 0.65 },
   });
   const bindings = a.getAvatarBindings();
 }

@@ -654,7 +654,7 @@ Why this pairing works well in evaluation pipelines:
 - **[Digital Twin TypeScript Module Reference](/paracosm/paracosm/digital-twin):** Generated TypeDoc reference for `paracosm/digital-twin`.
 - **[Paracosm Full TypeScript SDK Reference](/paracosm/paracosm):** Complete classes, interfaces, schemas, compiler hooks, and swarm helpers (`WorldModel`, `SimulationKernel`, `RunArtifactSchema`).
 - **[Premise Contradiction Guardrail (Anti-Gaslighting)](/features/premise-contradiction-guardrail):** Two-stage premise verification and memory write-back gating for multi-turn evaluations.
-- **[Generalized Mind Instances (GMIs)](/architecture/gmi):** Persistent personas, cognitive memory, PAD mood state, and metaprompt execution in `@framers/agentos`.
+- **[Generalized Mind Instances (GMIs)](/architecture/gmi):** Persistent personas, cognitive memory, 3-axis affect state, and metaprompt execution in `@framers/agentos`.
 - **[Interactive Digital Twin API on Paracosm](https://paracosm.agentos.sh/digital-twin):** Live two-arm browser runner and recorded product-onboarding comparison.
 - **[Paracosm HTTP & Platform API Reference](https://paracosm.agentos.sh/docs):** Hosted TypeDoc and wire-level server documentation.
 - **[Paracosm Home & Live Simulator](https://paracosm.agentos.sh/):** Run multi-agent scenarios and twin comparisons in the browser.

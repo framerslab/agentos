@@ -421,7 +421,7 @@ Every trace is created with a [`MemoryTrace`](https://github.com/framerslab/agen
 - the encoding timestamp
 - an `encodingStrength` in [0, 1] modulated by:
   - the agent's HEXACO traits at encoding time, which weight content features: Openness novel content, Conscientiousness procedural content, Emotionality emotional content, Extraversion social content, Agreeableness cooperative content, Honesty-Humility ethical content
-  - the agent's current PAD mood (Pleasure/Arousal/Dominance from Mehrabian's Pleasure-Arousal-Dominance model): content whose valence matches the mood's encodes stronger
+  - the agent's current 3-axis affect state (valence, activation, assertiveness; Mehrabian 1974 affect model): content whose valence matches the mood's encodes stronger
   - the emotional intensity of the moment (Brown & Kulik's flashbulb-memory model: an event with intensity above 0.8 gets 2x strength and 5x stability multipliers)
   - the Yerkes-Dodson arousal curve (encoding quality peaks at moderate arousal in an inverted U)
 
@@ -692,7 +692,7 @@ The vendor table above measures accuracy at a matched reader. The table below me
 | **Forgetting curve** | Ebbinghaus exponential | — | — | — | — |
 | **Spaced repetition** | Interval doubling, desirable difficulty | — | — | — | — |
 | **Working memory** | Baddeley slots (5-9, trait-modulated) | — | — | FIFO context window | Fixed sliding window |
-| **Mood-aware retrieval** | PAD mood congruence (0.15 weight) | — | — | — | — |
+| **Mood-aware retrieval** | 3-axis affect congruence (0.15 weight) | — | — | — | — |
 | **Memory graph** | SQLite-backed with spreading activation | Simple key-value | Neo4j graph | — | — |
 | **Self-improvement** | 6-step consolidation (prune/merge/strengthen/derive/compact/reindex) | Manual CRUD | Batch re-processing | Edit-based | — |
 | **Retrieval signals** | 6-signal composite | Cosine similarity | Cosine + graph | Cosine similarity | Cosine similarity |

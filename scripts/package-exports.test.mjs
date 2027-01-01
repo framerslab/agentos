@@ -59,6 +59,7 @@ test('the documented voice modules import by package name', async () => {
     ['io/voice-pipeline/browser', ['isClientTextInputMessage']],
     ['io/speech', ['SpeechRuntime']],
     ['io/channels/telephony', ['CallManager']],
+    ['memory/page-atlas', ['PageAtlas', 'PackedHybridView', 'preparePackedSession', 'outlineAccessibilityTree', 'checkControlPremise', 'verifyCitedQuotes', 'packMemoryItemsByTokens']],
   ];
   for (const [subpath, names] of modules) {
     const entry = await import(`@framers/agentos/${subpath}`);
@@ -106,6 +107,7 @@ test('the built declarations resolve their own relative imports under NodeNext',
         "export type { LiveKitStreamTransportOptions } from '@framers/agentos/io/voice-pipeline/livekit';",
         "export type { SimulationClock, SocialRelationshipState, MultiTurnBanterExchange, OffScreenLifeCard } from '@framers/agentos/social-simulation';",
         "export type { FatigueEntry } from '@framers/agentos/cognition/social-simulation';",
+        "export type { OutlineNode, OutlineOptions, PageOutlineResult, SettledPage, PreparedPackedSession, QuoteVerificationResult, PackedMemoryTextItem } from '@framers/agentos/memory/page-atlas';",
         'export type ClaimEvidenceConsumer = EvidenceRecord<BundleManifest | SignedReceipt<ActivationReceipt>>;',
         'type IsAny<T> = 0 extends 1 & T ? true : false;',
         "export const userContextIsTyped: IsAny<ToolExecutionContext['userContext']> = false;",
