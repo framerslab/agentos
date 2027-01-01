@@ -278,7 +278,7 @@ export function traceOfRow(row: TraceRow, metadata = parseTraceMetadata(row.meta
     type: row.type as MemoryTrace['type'],
     scope: row.scope as MemoryTrace['scope'],
     scopeId,
-    ...(typeof metadata.turnUserId === 'string' && metadata.turnUserId ? { turnUserId: metadata.turnUserId } : {}),
+    ...traceUsersOf(metadata),
     content: row.content,
     ...(metadata.structuredData && typeof metadata.structuredData === 'object'
       ? { structuredData: metadata.structuredData as Record<string, unknown> } : {}),
@@ -319,6 +319,45 @@ export function scopeIdOfMetadata(metadata: unknown): string {
   const record = typeof metadata === 'string' ? parseTraceMetadata(metadata) : metadata;
   if (!isRecord(record)) return '';
   return typeof record.scopeId === 'string' ? record.scopeId : '';
+}
+
+/** The scope id in the column, falling back to the metadata for older rows. */
+export function rowScopeId(row: { scope_id?: string | null; metadata: unknown }): string {
+  return row.scope_id || scopeIdOfMetadata(row.metadata);
+}
+
+/** The speaker, thread filer and distinct contributors named on a stored or cached trace. */
+export function traceUsersOf(metadata: {
+  turnUserId?: unknown;
+  contributorIds?: unknown;
+  threadFiler?: unknown;
+}): Pick<MemoryTrace, 'turnUserId' | 'contributorIds' | 'threadFiler'> {
+  const { turnUserId, threadFiler } = metadata;
+  const contributorIds = Array.isArray(metadata.contributorIds)
+    ? [...new Set(metadata.contributorIds.filter((id): id is string => typeof id === 'string'))].sort()
+    : [];
+  return {
+    ...(typeof turnUserId === 'string' && turnUserId ? { turnUserId } : {}),
+    ...(typeof threadFiler === 'string' && threadFiler ? { threadFiler } : {}),
+    ...(contributorIds.length ? { contributorIds } : {}),
+  };
+}
+
+/** Whose trace a row or cached trace is, including the users named in its metadata. */
+export function traceOwnerOf(
+  row: { scope: string; scope_id?: string | null; metadata: string | null } | MemoryTrace,
+  defaultScopeId = '',
+) {
+  const scope = row.scope ?? 'user';
+  const metadata = 'metadata' in row ? parseTraceMetadata(row.metadata) : row;
+  const scopeId = 'metadata' in row ? rowScopeId({ scope_id: row.scope_id, metadata }) : row.scopeId ?? defaultScopeId;
+  const named = traceUsersOf(metadata);
+  return {
+    key: JSON.stringify([scope, scopeId, named.turnUserId ?? '', named.threadFiler ?? '', named.contributorIds ?? []]),
+    scope,
+    scopeId,
+    named,
+  };
 }
 
 /**
@@ -921,8 +960,8 @@ export async function writeTraceSnapshot(
  * (`turnUserId`), or among the users whose words a derivation summarizes (`contributorIds`). A scope delete for one
  * user takes the traces that name that user.
  */
-export function traceNamesUser(raw: string | null | undefined, userId: string): boolean {
-  const metadata = parseTraceMetadata(raw);
+export function traceNamesUser(raw: string | MemoryTrace | null | undefined, userId: string): boolean {
+  const metadata = typeof raw === 'object' && raw ? raw : parseTraceMetadata(raw);
   if (metadata.turnUserId === userId) return true;
   const contributors = metadata.contributorIds;
   return Array.isArray(contributors) && contributors.includes(userId);

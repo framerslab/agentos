@@ -133,7 +133,7 @@ export class MemoryReflectTool implements ITool<MemoryReflectInput, Consolidatio
    *
    * @param _args   - Reflect input (optional topic hint, currently unused).
    * @param context - Tool execution context: a freeze refuses the call (`frozen`), and so does a call that carries
-   *   `sessionData.learning` (`withdrawn`), since consolidation merges and derives across every scope of the brain.
+   *   `sessionData.learning` (`withdrawn`), since a run can prune across the brain and writes no learning ledger row.
    * @returns {@link ConsolidationResult} on success, or an error result.
    */
   async execute(

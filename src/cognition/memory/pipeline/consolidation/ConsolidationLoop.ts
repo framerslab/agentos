@@ -37,6 +37,7 @@ import {
   buildInitialTraceMetadata,
   parseTraceMetadata,
   readPersistedDecayState,
+  traceOwnerOf,
   withPersistedDecayState,
 } from '../../retrieval/store/tracePersistence.js';
 
@@ -49,6 +50,7 @@ interface TraceRow {
   id: string;
   type: string;
   scope: string;
+  scope_id?: string | null;
   content: string;
   embedding: Buffer | null;
   strength: number;
@@ -95,10 +97,8 @@ const COMPACT_MIN_RETRIEVAL_COUNT = 3;
 
 
 /**
- * The condition that leaves the conversation scope out of a statement over `memory_traces`; it binds the scope's
- * name. A conversation trace belongs to one subject (a user, a session, or the operator's pages): a cycle that
- * pruned, merged, promoted or quoted traces across the whole brain would fold one subject's words into another's,
- * so the loop never reads one. Each subject's own traces are consolidated by the wiki compile, one scope at a time.
+ * The wiki compile handles conversation traces. The loop merges or quotes other traces
+ * together only when they belong to the same owner.
  */
 const OUTSIDE_CONVERSATIONS = 'scope <> ?';
 /**
@@ -284,7 +284,7 @@ export class ConsolidationLoop {
    */
   private async _merge(threshold: number): Promise<number> {
     const candidates = await this.brain.all<TraceRow>(
-      `SELECT id, type, scope, content, embedding, strength, created_at,
+      `SELECT id, type, scope, scope_id, content, embedding, strength, created_at,
               last_accessed, retrieval_count, tags, emotions, metadata, deleted
        FROM ${this.brain.tables.memory_traces}
        WHERE brain_id = ? AND deleted = 0 AND ${OUTSIDE_CONVERSATIONS}`,
@@ -294,6 +294,7 @@ export class ConsolidationLoop {
     const rows = candidates.filter((row) => !isQuarantinedFromSemanticPromotion(row));
     if (rows.length < 2) return 0;
 
+    const ownerKeys = rows.map((row) => traceOwnerOf(row).key);
     let merged = 0;
     const deletedIds = new Set<string>();
 
@@ -305,7 +306,7 @@ export class ConsolidationLoop {
       for (let i = 0; i < rows.length; i++) {
         if (deletedIds.has(rows[i]!.id)) continue;
         for (let j = i + 1; j < rows.length; j++) {
-          if (deletedIds.has(rows[j]!.id)) continue;
+          if (ownerKeys[i] !== ownerKeys[j] || deletedIds.has(rows[j]!.id)) continue;
           const sim = this._cosineSimilarity(embeddings[i]!, embeddings[j]!);
           if (sim >= threshold) {
             await this._mergeTracePair(rows[i]!, rows[j]!, deletedIds);
@@ -317,9 +318,9 @@ export class ConsolidationLoop {
       // Fallback: exact content hash comparison.
       const hashMap = new Map<string, TraceRow>();
 
-      for (const row of rows) {
+      for (const [i, row] of rows.entries()) {
         if (deletedIds.has(row.id)) continue;
-        const hash = await sha256(row.content);
+        const hash = `${ownerKeys[i]}:${await sha256(row.content)}`;
         const existing = hashMap.get(hash);
         if (existing && !deletedIds.has(existing.id)) {
           await this._mergeTracePair(existing, row, deletedIds);
@@ -492,9 +493,8 @@ export class ConsolidationLoop {
   /**
    * Detect memory clusters and use the LLM to derive higher-level insights.
    *
-   * Skips entirely if no `llmInvoker` was provided. For each of the top-N
-   * clusters (by size), collects member trace contents and sends them to the
-   * LLM with a concise instruction prompt.
+   * With an invoker, split clusters by owner and send the
+   * largest groups first, up to the call limit.
    *
    * @param minClusterSize - Minimum cluster size for `detectClusters()`.
    * @param maxDerived     - Maximum number of insights to create this cycle.
@@ -506,61 +506,94 @@ export class ConsolidationLoop {
     const clusters = await this.memoryGraph.detectClusters(minClusterSize);
     if (clusters.length === 0) return 0;
 
-    // Sort by cluster size descending, take top N.
-    const sorted = [...clusters].sort((a, b) => b.memberIds.length - a.memberIds.length);
-    const topClusters = sorted.slice(0, maxDerived);
+    type Source = Pick<TraceRow, 'id' | 'scope' | 'scope_id' | 'metadata' | 'tags'> & { content?: string };
+    const sources = async (ids: string[], words = false, trx?: Pick<Brain, 'all'>) => {
+      const found = new Map<string, Source>();
+      const lock = trx && this.brain.features.dialect.name === 'postgres' ? ' FOR SHARE' : '';
+      for (let start = 0; start < ids.length; start += 400) {
+        const batch = ids.slice(start, start + 400);
+        const rows = await (trx ?? this.brain).all<Source>(
+          `SELECT id, scope, scope_id, metadata, tags${words ? ', content' : ''} FROM ${this.brain.tables.memory_traces}
+           WHERE brain_id = ? AND deleted = 0 AND ${OUTSIDE_CONVERSATIONS}
+             AND id IN (${batch.map(() => '?').join(', ')})${lock}`,
+          [this.brain.brainId, CONVERSATION_SCOPE, ...batch],
+        );
+        for (const row of rows) {
+          if (!isQuarantinedFromSemanticPromotion(row)) found.set(row.id, row);
+        }
+      }
+      return ids.map((id) => found.get(id)).filter((row): row is Source => !!row);
+    };
+
+    const groups: { clusterId: string; ids: string[] }[] = [];
+    for (const cluster of clusters) {
+      const byOwner = new Map<string, string[]>();
+      for (const row of await sources(cluster.memberIds)) {
+        const { key } = traceOwnerOf(row);
+        const ids = byOwner.get(key);
+        if (ids) ids.push(row.id);
+        else byOwner.set(key, [row.id]);
+      }
+      for (const ids of byOwner.values()) {
+        if (ids.length >= 2) groups.push({ clusterId: cluster.clusterId, ids });
+      }
+    }
 
     let derived = 0;
-
-    for (const cluster of topClusters) {
-      // Collect content from cluster member traces.
-      const contents: string[] = [];
-      for (const memberId of cluster.memberIds) {
-        // A conversation trace is one subject's: its words never go into an insight filed for everyone.
-        const row = await this.brain.get<Pick<TraceRow, 'content' | 'tags' | 'metadata'>>(
-          `SELECT content, tags, metadata FROM ${this.brain.tables.memory_traces} WHERE brain_id = ? AND id = ? AND deleted = 0 AND ${OUTSIDE_CONVERSATIONS}`,
-          [this.brain.brainId, memberId, CONVERSATION_SCOPE],
-        );
-        if (row && !isQuarantinedFromSemanticPromotion(row)) contents.push(row.content);
-      }
-
-      if (contents.length < 2) continue;
-
+    let calls = 0;
+    groups.sort((a, b) => b.ids.length - a.ids.length);
+    for (const { clusterId, ids } of groups) {
+      if (calls >= maxDerived) break;
       try {
+        const rows = await sources(ids, true);
+        if (rows.length < 2 || new Set(rows.map((row) => traceOwnerOf(row).key)).size !== 1) continue;
         const prompt =
           'Given these related memories, derive one concise higher-level insight:\n\n' +
-          contents.join('\n');
+          rows.map((row) => row.content).join('\n');
 
+        calls++;
         const insight = await this.options.llmInvoker(prompt);
         if (!insight?.trim()) continue;
 
-        // Store as a new semantic trace.
-        const now = Date.now();
-        const id = `insight_${now}_${derived}`;
+        // The sources may have moved together while the model ran.
+        const stored = await this.brain.transaction(async (trx) => {
+          const current = await sources(rows.map((row) => row.id), false, trx);
+          if (current.length !== rows.length) return false;
+          const owner = traceOwnerOf(current[0]!);
+          if (current.some((row) => traceOwnerOf(row).key !== owner.key)) return false;
 
-        await this.brain.run(
-          `INSERT INTO ${this.brain.tables.memory_traces}
-             (brain_id, id, type, scope, content, strength, created_at, retrieval_count, tags, emotions, metadata, deleted)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [
-            this.brain.brainId,
-            id,
-            'semantic',
-            'user',
-            insight.trim(),
-            0.7,
-            now,
-            0,
-            JSON.stringify(['derived', 'insight']),
-            JSON.stringify({}),
-            JSON.stringify(buildInitialTraceMetadata({ sourceCluster: cluster.clusterId })),
-            0,
-          ],
-        );
+          // Store as a new semantic trace.
+          const now = Date.now();
+          const id = `insight_${now}_${derived}`;
 
-        derived++;
+          await trx.run(
+            `INSERT INTO ${this.brain.tables.memory_traces}
+               (brain_id, id, type, scope, scope_id, content, strength, created_at, retrieval_count, tags, emotions, metadata, deleted)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [
+              this.brain.brainId,
+              id,
+              'semantic',
+              owner.scope,
+              owner.scopeId,
+              insight.trim(),
+              0.7,
+              now,
+              0,
+              JSON.stringify(['derived', 'insight']),
+              JSON.stringify({}),
+              JSON.stringify(buildInitialTraceMetadata(
+                { sourceCluster: clusterId, ...owner.named },
+                { scopeId: owner.scopeId },
+              )),
+              0,
+            ],
+          );
+          return true;
+        });
+        if (stored) derived++;
       } catch {
-        // LLM failures are non-critical; skip this cluster.
+        // Skip the group if the model or the write fails.
       }
     }
 

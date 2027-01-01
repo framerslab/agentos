@@ -20,6 +20,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { MemoryTrace } from '../../../core/types.js';
+import { Memory } from '../../../io/facade/Memory.js';
 import { Brain } from '../../../retrieval/store/Brain.js';
 import { SqlMemoryGraph } from '../../../retrieval/store/SqlMemoryGraph.js';
 import { RetrievalFeedbackSignal } from '../../../retrieval/feedback/RetrievalFeedbackSignal.js';
@@ -88,6 +89,8 @@ async function insertTrace(
     id: string;
     type?: string;
     scope?: string;
+    scopeId?: string;
+    metadata?: Record<string, unknown>;
     content: string;
     strength?: number;
     createdAt?: number;
@@ -101,13 +104,14 @@ async function insertTrace(
   const now = Date.now();
   await brain.run(
     `INSERT INTO memory_traces
-       (brain_id, id, type, scope, content, strength, created_at, last_accessed, retrieval_count, tags, emotions, metadata, deleted)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       (brain_id, id, type, scope, scope_id, content, strength, created_at, last_accessed, retrieval_count, tags, emotions, metadata, deleted)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       brain.brainId,
       opts.id,
       opts.type ?? 'episodic',
       opts.scope ?? 'user',
+      opts.scopeId ?? '',
       opts.content,
       opts.strength ?? 1.0,
       opts.createdAt ?? now,
@@ -115,7 +119,7 @@ async function insertTrace(
       opts.retrievalCount ?? 0,
       JSON.stringify(opts.tags ?? []),
       JSON.stringify(opts.emotions ?? {}),
-      '{}',
+      JSON.stringify(opts.metadata ?? {}),
       opts.deleted ?? 0,
     ],
   );
@@ -186,6 +190,23 @@ describe('ConsolidationLoop — Prune', () => {
 // ---------------------------------------------------------------------------
 
 describe('ConsolidationLoop — Merge', () => {
+  it('keeps identical embeddings apart across owners', async () => {
+    const { brain, graph } = await createTestEnv();
+    await insertTrace(brain, { id: 'a', scopeId: 'alice', content: 'Dark mode' });
+    await insertTrace(brain, { id: 'b', scopeId: 'bob', content: 'Night mode' });
+    const embedFn = async (texts: string[]) => texts.map(() => [1, 0]);
+    expect((await new ConsolidationLoop(brain, graph, { embedFn }).run()).merged).toBe(0);
+  });
+
+  it('merges summaries only when they name the same contributors in any order', async () => {
+    const { brain, graph } = await createTestEnv();
+    for (const contributorIds of [['a', 'b'], ['a', 'c'], ['b', 'a']]) {
+      await insertTrace(brain, { id: contributorIds.join(''), content: 'Notes', metadata: { contributorIds } });
+    }
+    expect((await new ConsolidationLoop(brain, graph).run()).merged).toBe(1);
+    expect(await isDeleted(brain, 'ac')).toBe(false);
+  });
+
   it('does not merge, derive from or compact tagged and metadata-only episodes', async () => {
     const { brain, graph } = await createTestEnv();
     const old = { createdAt: Date.now() - 9 * 86_400_000, retrievalCount: 8, lastAccessed: Date.now() };
@@ -333,6 +354,129 @@ describe('ConsolidationLoop — Strengthen', () => {
 // ---------------------------------------------------------------------------
 
 describe('ConsolidationLoop — Derive', () => {
+  async function connect(brain: Brain, graph: SqlMemoryGraph, owners: string[], thread = false) {
+    const ids: string[] = [];
+    for (const [i, owner] of owners.entries()) {
+      const id = `${owner}-${i}`;
+      const scope = thread ? 'thread' : 'user';
+      const scopeId = thread ? 'shared' : owner;
+      await insertTrace(brain, {
+        id, scope, scopeId, content: id,
+        metadata: thread ? { threadFiler: owner } : { scopeId },
+      });
+      await graph.addNode(id, { type: 'episodic', scope, scopeId, strength: 1, createdAt: Date.now() });
+      ids.push(id);
+    }
+    await graph.recordCoActivation(ids);
+  }
+
+  it.each(['delete', 'split', 'encode'])('checks sources again after a pending call (%s)', async (change) => {
+    const { brain, graph } = await createTestEnv();
+    const memory = await Memory.fromBrain(brain);
+    await connect(brain, graph, ['team/a', 'team/a', 'team/a', 'b', 'b']);
+    let entered!: () => void;
+    let resume!: () => void;
+    const started = new Promise<void>((resolve) => { entered = resolve; });
+    const answer = new Promise<void>((resolve) => { resume = resolve; });
+    const llmInvoker = vi.fn(async (prompt: string) => {
+      entered();
+      await answer;
+      return 'Insight from ' + prompt;
+    });
+    const pending = new ConsolidationLoop(brain, graph, { llmInvoker }).run();
+    await started;
+    try {
+      await memory.deleteScope('user', 'b');
+      if (change === 'delete') await memory.deleteScope('user', 'team/a');
+      if (change === 'split') await brain.run("UPDATE memory_traces SET scope_id = 'other' WHERE id = 'team/a-0'");
+      if (change === 'encode') await memory.ensureEncodedScopeIds();
+    } finally {
+      resume();
+    }
+    await pending;
+    await memory.close();
+    expect(llmInvoker).toHaveBeenCalledTimes(1);
+    expect(llmInvoker.mock.calls[0]![0]).toContain('team/a-0');
+    const rows = await brain.all<{ scope_id: string; metadata: string }>(
+      "SELECT scope_id, metadata FROM memory_traces WHERE type = 'semantic'",
+    );
+    expect(rows.map((row) => row.scope_id)).toEqual(change === 'encode' ? ['team%2Fa'] : []);
+    if (change === 'encode') expect(JSON.parse(rows[0]!.metadata).scopeId).toBe('team%2Fa');
+  });
+
+  it('limits eligible groups after splitting clusters and leaves out inactive notes', async () => {
+    const { brain, graph } = await createTestEnv();
+    await connect(brain, graph, ['a', 'b', 'c', 'd', 'e', 'f']);
+    await connect(brain, graph, ['g', 'g', 'g', 'g', 'g']);
+    await brain.run("UPDATE memory_traces SET deleted = 1 WHERE id = 'g-0'");
+    const llmInvoker = vi.fn(async (_prompt: string) => 'A single insight');
+    await new ConsolidationLoop(brain, graph, { llmInvoker }).run({ maxDerivedPerCycle: 1 });
+    expect(llmInvoker).toHaveBeenCalledTimes(1);
+    expect(llmInvoker.mock.calls[0]![0]).toContain('g-1');
+    expect(llmInvoker.mock.calls[0]![0]).not.toContain('g-0');
+  });
+
+  it('keeps thread filers apart and carries the filer to the insight', async () => {
+    const { brain, graph } = await createTestEnv();
+    await connect(brain, graph, ['a', 'a', 'a', 'b', 'b'], true);
+    const llmInvoker = vi.fn(async (_prompt: string) => 'A thread insight');
+    await new ConsolidationLoop(brain, graph, { llmInvoker }).run();
+    expect(llmInvoker).toHaveBeenCalledTimes(2);
+    const rows = await brain.all<{ metadata: string }>("SELECT metadata FROM memory_traces WHERE type = 'semantic'");
+    expect(rows.map((row) => JSON.parse(row.metadata).threadFiler).sort()).toEqual(['a', 'b']);
+  });
+
+  it('merges repeated contributors once and preserves identical notes from separate filers', async () => {
+    const { brain, graph } = await createTestEnv();
+    for (const [id, threadFiler, contributorIds] of [
+      ['one', 'a', ['a', 'b', 'b']], ['two', 'a', ['b', 'a']], ['three', 'b', ['b', 'a']],
+    ] as const) {
+      await insertTrace(brain, {
+        id, content: 'Same', scope: 'thread', scopeId: 'shared', retrievalCount: id === 'three' ? 0 : 1,
+        metadata: { threadFiler, contributorIds },
+      });
+    }
+    expect((await new ConsolidationLoop(brain, graph).run()).merged).toBe(1);
+    expect(await isDeleted(brain, 'three')).toBe(false);
+    expect([await isDeleted(brain, 'one'), await isDeleted(brain, 'two')].filter(Boolean)).toHaveLength(1);
+  });
+
+  it.each([5, 1])('derives separate insights with a limit of %i calls', async (maxDerivedPerCycle) => {
+    const { brain, graph } = await createTestEnv();
+    const ids = ['bob1', 'bob2', 'carol1', 'alice1', 'alice2', 'alice3'];
+    for (const id of ids) {
+      const scopeId = id.slice(0, -1);
+      await insertTrace(brain, {
+        id, content: id, scope: 'thread', scopeId: scopeId === 'bob' ? '' : scopeId,
+        metadata: { scopeId, turnUserId: scopeId, contributorIds: [scopeId] },
+      });
+      await graph.addNode(id, { type: 'episodic', scope: 'thread', scopeId, strength: 1, createdAt: Date.now() });
+    }
+    await graph.recordCoActivation(ids);
+    const prompts: string[] = [];
+    const llmInvoker = async (prompt: string) => {
+      prompts.push(prompt);
+      return prompt.includes('alice1') ? 'First insight' : 'Second insight';
+    };
+    const result = await new ConsolidationLoop(brain, graph, { llmInvoker }).run({ maxDerivedPerCycle });
+    const owners = maxDerivedPerCycle === 1 ? ['alice'] : ['alice', 'bob'];
+    expect(result.derived).toBe(owners.length);
+    expect(prompts.map((prompt) => prompt.split('\n\n')[1]!.split('\n').sort())).toEqual(
+      owners.map((owner) => ids.filter((id) => id.startsWith(owner))),
+    );
+    const rows = await brain.all<{ scope: string; scope_id: string; metadata: string; content: string }>(
+      "SELECT scope, scope_id, metadata, content FROM memory_traces WHERE type = 'semantic' ORDER BY scope_id",
+    );
+    expect(rows.map((row) => row.scope_id)).toEqual(owners);
+    for (const row of rows) {
+      expect(row.scope).toBe('thread');
+      expect(row.content).toBe(row.scope_id === 'alice' ? 'First insight' : 'Second insight');
+      expect(JSON.parse(row.metadata)).toMatchObject({
+        scopeId: row.scope_id, turnUserId: row.scope_id, contributorIds: [row.scope_id],
+      });
+    }
+  });
+
   it('creates a new semantic trace from LLM insight when clusters exist', async () => {
     const { brain, graph } = await createTestEnv();
 
