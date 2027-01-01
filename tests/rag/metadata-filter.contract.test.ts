@@ -68,6 +68,8 @@ const cases: {
   { name: 'literal dot', metadata: { 'a.b': 'c' }, filter: { 'a.b': 'c' }, expected: true },
   { name: 'unknown operator', metadata: { tag: 'a' }, filter: { tag: { $bad: 'a' } } as unknown as MetadataFilter, expected: /is not a filter operator/ },
   { name: 'missing array', metadata: {}, filter: { tag: { $in: 'a' } } as unknown as MetadataFilter, expected: /needs an array/ },
+  { name: 'existence as text', metadata: {}, filter: { tag: { $exists: 'false' } } as unknown as MetadataFilter, expected: /needs true or false/ },
+  { name: 'text search for a number', metadata: { tag: '12' }, filter: { tag: { $textSearch: 12 } } as unknown as MetadataFilter, expected: /needs a string/ },
   { name: 'no defined operator', metadata: {}, filter: { tag: { $eq: undefined } }, expected: /holds no condition/ },
 ];
 

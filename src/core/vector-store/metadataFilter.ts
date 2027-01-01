@@ -24,6 +24,12 @@ export function checkMetadataFilter(filter: MetadataFilter | undefined, storeNam
       if ((operator === '$in' || operator === '$nin' || operator === '$all') && !Array.isArray(value)) {
         throw new Error(`${storeName}: ${operator} on the metadata key '${key}' needs an array.`);
       }
+      if (operator === '$exists' && typeof value !== 'boolean') {
+        throw new Error(`${storeName}: $exists on the metadata key '${key}' needs true or false.`);
+      }
+      if (operator === '$textSearch' && typeof value !== 'string') {
+        throw new Error(`${storeName}: $textSearch on the metadata key '${key}' needs a string.`);
+      }
       defined = true;
     }
     if (!defined) throw new Error(`${storeName}: the filter on the metadata key '${key}' holds no condition.`);
