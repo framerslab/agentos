@@ -356,14 +356,12 @@ test('the claims subpaths verify signed evidence read back from a sealed bundle'
   assert.equal((await readBackBundle(store, 'evidence', digest)).ok, false);
 });
 
-test('pnpm security overrides keep transitive grpc-js, ws, mongoose, mongodb, glob, and js-yaml above patched floors', () => {
+test('the overrides and the lock file keep transitive grpc-js, ws, mongodb, glob, and js-yaml above patched floors', () => {
   const overrides = pkg.pnpm?.overrides ?? {};
   assert.equal(overrides['@grpc/grpc-js'], '>=1.14.7');
   assert.equal(overrides['glob@^15.0.0'], '15.0.20');
   assert.equal(overrides['js-yaml@^3.0.0'], '3.15.3');
   assert.equal(overrides['js-yaml@^4.0.0'], '4.3.3');
-  assert.equal(overrides.mongoose, '8.24.15');
-  assert.equal(overrides['mongodb@~6.20.0'], '6.22.0');
   assert.equal(overrides['ws@<5.2.10'], '5.2.10');
   assert.equal(overrides['ws@^7.0.0'], '7.5.16');
   assert.equal(overrides['ws@^8.0.0'], '8.23.4');
@@ -393,5 +391,13 @@ test('pnpm security overrides keep transitive grpc-js, ws, mongoose, mongodb, gl
   assert.equal(meetsSemverFloor([15, 0, 14, true], [15, 0, 14]), false);
   for (const entry of modernGlobVersions) {
     assert.ok(meetsSemverFloor(entry, [15, 0, 14]), `glob@${entry.slice(0, 3).join('.')} is in vulnerable >=9.2.0 <15.0.14 range`);
+  }
+
+  // `natural` brings the MongoDB driver in; 7.9.0 is the first release with no open advisory.
+  const mongoVersions = [...lockfile.matchAll(/^  mongodb@(\d+)\.(\d+)\.(\d+)(-[^+':(\s]+)?(?:\+[^':(\s]+)?(?:\([^)]*\))?:$/gm)]
+    .map(([, major, minor, patch, pre]) => [Number(major), Number(minor), Number(patch), Boolean(pre)]);
+  assert.ok(mongoVersions.length > 0, 'pnpm-lock.yaml resolves mongodb');
+  for (const entry of mongoVersions) {
+    assert.ok(meetsSemverFloor(entry, [7, 9, 0]), `mongodb@${entry.slice(0, 3).join('.')} is below 7.9.0`);
   }
 });

@@ -57,6 +57,20 @@ describe('StatisticalUtilityAI', () => {
     ]);
   });
 
+  it('ends a sentence at a mark before a space or at the end of its line, and not inside a word', async () => {
+    const text = 'Open index.ts in v1.2.3. "Is it 3.5?" Yes!\nNo mark here\n\nThe end.';
+    expect(await statUtility.tokenize(text, { type: 'sentence' }))
+      .toEqual(['Open index.ts in v1.2.3.', '"Is it 3.5?"', 'Yes!', 'No mark here', 'The end.']);
+    expect(await statUtility.tokenize('Wait ! ? Go on', { type: 'sentence' })).toEqual(['Wait ! ?', 'Go on']);
+    expect(await statUtility.tokenize('', { type: 'sentence' })).toEqual(['']);
+  });
+
+  it('reads a long run of marks in one pass', async () => {
+    const start = performance.now();
+    expect(await statUtility.tokenize(`${' !'.repeat(50_000)}x`, { type: 'sentence' })).toHaveLength(2);
+    expect(performance.now() - start).toBeLessThan(1000);
+  });
+
   it('keeps the letters of any script, an accent included, inside one word', async () => {
     expect(await statUtility.tokenize('Привет мир, café crème')).toEqual(['привет', 'мир', 'café', 'crème']);
     // A letter and its accent written as two code points read as one letter.
