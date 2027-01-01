@@ -321,7 +321,7 @@ describe('Workflow delivery and storage', () => {
     const sessionId = 'workflow:weekly%3Aedition:draft%3Acopy';
     expect(judged).toEqual([{ chunk: [source], ragSources: [source], sessionId }]);
     expect(workflow.tasks['draft:copy'].error).toEqual({ message: failure, code: 'GUARDRAIL_BLOCKED' });
-    expect(retrieveContext).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ forUserId: undefined }));
+    expect(retrieveContext).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ forUserId: '', userId: undefined }));
     expect(ingestDocuments).not.toHaveBeenCalled();
     expect(memory).not.toHaveBeenCalled();
     expect(await os.getConversationHistory(sessionId, input.userId)).toBeNull();

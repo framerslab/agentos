@@ -1163,7 +1163,7 @@ export class GMIManager {
     }
   }
 
-  /** A step can search shared sources. A search without a user excludes filed conversation turns. */
+  /** A step can search shared sources. An empty `forUserId` prevents falling back to `userId` or a default metadataFilter user, excluding filed conversation turns. */
   private workflowSources(base: IRetrievalAugmentor): IRetrievalAugmentor {
     /** Only the host manages the source and its documents. */
     const readOnly = async (): Promise<never> => {
@@ -1171,7 +1171,7 @@ export class GMIManager {
     };
     return {
       augmenterId: base.augmenterId,
-      retrieveContext: (query, options) => base.retrieveContext(query, { ...options, forUserId: undefined }),
+      retrieveContext: (query, options) => base.retrieveContext(query, { ...options, forUserId: '', userId: undefined }),
       checkHealth: () => base.checkHealth(),
       embedTexts: (texts) => base.embedTexts(texts),
       initialize: readOnly,
