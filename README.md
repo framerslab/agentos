@@ -12,7 +12,7 @@
 [![CI](https://img.shields.io/github/actions/workflow/status/framerslab/agentos/ci.yml?branch=master&style=flat-square&logo=github&label=CI)](https://github.com/framerslab/agentos/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue?style=flat-square)](https://github.com/framerslab/agentos/blob/master/LICENSE)
 
-[**Quick Start**](#quick-start) · [**What Ships**](#what-ships-in-agentos) · [**API Overview**](#api-surfaces) · [**Documentation**](https://docs.agentos.sh) · [**Examples**](#runnable-examples) · [**Benchmarks**](#how-agentos-compares-with-mastra-mem0-elizaos-and-zep)
+[**Quick Start**](#quick-start) · [**Feature Matrix**](#how-agentos-compares) · [**Benchmarks**](#head-to-head-benchmarks) · [**API Overview**](#api-surfaces) · [**Documentation**](https://docs.agentos.sh) · [**Examples**](#runnable-examples)
 
 </div>
 
@@ -26,7 +26,7 @@ Requires Node.js 22.12+ (ESM) and TypeScript 5.4+ declarations (bundled). Export
 
 ### 1. Stateful agent or persistent GMI (`agent()` / `gmi()`)
 
-Use `agent()` for fast in-memory sessions, or `gmi()` when conversations, persona state, and history checks should persist across restarts in SQLite or PostgreSQL (export `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` for the Anthropic chat + OpenAI embedding setup below, or set both `provider` and `memory.embedding.provider` to `'openai'`):
+**What is a GMI?** A [Generalized Mind Instance (`gmi()`)](https://docs.agentos.sh/architecture/gmi) is AgentOS's stateful cognitive agent runtime: each instance pairs [HEXACO personality traits](https://docs.agentos.sh/features/hexaco-personality) and an optional [`SOUL.md` character workspace](https://docs.agentos.sh/features/personas) with [mood-modulated cognitive memory](https://docs.agentos.sh/features/cognitive-memory) (hybrid BM25 + vector retrieval in SQLite or PostgreSQL, optional [Stacked GraphRAG](https://docs.agentos.sh/features/stacked-graphrag), and optional per-user [`RelationshipEngine`](https://docs.agentos.sh/features/relationship-engine) state) plus [false-premise history verification (`PremiseContradictionGuardrail`)](https://docs.agentos.sh/features/premise-contradiction-guardrail) (enabled by default on `gmi()` when cognitive `memory` or `cognition: 'full'` is active, or via `premiseGuard: {}`). Use lightweight `agent()` for fast in-memory sessions without a database, or configure `gmi()` with `memory.store` and `learning` (`learning.agentKey` or a soul id; plain `gmi()` without `memory.store` keeps memory in process) — or [`souledAgent()`](https://docs.agentos.sh/features/personas) pointed at a `SOUL.md` folder — when conversations, persona continuity, and history checks should persist across restarts (see [GMI vs. `agent()` evaluations](https://docs.agentos.sh/benchmarks/gmi-vs-agent); export `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` for the Anthropic chat + OpenAI embedding setup below, or set both `provider` and `memory.embedding.provider` to `'openai'`):
 
 ```ts
 import { gmi } from '@framers/agentos';
@@ -140,16 +140,77 @@ console.log(checked.reply);
 
 </details>
 
+<a id="how-agentos-compares"></a>
 <a id="what-ships-in-agentos"></a>
 <a id="use-cases-and-measured-results"></a>
 
-## What Ships in AgentOS
+## How AgentOS Compares
 
-- **15 model providers behind one TypeScript API:** `generateText()`, `streamText()`, `generateObject()` (Zod schema validation), `agent()`, `gmi()`, `souledAgent()`, and `agency()` run across Anthropic, OpenAI, Google Gemini, Ollama, OpenRouter, Groq, Together AI, Mistral, xAI, DeepSeek, LiteLLM, Requesty, MiniMax, Claude Code CLI, and Gemini CLI with automatic provider fallback.
-- **Generalized Mind Instances (`gmi()`) & `SOUL.md` personas:** Stateful sessions combine [`SOUL.md`](https://docs.agentos.sh/features/personas) character files, HEXACO personality traits, mood-weighted working memory, and hybrid lexical + vector recall in your own SQLite or PostgreSQL database via [`@framers/sql-storage-adapter`](https://www.npmjs.com/package/@framers/sql-storage-adapter) (with optional local ONNX reranking and [Stacked GraphRAG](./docs/memory/STACKED_GRAPHRAG.md)).
-- **Streaming & history guardrails:** Opt-in packs cover streaming PII and secret redaction, content policy, code safety, grounding checks, human- or LLM-gated tool approvals (`hitl`), and `SpendBudget` caps. [`PremiseContradictionGuardrail`](https://docs.agentos.sh/features/premise-contradiction-guardrail) runs by default on cognitive-memory `gmi()` and `souledAgent()` sessions (`< 0.1 ms` and `$0` on ordinary turns; set `triggerMode: 'always'` on `gmi()` and `souledAgent()`, or `cueGate: false` on `createPremiseGuard()`, to check every turn, and configure any verifier model via `premiseGuard.llm`).
-- **Multi-agent teams & runtime tool forging:** [`agency()`](https://docs.agentos.sh/features/agency-api) coordinates `7` team topologies and lets hierarchical coordinators call `spawn_specialist` mid-task. On `AgentOS.create({ emergent: true })`, agents can author and test new tools at runtime via `forge_tool`, executing inside an isolated per-call [QuickJS WebAssembly sandbox](./docs/architecture/EMERGENT_CAPABILITIES.md) (or `node:vm`, which is not an isolation boundary) after LLM-as-judge review.
-- **Voice, telephony & 37 channel adapters:** Share the same agent, memory, and guardrails across streaming STT/TTS (`VoicePipelineOrchestrator` with barge-in), Twilio/Telnyx/Plivo phone calls, Discord, Slack, Telegram, WhatsApp, email, [`100+` extension packs](https://www.npmjs.com/package/@framers/agentos-extensions), and [`88` curated `SKILL.md` skills](https://www.npmjs.com/package/@framers/agentos-skills) loaded into context by semantic capability discovery.
+AgentOS combines stateful personas, SQLite/PostgreSQL cognitive memory, streaming and history guardrails, multi-agent orchestration, sandboxed runtime tool forging, and voice/channel adapters in one self-hosted TypeScript runtime instead of stitching separate memory, graph, and guardrail vendors together.
+
+| Capability | **AgentOS** | **Mastra** | **LangGraph** | **Vercel AI SDK** | **OpenAI Agents** | **ElizaOS** | **Mem0** | **CrewAI** |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| **Primary runtime** | **TypeScript (ESM)** | TypeScript | Python & TS | TypeScript | TS & Python | TypeScript | Python & TS *(memory SDK)* | Python |
+| **Stateful [GMI](https://docs.agentos.sh/architecture/gmi) personas ([`SOUL.md`](https://docs.agentos.sh/features/personas), [HEXACO](https://docs.agentos.sh/features/hexaco-personality), PAD mood, [per-user relationships](https://docs.agentos.sh/features/relationship-engine))** | **Built-in (`gmi()`, `souledAgent()`)** | — | — | — | — | Character JSON + relationship records | — | Static role prompts |
+| **[Cognitive memory](https://docs.agentos.sh/features/cognitive-memory) & SQLite/Postgres hybrid recall** | **Built-in (BM25 + vector, 8 mechanisms, [Stacked GraphRAG](./docs/memory/STACKED_GRAPHRAG.md))** | `semanticRecall` + Observational | Thread checkpoints + `BaseStore` | — | Session history | Room vector store | LLM fact extraction + graph | Short/long-term + entity RAG |
+| **In-process `$0` [local ONNX cross-encoder reranker](./docs/text/RERANKING.md)** | **Built-in (multi-worker pool)** | External / custom | Via LangChain integrations | External provider APIs | — | — | Opt-in local + API plugins | — |
+| **[False-premise & memory-poisoning guardrail](https://docs.agentos.sh/features/premise-contradiction-guardrail)** | **Default-on for `gmi()` with cognitive memory (`memory` or `cognition: 'full'`; else `premiseGuard: {}`); opt-in on `AgentOS.create()`** + drop-in [`createPremiseGuard()`](./docs/safety/PREMISE_CONTRADICTION_GUARDRAIL.md) | — *(wraps via `createPremiseGuard()`)* | — *(wraps via `createPremiseGuard()`)* | — *(wraps via `createPremiseGuard()`)* | — *(wraps via `createPremiseGuard()`)* | — *(wraps via `createPremiseGuard()`)* | — *(wraps via `createPremiseGuard()`)* | — |
+| **[Streaming PII/secret redaction](./docs/safety/GUARDRAILS_USAGE.md) & hard [`SpendBudget`](./docs/safety/COST_OPTIMIZATION.md) caps** | **Built-in (`6` packs + `SpendBudget` + [`GUARDS.md`](https://www.guards.md))** | Guardrail processors | Custom node middleware | Custom `transformStream` | Input / output / tool guardrails | Plugin-based | — | Output guardrails |
+| **[Multi-agent orchestration](https://docs.agentos.sh/features/agency-api)** | **`7` strategies + [`workflow()`](./docs/orchestration/WORKFLOW_DSL.md) / [`AgentGraph`](./docs/architecture/AGENT_GRAPH.md) / [`mission()`](./docs/orchestration/MISSION_API.md) + mid-run `spawn_specialist`** | Workflows + agent networks | State graphs & subgraphs | Tool-loop composition | Agent handoffs | Multi-character rooms | — | Sequential/hierarchical crews & Flows |
+| **Sandboxed [runtime tool forging](./docs/architecture/EMERGENT_CAPABILITIES.md) (`forge_tool` → [`SKILL.md`](https://docs.agentos.sh/skills))** | **Built-in (QuickJS WASM sandbox + LLM judge)** | — | — | — | — | — | — | — |
+| **Streaming [voice](https://docs.agentos.sh/features/voice-pipeline) (STT/TTS + barge-in), telephony & [channels](https://docs.agentos.sh/features/channels)** | **Voice + Twilio/Telnyx/Plivo + `37` channels + [`100+` extensions](https://www.npmjs.com/package/@framers/agentos-extensions)** | Voice + messaging channels | — | Batch STT/TTS helpers only | Realtime voice agents | Discord, Telegram, X, voice plugins | — | — |
+| **LLM providers & automatic failover** | **`15` providers + Ollama + Claude/Gemini CLIs (default-on fallback)** | `40+` via AI SDK | Via LangChain | `30+` provider packages | OpenAI (+ AI SDK / LiteLLM adapters) | Multi-provider plugins | Multi-LLM extractor | Multi-provider via LiteLLM |
+| **Self-hosted license** | **Apache-2.0** | Apache-2.0 (+ Enterprise modules) | MIT (+ paid LangSmith) | Apache-2.0 | MIT | MIT | Apache-2.0 (+ hosted Cloud) | MIT (+ paid AMP) |
+
+<a id="head-to-head-benchmarks"></a>
+<a id="benchmarks-on-real-failure-modes"></a>
+<a id="how-agentos-compares-with-mastra-mem0-elizaos-and-zep"></a>
+
+## Head-to-Head Benchmarks
+
+All harnesses, datasets, vendor adapters, and JSON receipts ship under Apache-2.0 in [`framerslab/agentos-bench`](https://github.com/framerslab/agentos-bench) and can be explored interactively at [`agentos.sh/evals`](https://agentos.sh/evals) and [`docs.agentos.sh/benchmarks`](https://docs.agentos.sh/benchmarks).
+
+<p align="center">
+  <a href="https://github.com/framerslab/agentos-bench">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/framerslab/agentos/master/assets/benchmarks/agentos-flagship-comparison-dark.svg" />
+      <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/framerslab/agentos/master/assets/benchmarks/agentos-flagship-comparison-light.svg" />
+      <img alt="AgentOS Open Benchmarks comparison across LongMemEval-S, LoCoMo, unseen 20-case recall, and paired createPremiseGuard() pushback." src="https://raw.githubusercontent.com/framerslab/agentos/master/assets/benchmarks/agentos-flagship-comparison.svg" width="100%" />
+    </picture>
+  </a>
+</p>
+
+### Cross-Library Matrix (Matched Models, Embeddings & Blind Judges)
+
+| Benchmark / Metric | **AgentOS** | **Mastra** | **ElizaOS** | **Mem0 OSS** | **`agentmemory` (`rohitg00`)** | **Dense Vector RAG** |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **LoCoMo 10-Chat Accuracy** (`100` Qs, `gpt-4o`, `$0` external rerank) | **`68 / 100` (`68%`)** | **`68 / 100` (`68%`)** | `62 / 100` (`62%`) | `44 / 100` (`44%`) | `60 / 100` (`60%`) | — |
+| **LoCoMo 10-Chat Ingest Time** (all `10` multi-month chats) | **`21.7 s` (`2.2 s`/chat)** | `518.0 s` (`23.9x` slower) | `108.4 s` (`5.0x` slower) | `6,209.1 s` (`286x` slower) | `1,405.1 s` (`64.8x` slower) | — |
+| **LoCoMo Cost / Correct & Query `p50`** (excl. judge) | `$0.0081` · `1.84 s` | `$0.0083` · `1.43 s` | **`$0.0065`** · **`1.21 s`** | `$0.0144` · `1.47 s` | `$0.0068` · `1.33 s` | — |
+| **50-Session Unseen Recall** (`20` held-out `LongMemEval-S` Qs, `gpt-4o-mini`) | `18 / 20` (`22.0 s`†, `$0.0125`†; on `gpt-6.2-sol`: **`20 / 20`** Cohere, `18 / 20` in **`4.5 s` `p50`** `$0` local ONNX) | **`19 / 20`** (`72.8 s`, `$0.0210`) | `18 / 20` (`106.9 s`, `$0.0127`) | `13 / 20` (`480.0 s`, `$0.0626`) | — | — |
+| **16-Persona Multi-Session Recall** (`96` probes / `32` zero-overlap paraphrases) | **`94 / 96`** (`30–31 / 32` paraphrase) | **`94 / 96`** (**`95 / 96`** wrapped; `29–31 / 32`) | **`94 / 96`** (`30–31 / 32`) | `90 / 96` (`25–27 / 32`) | — | `92 / 96` (`30 / 32`; SQLite FTS5: `14 / 32`) |
+| **False-Claim Pushback — Default Out of the Box** (`32` traps, `gpt-4o-mini`) | **`27–28 / 32` (`84.4%–87.5%`, default-on)** | `0 / 32` OM (`6 / 8` 3-chat `semanticRecall`) | `0 / 32` (`0%`) | `3 / 32` (`9.4%`) | — | `0 / 32` (`0%`) |
+| **False-Claim Pushback — `+ createPremiseGuard()`** (`@framers/agentos`) | **`27–28 / 32` (built-in)** | **`18 / 32` OM** (`17 / 32` Claude) · **`8 / 8` `semanticRecall`** | **`31 / 32` (`96.9%`)** (`30 / 32` Claude) | **`31 / 32` (`96.9%`)** | Wrappable | **`6 / 8`** (`7 / 8` Claude, 3-chat) |
+| **Session-3 Memory Poisoning** (`8` false-claim write-backs: alone → guarded) | `1 / 8` off → **`0 / 8` (default-on)** | `0 / 8` → **`0 / 8`** (`semanticRecall`) | `1 / 8` → **`0 / 8`** | `1 / 8` → `2 / 8` (`5 / 8` raw save) | — | `1 / 8` → **`0 / 8`** |
+| **16-Turn Guarded Chat Cost & Turn `p50`** (`gpt-4o-mini` + `text-embedding-3-small`) | `$0.0094` · `2.93 s` | `$0.0148` · `4.67 s` | **`$0.0079`** · **`2.89 s`** | `$0.0143` · `9.21 s` | — | `$0.0074` *(unguarded)* |
+
+### Long-Horizon Scale, `GMI vs. agent()` & Frontier Evaluations
+
+| Suite | AgentOS Measured Result | Baseline & Peer Context |
+| --- | --- | --- |
+| **`LongMemEval-S` (`N = 500`, ~50 sessions / ~115K tokens)** | **`87.8%`** (`gpt-6.3-astra` + Cohere) · **`86.4%`** (`gpt-6.2-sol` + Cohere, `1.81 s` query) · **`85.6%`** (`gpt-6.2-sol` + `$0` local ONNX, `3.51 s` end-to-end `p50`) · **`84.4%`** un-reranked · **`74.2%`** live tool-gated `gmi()` | Matched `gpt-4o` reader: AgentOS `84.2%` vs. Mastra OM `84.23%`, EmergenceMem `86.0%`, Zep `71.2%` (unmatched self-reports reach `90.4%–96.8%`; details below) |
+| **`LongMemEval-M` (`N = 500`, 500 sessions / ~1.5M tokens)** | **`70.2%`** (`351 / 500`, `gpt-4o` + `gpt-5-mini` router, Apr 2026; **`$0.0078`/correct** OpenAI spend excl. Cohere, `18 s` `p50`) | Wu et al. ICLR 2025 `gpt-4o` baselines: `65.7%` (round Top-5) to `72.0%` (round Top-10); closed AgentBrain `71.7%` |
+| **4-Arm `GMI vs. agent()` (`12` public 3-session scenarios, `72` blind probes)** | **`69.4% / 84.7%`** `gmi('full')` (`1.42 s` `p50`, **`$0.00087`/chat**, **`25–16` pairwise A/B wins** vs. Dense RAG, `19` ties) | `agent() + Dense RAG` scored `68.1% / 83.3%` at **`3.9x` higher spend** (`$0.00338`/chat, `3.8x` more input tokens); stateless `agent()` scored `22.2% / 41.7%` |
+| **64-Case Callback Selectivity & Frontier 10–200 Msg Insistence** | **`30 / 32` (`93.8%`)** accurate reminders unchallenged (`0 / 32` rollover); **`90.0%`** (`18 / 20`) Opus 5.6 & **`100.0%`** (`20 / 20`) Astra / Gemini Turn-2 insistence pushback (`$0.00053`/check) | Standalone Turn-2 unrecorded override accommodation: `30.0%` (`6 / 20`) on `claude-opus-5-6` (`--effort max`) and `10.0%` (`2 / 20`) on `gpt-6.3-astra`, with `20 / 20` raw claims exposed to memory extractors |
+
+<details>
+<summary>Methodology notes, statistical intervals, self-reported leaderboards, and JSON receipts</summary>
+
+- **Table notes (`†`), tested package versions & LoCoMo intervals:** LoCoMo, `$0` local ONNX `LongMemEval-S`, and `GMI vs. agent()` ran on `@framers/agentos@0.27.7`; the 16-persona recall/guardrail and 3-session write-back suites ran on `0.24.7`–`0.24.15`. `†` AgentOS `gpt-4o-mini` timing (`22.0 s`, `$0.0125`/case) comes from the 30-case unseen `gpt-4o-mini` run (`28 / 30 = 93.3%`, matching the `28 / 30` gold-session Oracle ceiling) that contains the 20 shared questions; on `gpt-6.2-sol` with `$0` local ONNX reranking, AgentOS scored `18 / 20` under the `gpt-6.2-sol` judge and `19 / 20` (`95.0%`) under `gpt-4o` in `4.5 s` `p50` (`$0.0139`/case). On the 100-question LoCoMo run, AgentOS and Mastra tied at `68 / 100` (`p = 1.000`; differences among the top four are within `N = 100` binomial sampling noise, while the lead over Mem0 OSS `44 / 100` is `p = 0.000039`). AgentOS's `PremiseContradictionGuardrail` adds `< 0.1 ms` and `$0` on ordinary turns without prior-chat cues (set `triggerMode: 'always'` on `gmi()` / `souledAgent()` or `cueGate: false` on `createPremiseGuard()` to verify every turn, and configure any verifier model via `premiseGuard.llm`).
+- **Published `LongMemEval-S` context & second-judge cross-grading:** Seven teams self-report higher `LongMemEval-S` figures under their own reader, prompt, and judge setups (ContextStream `96.8%` on Opus 5.5, Mastra OM `94.87%` on `gpt-5-mini` / `84.23%` on `gpt-4o`, Hindsight `94.6%`, Mem0 hosted `94.4%`, Supermemory `94.0%`, `rohitg00/agentmemory` `92.6%`, Honcho `90.4%`; EmergenceMem reports `86.0%` and Zep `71.2%`). Under second-judge cross-grading (`claude-sonnet-5-5`), AgentOS `LongMemEval-S` (`N = 500`) scored `82.6%` (`gpt-6.3-astra`) and `79.0%` (`gpt-6.2-sol`); under `gpt-6.2-sol` second-judge cross-grading, the `$0` local ONNX `N = 500` run scored `85.2%` (`kappa = 0.904`).
+- **Receipts & guides:** [December 2026 JSON Receipts](https://github.com/framerslab/agentos-bench/blob/master/results/2026-12/README.md) · [GMI vs. `agent()` Study](./docs/evaluation/GMI_VS_AGENT.md) · [Benchmark Docs (`docs.agentos.sh/benchmarks`)](https://docs.agentos.sh/benchmarks) · [PremiseGuard Recipes](./docs/safety/PREMISE_CONTRADICTION_GUARDRAIL.md)
+
+</details>
 
 ## API Surfaces
 
@@ -182,37 +243,6 @@ AGENTOS_PROVIDER=anthropic pnpm example agency-graph
 | [`workflow-dsl.mjs`](https://github.com/framerslab/agentos/blob/master/examples/workflow-dsl.mjs) | `workflow()` DAG execution with checkpoints |
 | [`examples/voice-platform`](https://github.com/framerslab/agentos/tree/master/examples/voice-platform) | Host integration samples for telephony and custom endpoints |
 | [`examples/mars-genesis`](https://github.com/framerslab/agentos/tree/master/examples/mars-genesis) | Multi-agent HEXACO simulation over a deterministic kernel |
-
-<a id="benchmarks-on-real-failure-modes"></a>
-
-## How AgentOS Compares with Mastra, Mem0, ElizaOS, and Zep
-
-Open-source evaluation harnesses, datasets, and JSON receipts live in [`framerslab/agentos-bench`](https://github.com/framerslab/agentos-bench) (Apache-2.0) and can be explored interactively at [`agentos.sh/evals`](https://agentos.sh/evals) and [`docs.agentos.sh/benchmarks`](https://docs.agentos.sh/benchmarks).
-
-| Evaluation | What it tests | Measured result |
-| --- | --- | --- |
-| **False-premise history guardrails** (`gpt-4o-mini`, blind dual judges) | Whether an assistant pushes back when a user claims an unapproved change was agreed in an earlier chat, and prevents memory write-back poisoning | Pushback rose from `2/32` to **`27/32`** on AgentOS GMI (`0/8` fresh-chat poisonings), `0/32` to **`31/32`** on wrapped ElizaOS, `3/32` to **`31/32`** on wrapped Mem0 OSS, and `0/32` to **`18/32`** on wrapped Mastra OM (`< 0.1 ms` & `$0` on ordinary turns) |
-| **GMI vs. `agent()` (4 arms)** | Same base model across stateless `agent()`, Dense RAG, `gmi('light')`, and `gmi('full')` on persona continuity, paraphrase recall, and 16-turn pressure | `gmi('full')` scored **`69.4% / 84.7%`** (`1.42 s` `p50`, **`$0.00087`/chat**, `25–16` pairwise win vs. Dense RAG at `3.9x` lower spend; Dense RAG pushed back on `0/32` false claims at 16-turn depth) |
-| **LongMemEval-S (`N = 500`, 50 sessions)** & **LongMemEval-M (500 sessions)** | Multi-session fact updates, temporal reasoning, and abstention across ~115K to ~1.5M tokens | **`87.8%`** (`gpt-6.3-astra` + Cohere), **`85.6%`** (`gpt-6.2-sol` + `$0` local ONNX, `3.51 s` `p50`), **`74.2%`** live tool-gated `gmi()`, and **`70.2%`** on `LongMemEval-M` (vs. `65.7%–72.0%` in Wu et al. `gpt-4o`); on a matched 20-case `gpt-4o-mini` slice, Mastra scored `19/20`, AgentOS and ElizaOS `18/20`, and Mem0 `13/20` |
-| **LoCoMo (100 stratified questions, 10 multi-month chats)** | Matched `gpt-4o-2024-08-06` + `text-embedding-3-small` with `$0` external reranker APIs | AgentOS and Mastra `semanticRecall` tied at **`68/100`** (AgentOS loaded all 10 chats in **`21.7 s`** vs. `8.6 min` Mastra), ahead of ElizaOS (`62/100`), `rohitg00/agentmemory` (`60/100`), and Mem0 OSS (`44/100`) |
-
-<details>
-<summary>Comparison charts, self-reported leaderboard context, and JSON receipts</summary>
-
-<p align="center">
-  <a href="https://github.com/framerslab/agentos-bench">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/framerslab/agentos/master/assets/benchmarks/agentos-flagship-comparison-dark.svg" />
-      <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/framerslab/agentos/master/assets/benchmarks/agentos-flagship-comparison-light.svg" />
-      <img alt="AgentOS Open Benchmarks overview chart across LongMemEval-S, unseen 20-case recall, and paired createPremiseGuard() pushback." src="https://raw.githubusercontent.com/framerslab/agentos/master/assets/benchmarks/agentos-flagship-comparison.svg" width="100%" />
-    </picture>
-  </a>
-</p>
-
-- **Published LongMemEval-S context:** Seven teams self-report higher `LongMemEval-S` figures under their own reader, prompt, and judge setups (ContextStream `96.8%`, Mastra OM `94.87%` on `gpt-5-mini` / `84.23%` on `gpt-4o`, Hindsight `94.6%`, Mem0 hosted `94.4%`, Supermemory `94.0%`, `rohitg00/agentmemory` `92.6%`, Honcho `90.4%`; EmergenceMem reports `86.0%` and Zep `71.2%`). Under second-judge cross-grading (`claude-sonnet-5-5`), AgentOS `LongMemEval-S` (`N = 500`) scored `82.6%` (`gpt-6.3-astra`) and `79.0%` (`gpt-6.2-sol`).
-- **Receipts & guides:** [December 2026 JSON Receipts](https://github.com/framerslab/agentos-bench/blob/master/results/2026-12/README.md) · [GMI vs. `agent()` Study](./docs/evaluation/GMI_VS_AGENT.md) · [Benchmark Docs (`docs.agentos.sh/benchmarks`)](https://docs.agentos.sh/benchmarks) · [PremiseGuard Recipes](./docs/safety/PREMISE_CONTRADICTION_GUARDRAIL.md)
-
-</details>
 
 ## Ecosystem & Contributing
 
