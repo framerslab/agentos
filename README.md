@@ -52,7 +52,7 @@ AgentOS tied Mastra for the top strict score (`68/100`, exact McNemar `p = 1.000
 
 ## Quick Start
 
-Requires Node.js 22+ (ESM). TypeScript 5.4+ declarations ship in the package. Export `ANTHROPIC_API_KEY=sk-ant-...` to run the stateful session below (when memory must persist across process restarts with default-ON false-premise checks, pass `memory.store` with `learning` and `learning.agentKey` to [`gmi()`](#monthly-budget-recipes), or point [`souledAgent()`](https://docs.agentos.sh/features/personas) at a `SOUL.md` folder, which opens `memory/.store/memory.sqlite` by default; inline souls do not open a file store):
+Requires Node.js 22+ (ESM). TypeScript 5.4+ declarations ship in the package. Export `ANTHROPIC_API_KEY=sk-ant-...` to run the stateful session below (when memory must persist across process restarts with default-ON false-premise checks, pass `memory.store` with `learning` and `learning.agentKey` to [`gmi()`](https://docs.agentos.sh/architecture/gmi#gmis-from-agent), or point [`souledAgent()`](https://docs.agentos.sh/features/personas) at a `SOUL.md` folder, which opens `memory/.store/memory.sqlite` by default; inline souls do not open a file store):
 
 ```ts
 import { agent } from '@framers/agentos';
