@@ -7,7 +7,9 @@
  * per usage update, and an in-band provider error reaches the stream with
  * LLM_PROVIDER_ERROR.
  */
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { resolveStorageAdapter } from '@framers/sql-storage-adapter';
+import { reply } from './helpers/stubProviders';
 
 const provider = vi.hoisted(() => ({
   seenOptions: [] as Array<Record<string, unknown>>,
@@ -33,7 +35,7 @@ vi.mock('../../core/llm/providers/implementations/OpenAIProvider', () => {
   return { OpenAIProvider };
 });
 
-import { AgentOS } from '../AgentOS';
+import { AgentOS, type AgentOSConfig } from '../AgentOS';
 import { AgentOSResponseChunkType } from '../types/AgentOSResponse';
 import type { IPersonaDefinition } from '../../cognition/substrate/personas/IPersonaDefinition';
 import { GMIErrorCode } from '../../core/utils/errors.js';
@@ -44,8 +46,8 @@ const persona = {
   defaultModelCompletionOptions: { topP: 0.5, frequencyPenalty: 0.1, stopSequences: ['END'] },
 } as unknown as IPersonaDefinition;
 
-async function boot(): Promise<AgentOS> {
-  return AgentOS.create({ modelProviderManagerConfig: { providers: [{ providerId: 'openai', enabled: true, isDefault: true, config: { apiKey: 'test' } }] }, turnPlanning: { enabled: false }, personas: [persona] } as any);
+async function boot(extra: Partial<AgentOSConfig> = {}): Promise<AgentOS> {
+  return AgentOS.create({ modelProviderManagerConfig: { providers: [{ providerId: 'openai', enabled: true, isDefault: true, config: { apiKey: 'test' } }] }, turnPlanning: { enabled: false }, personas: [persona], ...extra } as any);
 }
 
 async function collect(agentos: AgentOS, sessionId: string): Promise<any[]> {
@@ -77,6 +79,35 @@ describe('a runtime turn under the GMI step contract', () => {
     expect(chunks.some((c) => c.type === AgentOSResponseChunkType.ERROR)).toBe(false);
     expect(chunks.find((c) => c.type === AgentOSResponseChunkType.FINAL_RESPONSE)?.usage).toMatchObject({ promptTokens: 4, completionTokens: 1, totalTokens: 5 });
     expect(log.mock.calls.some((call) => String(call[0]).includes('UsageUpdate from GMI'))).toBe(false);
+  });
+
+  it('separates step text once on the stream, in the final reply and in storage', async () => {
+    const db = await resolveStorageAdapter({ filePath: ':memory:', priority: ['better-sqlite3', 'sqljs'], quiet: true });
+    onTestFinished(async () => { await db.close(); });
+    booted = await boot({
+      storageAdapter: db,
+      conversationManagerConfig: { persistenceEnabled: true, tablePrefix: '' },
+      orchestratorConfig: { enableConversationalPersistence: true },
+      tools: { lookup: { description: 'Look it up.', execute: async () => 'Found.' } },
+    });
+    for (const [sessionId, answer, expected] of [
+      ['s-gap', 'Found it.', 'Let me check.\n\nFound it.'],
+      ['s-break', '\nFound it.', 'Let me check.\nFound it.'],
+    ] as const) {
+      provider.replies.push(
+        reply.tools([{ id: 'call-1', name: 'lookup', args: {} }], 'Let me check.'),
+        reply.text(answer),
+      );
+      const chunks = await collect(booted, sessionId);
+      const joined = chunks.filter(c => c.type === AgentOSResponseChunkType.TEXT_DELTA).map(c => c.textDelta).join('');
+      expect(joined).toBe(expected);
+      expect(chunks.find(c => c.type === AgentOSResponseChunkType.FINAL_RESPONSE))
+        .toMatchObject({ finalResponseText: joined, finalResponseTextPlain: joined });
+      const replies = await db.all<{ content: string }>(
+        "SELECT content FROM conversation_messages WHERE conversation_id = ? AND role = 'assistant'", [sessionId],
+      );
+      expect(replies).toEqual([{ content: joined }]);
+    }
   });
 
   it('reports an in-band provider error with LLM_PROVIDER_ERROR', async () => {

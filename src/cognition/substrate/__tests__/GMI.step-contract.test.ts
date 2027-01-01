@@ -31,7 +31,7 @@ describe('GMI step contract (runtime path)', () => {
     ]);
     const steps = of(chunks, GMIOutputChunkType.STEP_FINISHED).map((c) => c.content);
     expect(steps.map((s) => [s.stepIndex, s.text, s.finishReason])).toEqual([[0, 'Let me check.', 'tool_calls'], [1, '', 'tool_calls'], [2, 'Found it.', 'stop']]);
-    expect(output.responseText).toBe('Let me check.Found it.');
+    expect(output.responseText).toBe('Let me check.\n\nFound it.');
   });
 
   it('a provider that sends no deltas gets its final content emitted once', async () => {

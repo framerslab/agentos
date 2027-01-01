@@ -63,6 +63,7 @@ import { customModelParamsAsSent } from '../../core/llm/providers/openrouter-onl
 import { cliConversationOverheadTokensOf, cliToolPromptOf, cliUserMessageTextOf, escapeCliText, isCliTextProvider } from '../../core/llm/providers/cliRequestText';
 import type { ZodType } from 'zod';
 import type { CompletionAttempt, CompletionOutcome, CompletionResolution, CompletionRoute } from '../../api/runtime/completionGateway.js';
+import { stepGap } from '../../api/runtime/stepText.js';
 import { gmiTurnFinishReason } from '../../api/runtime/gmiFinishReason.js';
 import { checkStructuredReply, resolveStructuredReply, STRUCTURED_REPLY_REFUSED_ISSUE, structuredRepairMessage, StructuredReplyConfigError, type StructuredReplyOutput } from '../../api/runtime/structuredReply.js';
 import type { AgencyLaunchFrame } from '../../api/runtime/agencyLaunch/types';
@@ -3515,7 +3516,6 @@ export class GMI implements IGMI {
 
               if (chunk.responseTextDelta) {
                 currentIterationTextResponse += chunk.responseTextDelta;
-                aggregatedResponseText += chunk.responseTextDelta; // Aggregate for final output
                 if (!structuredReply || structuredReply.streamDeltas) {
                   yield this.createOutputChunk(turnInput.interactionId, GMIOutputChunkType.TEXT_DELTA, chunk.responseTextDelta, { usage: chunk.usage });
                 }
@@ -3564,7 +3564,6 @@ export class GMI implements IGMI {
               // A provider that sends no deltas: its final content is the step's text, emitted once.
               if (chunk.isFinal && !textDeltaEmitted && typeof choice?.message?.content === 'string' && choice.message.content.length > 0) {
                 currentIterationTextResponse = choice.message.content;
-                aggregatedResponseText += choice.message.content;
                 if (!structuredReply || structuredReply.streamDeltas) {
                   yield this.createOutputChunk(turnInput.interactionId, GMIOutputChunkType.TEXT_DELTA, choice.message.content, { usage: chunk.usage });
                 }
@@ -3667,6 +3666,11 @@ export class GMI implements IGMI {
         if (stepCacheDiagnostics) {
           const responseId = stepFinalChunk?.id;
           stepCacheDiagnostics = { previousMessageId: typeof responseId === 'string' && responseId.length > 0 ? responseId : null };
+        }
+
+        if (currentIterationTextResponse) {
+          if (!structuredReply) aggregatedResponseText += stepGap(aggregatedResponseText, currentIterationTextResponse);
+          aggregatedResponseText += currentIterationTextResponse;
         }
 
         // The step boundary: the step's own text, finish reason, hop and usage.

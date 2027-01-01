@@ -45,4 +45,6 @@ No surface acts on `security` or `permissions`: AgentOS ties no policy to a secu
 
 ## Choosing
 
+`processRequest()` ends with the text of every step, adding a blank line between steps when the model left no whitespace there. `gmi()` and `agent()` return the text of the last step that produced any.
+
 Use the lightweight path for a call, a session with tools, or a roster of agents over one request. Use `agent({ runtime: 'gmi' })` when an agent's sessions need a persona, mood, sentiment-triggered metaprompts or cognitive memory in process; it also loads extension packs, runs their guardrails and a call's `guards` at every stage, and retrieves through an augmentor the host built ([Extensions, guardrails and retrieval](./GMI.md#extensions-guardrails-and-retrieval)), and it refuses `voice` and `channels` with a typed error. Use the runtime when the agent must sit behind channels, build its retrieval pipeline from configuration, forge tools, or serve personas loaded from definitions.
