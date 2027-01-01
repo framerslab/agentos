@@ -5,7 +5,7 @@ import { createExternalToolProxyTool, normalizeExternalToolRegistry, type Extern
 
 /** A resumed call can precede temporary registration. Check the same identity its proxy will have. */
 export async function registeredToolRefusal(
-  runtime: Pick<IAgentOS, 'getToolOrchestrator'> & Partial<Pick<IAgentOS, 'getGMIManager'>>,
+  runtime: Pick<IAgentOS, 'getToolOrchestrator'>,
   context: ToolExecutionContext,
   name: string,
   registered: ITool | undefined,
@@ -26,9 +26,8 @@ export async function registeredToolRefusal(
       execute: typeof entry === 'function' ? entry : entry.execute.bind(entry),
     });
   }
-  context.personaCapabilities ??= (runtime.getGMIManager
-    ? runtime.getGMIManager().getPersonaDefinition(context.personaId)?.allowedCapabilities
-    : orchestrator.getPersonaCapabilities?.(context.personaId)) ?? [];
+  // The orchestrator's lookup answers before the persona manager has started, where the manager's own getter throws.
+  context.personaCapabilities ??= orchestrator.getPersonaCapabilities?.(context.personaId) ?? [];
   const permission = await orchestrator.checkToolPermission({
     tool,
     personaId: context.personaId,

@@ -555,6 +555,15 @@ export class GMIManager {
     return Array.isArray(ids) ? [...ids] : ids;
   }
 
+  /**
+   * The capabilities a loaded persona is allowed, for a permission check that was given the persona's id alone. It
+   * never throws: a manager that has loaded no persona yet knows none.
+   */
+  public personaCapabilities(personaId: string): string[] | undefined {
+    const capabilities = this.allPersonaDefinitions.get(personaId)?.allowedCapabilities;
+    return capabilities && [...capabilities];
+  }
+
   public async listAvailablePersonas(userId?: string): Promise<Partial<IPersonaDefinition>[]> {
     this.ensureInitialized();
     const normalizedUserId = userId ?? 'anonymous_user';

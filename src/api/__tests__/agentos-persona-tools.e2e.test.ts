@@ -113,7 +113,9 @@ describe('Persona tool lists', () => {
     { toolIds: undefined, allowed: true },
     { toolIds: [], allowed: true },
     { toolIds: ['research', 'search'], allowed: true },
-    { toolIds: ['research'], allowed: false },
+    // A tool the host built over its own gate is one tool to the list: naming it is enough.
+    { toolIds: ['research'], allowed: true },
+    { toolIds: ['search'], allowed: false },
   ])('leaves step resolution to the host with toolIds $toolIds', async ({ toolIds, allowed }) => {
     const search = echoTool('search');
     const execute = vi.spyOn(search, 'execute');
@@ -128,7 +130,7 @@ describe('Persona tool lists', () => {
     expect(offered(first)).toEqual(allowed ? ['research'] : []);
     expect(execute).toHaveBeenCalledTimes(allowed ? 1 : 0);
     expect(next.messages.find((message) => message.tool_call_id === 'run')?.content)
-      .toContain(allowed ? 'topic' : "'search' is not among them");
+      .toContain(allowed ? 'topic' : "'research' is not among them");
   });
 
   it("uses the host's list when the host supplies one", async () => {

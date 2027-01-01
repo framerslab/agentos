@@ -214,10 +214,11 @@ export class ComposableToolBuilder {
     description: string,
     inputSchema: JSONSchemaObject,
     spec: ComposableToolSpec
-  ): ITool & { readonly stepTools: readonly string[] } {
+  ): ITool {
+    // A tool built here lists no steps: it runs them through its builder's own gate, so to a seat's allowlist and
+    // to a persona's tool list it is one tool, named by its own name.
     return {
       id: `composable:${name}`,
-      stepTools: [...new Set(spec.steps.map((step) => step.tool))],
       name,
       displayName: name,
       description,
