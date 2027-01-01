@@ -29,6 +29,8 @@ import type {
 import { EXTENSION_KIND_WORKFLOW } from '../extensions';
 import type { WorkflowDescriptor } from '../../extensions/types';
 import type { AgentOSOrchestrator } from './AgentOSOrchestrator';
+import type { AgentOSTenantRoutingConfig } from '../types/OrchestratorConfig';
+import { resolveOrganizationContext } from './organizationContext';
 import type { GMIManager } from '../../cognition/substrate/GMIManager';
 
 import { WorkflowEngine } from '../../orchestration/workflows/WorkflowEngine';
@@ -66,6 +68,8 @@ export interface WorkflowFacadeDependencies {
   workflowEngineConfig?: WorkflowEngineConfig;
   /** Optional caller-supplied workflow store; defaults to in-memory. */
   workflowStore?: IWorkflowStore;
+  /** The routing rules used for chat turns. */
+  tenantRouting?: AgentOSTenantRoutingConfig;
   /** Supplies the guardrails active when each GMI step starts. */
   stepGuardrails?: WorkflowRuntimeDependencies['stepGuardrails'];
 }
@@ -291,13 +295,13 @@ export class WorkflowFacade {
         { definitionId },
       );
     }
+    const organizationId = resolveOrganizationContext(this.deps.tenantRouting, options.organizationId ?? input.organizationId);
     return this.workflowEngine.startWorkflow({
-      input,
+      input: { ...input, organizationId },
       definition,
       workflowId: options.workflowId,
       conversationId: options.conversationId,
       createdByUserId: options.createdByUserId,
-      organizationId: options.organizationId,
       context: options.context,
       roleAssignments: options.roleAssignments,
       metadata: options.metadata,

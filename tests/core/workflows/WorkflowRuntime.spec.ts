@@ -129,30 +129,34 @@ const buildRuntime = (options: RuntimeOptions = {}) => {
 async function startExtensions(tasks: WorkflowTaskDefinition[], executor: WorkflowExtensionExecutor) {
   const definition = { ...baseWorkflowDefinition, tasks };
   const engine = new WorkflowEngine();
-  await engine.initialize({}, { store: new InMemoryWorkflowStore() });
+  const store = new InMemoryWorkflowStore();
+  await engine.initialize({}, { store });
   await engine.registerWorkflowDescriptor({ definition });
   const extensionManager = new ExtensionManager();
   await extensionManager.getRegistry<WorkflowExtensionExecutor>(EXTENSION_KIND_WORKFLOW_EXECUTOR).register({
     id: 'check', kind: EXTENSION_KIND_WORKFLOW_EXECUTOR, payload: executor, metadata: {}, priority: 0,
   });
+  const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
   const runtime = new WorkflowRuntime({
-    workflowEngine: engine, extensionManager, gmiManager: {} as GMIManager, toolOrchestrator: {} as IToolOrchestrator,
+    workflowEngine: engine, extensionManager, logger, gmiManager: {} as GMIManager, toolOrchestrator: {} as IToolOrchestrator,
   });
   await runtime.start();
   const input = { userId: 'user', sessionId: 'session', textInput: null };
-  return { engine, runtime, start: (workflowId: string) => engine.startWorkflow({ workflowId, definition, input }) };
+  return { engine, runtime, store, logger, start: (workflowId: string) => engine.startWorkflow({ workflowId, definition, input }) };
 }
 
 describe('WorkflowRuntime', () => {
   const check: WorkflowTaskDefinition = {
     id: 'check', name: 'Check', executor: { type: 'extension', extensionId: 'check' },
   };
+  const review: WorkflowTaskDefinition = { id: 'review', name: 'Review', executor: { type: 'human' } };
 
   it('frees all four slots on cancellation even when extensions ignore the signal', async () => {
     const signals: AbortSignal[] = [];
     const tasks = ['a', 'b', 'c', 'd'].map((id) => ({ ...check, id }));
     const { engine, start, runtime } = await startExtensions(tasks, ({ workflow, signal }) => {
       if (workflow.workflowId === 'next') return { output: 'Done.' };
+      if (!signal) throw new Error('Missing step signal');
       signals.push(signal);
       return new Promise<never>(() => {});
     });
@@ -170,7 +174,68 @@ describe('WorkflowRuntime', () => {
     }
   });
 
-  it('writes ready and reruns the extension before releasing the dependent', async () => {
+  it('frees a slot for another step but waits for the old extension before a host retry', async () => {
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const tasks = ['check', 'a', 'b', 'c', 'next'].map((id) => ({ ...check, id }));
+    const calls: string[] = [];
+    const { engine, start, runtime } = await startExtensions(tasks, async ({ task }) => {
+      calls.push(task.id);
+      if (task.id !== 'next') await held;
+      return { output: task.id };
+    });
+    vi.useFakeTimers();
+    try {
+      const { workflowId } = await start('held');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(calls).toHaveLength(4);
+      const ready = { taskId: 'check', status: WorkflowTaskStatus.READY };
+      await engine.applyTaskUpdates(workflowId, [{ taskId: 'check', status: WorkflowTaskStatus.FAILED }]);
+      await engine.applyTaskUpdates(workflowId, [ready, ready]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(calls).toEqual(['check', 'a', 'b', 'c', 'next']);
+      expect((await engine.getWorkflow(workflowId))?.tasks.check.status).toBe(WorkflowTaskStatus.READY);
+      release();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(calls.slice(5)).toEqual(['check']);
+      expect((await engine.getWorkflow(workflowId))?.status).toBe(WorkflowStatus.COMPLETED);
+    } finally {
+      release();
+      vi.useRealTimers();
+      await runtime.stop();
+    }
+  });
+
+  it('drops a host retry when the old extension returns after a restart', async () => {
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const run = vi.fn<WorkflowExtensionExecutor>(async () => {
+      await held;
+      return { output: 'Late.' };
+    });
+    const { engine, start, runtime } = await startExtensions([check, review], run);
+    vi.useFakeTimers();
+    try {
+      const { workflowId } = await start('restart');
+      await vi.advanceTimersByTimeAsync(0);
+      await engine.applyTaskUpdates(workflowId, [
+        { taskId: 'check', status: WorkflowTaskStatus.FAILED },
+        { taskId: 'check', status: WorkflowTaskStatus.READY },
+      ]);
+      await runtime.stop();
+      await runtime.start();
+      release();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(run).toHaveBeenCalledTimes(1);
+      expect((await engine.getWorkflow(workflowId))?.tasks.check.status).toBe(WorkflowTaskStatus.READY);
+    } finally {
+      release();
+      vi.useRealTimers();
+      await runtime.stop();
+    }
+  });
+
+  it('waits one second after an extension answers ready before running it again', async () => {
     const calls: string[] = [];
     const { engine, start, runtime } = await startExtensions([
       check, { ...check, id: 'send', dependsOn: ['check'] },
@@ -178,14 +243,128 @@ describe('WorkflowRuntime', () => {
       calls.push(task.id);
       return calls.length === 1 ? { status: WorkflowTaskStatus.READY } : { output: 'Done.' };
     });
+    vi.useFakeTimers();
     try {
       await start('retry');
-      await vi.waitFor(async () => expect((await engine.getWorkflow('retry'))?.status).toBe(WorkflowStatus.COMPLETED));
+      await vi.advanceTimersByTimeAsync(999);
+      expect(calls).toEqual(['check']);
+      expect((await engine.getWorkflow('retry'))?.tasks.check.status).toBe(WorkflowTaskStatus.READY);
+      await vi.advanceTimersByTimeAsync(1);
+      expect((await engine.getWorkflow('retry'))?.status).toBe(WorkflowStatus.COMPLETED);
       expect(calls).toEqual(['check', 'check', 'send']);
       const events = (await engine.getWorkflowProgress('retry', new Date(0).toISOString()))?.recentEvents;
       expect(events?.filter((event) => event.type === 'task_status_changed' && event.taskId === 'check')
         .map((event) => event.payload?.status)).toEqual(['ready', 'in_progress', 'ready', 'in_progress', 'completed']);
     } finally {
+      vi.useRealTimers();
+      await runtime.stop();
+    }
+  });
+
+  it('leaves the slots free while polling and cancels the waits when the workflow ends', async () => {
+    const tasks = ['a', 'b', 'c', 'd', 'next'].map((id) => ({ ...check, id }));
+    const run = vi.fn<WorkflowExtensionExecutor>(({ task }) => (
+      task.id === 'next' ? { output: 'Done.' } : { status: WorkflowTaskStatus.READY }
+    ));
+    const { engine, start, runtime } = await startExtensions(tasks, run);
+    vi.useFakeTimers();
+    try {
+      const { workflowId } = await start('poll');
+      await vi.advanceTimersByTimeAsync(10);
+      expect(run).toHaveBeenCalledTimes(5);
+      expect((await engine.getWorkflow(workflowId))?.tasks.next.status).toBe(WorkflowTaskStatus.COMPLETED);
+      await engine.updateWorkflowStatus(workflowId, WorkflowStatus.CANCELLED);
+      expect(vi.getTimerCount()).toBe(0);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(run).toHaveBeenCalledTimes(5);
+    } finally {
+      vi.useRealTimers();
+      await runtime.stop();
+    }
+  });
+
+  it('retries the read, claim and result write without repeating the extension', async () => {
+    const run = vi.fn<WorkflowExtensionExecutor>(() => ({ output: 'Done.' }));
+    const { engine, start, runtime, store } = await startExtensions([check], run);
+    const unavailable = new Error('Store unavailable');
+    vi.spyOn(store, 'getInstance').mockResolvedValueOnce(null).mockRejectedValueOnce(unavailable);
+    const update = store.updateTasks.bind(store);
+    const writes = vi.spyOn(store, 'updateTasks')
+      .mockRejectedValueOnce(unavailable).mockImplementationOnce(update).mockRejectedValueOnce(unavailable);
+    vi.useFakeTimers();
+    try {
+      const { workflowId } = await start('recover');
+      await vi.advanceTimersByTimeAsync(999);
+      expect(writes).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(writes).toHaveBeenCalledTimes(1);
+      expect(run).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(writes).toHaveBeenCalledTimes(3);
+      expect((await engine.getWorkflow(workflowId))?.tasks.check.status).toBe(WorkflowTaskStatus.IN_PROGRESS);
+      await vi.advanceTimersByTimeAsync(1);
+      expect((await engine.getWorkflow(workflowId))?.tasks.check).toMatchObject({ status: 'completed', output: 'Done.' });
+      expect(run).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+      await runtime.stop();
+    }
+  });
+
+  it('leaves a ready step for the host after five waits and clears a pending wait on stop', async () => {
+    const run = vi.fn<WorkflowExtensionExecutor>(() => ({ output: 'Done.' }));
+    const { engine, start, runtime, store, logger } = await startExtensions([check], run);
+    vi.useFakeTimers();
+    try {
+      const writes = vi.spyOn(store, 'updateTasks').mockRejectedValue(new Error('Store unavailable'));
+      const { workflowId } = await start('outage');
+      await vi.advanceTimersByTimeAsync(0);
+      for (const delay of [1000, 2000, 4000, 8000, 16000]) {
+        const attempts = writes.mock.calls.length;
+        await vi.advanceTimersByTimeAsync(delay - 1);
+        expect(writes).toHaveBeenCalledTimes(attempts);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(writes).toHaveBeenCalledTimes(attempts + 1);
+      }
+      expect(writes).toHaveBeenCalledTimes(6);
+      expect(logger.error).toHaveBeenCalledWith('WorkflowRuntime: could not finish task', expect.objectContaining({
+        workflowId, taskId: 'check',
+      }));
+      expect(vi.getTimerCount()).toBe(0);
+      expect((await engine.getWorkflow(workflowId))?.tasks.check.status).toBe(WorkflowTaskStatus.READY);
+      writes.mockRestore();
+      await engine.applyTaskUpdates(workflowId, [{ taskId: 'check', status: WorkflowTaskStatus.READY }]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(run).toHaveBeenCalledTimes(1);
+      vi.spyOn(store, 'updateTasks').mockRejectedValue(new Error('Store unavailable'));
+      await start('stop');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(vi.getTimerCount()).toBe(1);
+      await runtime.stop();
+      expect(vi.getTimerCount()).toBe(0);
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(logger.error).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+      await runtime.stop();
+    }
+  });
+
+  it('runs the dependent when the host skips a human step', async () => {
+    const run = vi.fn<WorkflowExtensionExecutor>(() => ({ output: 'Done.' }));
+    const { engine, start, runtime } = await startExtensions([review, { ...check, dependsOn: ['review'] }], run);
+    vi.useFakeTimers();
+    try {
+      const { workflowId } = await start('skip');
+      await vi.advanceTimersByTimeAsync(0);
+      expect((await engine.getWorkflow(workflowId))?.tasks.review.status).toBe(WorkflowTaskStatus.BLOCKED);
+      const changed = await engine.applyTaskUpdates(workflowId, [{ taskId: 'review', status: WorkflowTaskStatus.SKIPPED }]);
+      expect(changed?.tasks.check.status).toBe(WorkflowTaskStatus.READY);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(run).toHaveBeenCalledTimes(1);
+      expect((await engine.getWorkflow(workflowId))?.status).toBe(WorkflowStatus.COMPLETED);
+    } finally {
+      vi.useRealTimers();
       await runtime.stop();
     }
   });

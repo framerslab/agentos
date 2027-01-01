@@ -35,6 +35,7 @@ function createMockStore(): IWorkflowStore {
         metadata: data.metadata,
         conversationId: data.conversationId,
         createdByUserId: data.createdByUserId,
+        organizationId: data.organizationId,
       };
       instances.set(data.workflowId, instance);
       return instance;
@@ -442,6 +443,25 @@ describe('WorkflowEngine', () => {
   });
 
   describe('recordEvents', () => {
+    it('rejects a failed custom append without notifying either listener', async () => {
+      const event: WorkflowEvent = {
+        eventId: 'note', workflowId: 'weekly', definitionId: 'report',
+        timestamp: new Date().toISOString(), type: 'custom',
+      };
+      const listener = vi.fn();
+      const progress = vi.fn();
+      engine.onEvent(listener);
+      engine.onProgress(progress);
+      const error = new Error('Store unavailable');
+      vi.mocked(mockStore.appendEvents).mockRejectedValueOnce(error);
+      await expect(engine.recordEvents([event])).rejects.toBe(error);
+      expect(listener).not.toHaveBeenCalled();
+      expect(progress).not.toHaveBeenCalled();
+      await engine.recordEvents([event]);
+      expect(listener).toHaveBeenCalledWith(event);
+      expect(progress).toHaveBeenCalledWith(event.workflowId);
+    });
+
     it('should record events', async () => {
       const events: WorkflowEvent[] = [
         {
@@ -643,6 +663,109 @@ describe('Workflow progress in the in-memory store', () => {
     expect(done?.status).toBe(WorkflowStatus.COMPLETED);
     const next = await restarted.startWorkflow({ definition: replacement, input });
     expect(next.tasks.write).toBeUndefined();
+  });
+
+  it('admits just one new start after another engine ends a resumed run', async () => {
+    const store = new InMemoryWorkflowStore();
+    const original = await startEngine(store);
+    const { workflowId } = await original.startWorkflow({ definition, input });
+    const resumed = new WorkflowEngine();
+    await resumed.initialize({ maxConcurrentWorkflows: 1 }, { store });
+    await resumed.registerWorkflowDescriptor({ definition });
+    await resumed.applyTaskUpdates(workflowId, [{ taskId: 'read', status: WorkflowTaskStatus.COMPLETED }]);
+    await original.updateWorkflowStatus(workflowId, WorkflowStatus.CANCELLED);
+    const starts = await Promise.allSettled(['first', 'second'].map((id) =>
+      resumed.startWorkflow({ definition, input, workflowId: id })
+    ));
+    expect(starts.filter((start) => start.status === 'fulfilled')).toHaveLength(1);
+    expect(starts.find((start) => start.status === 'rejected')).toMatchObject({
+      reason: { code: 'WORKFLOW_CAPACITY_EXCEEDED' },
+    });
+  });
+
+  it('keeps the last place while the store is creating the workflow', async () => {
+    const store = new InMemoryWorkflowStore();
+    const engine = new WorkflowEngine();
+    await engine.initialize({ maxConcurrentWorkflows: 1 }, { store });
+    await engine.registerWorkflowDescriptor({ definition });
+    let entered!: () => void;
+    let release!: () => void;
+    const creating = new Promise<void>((resolve) => { entered = resolve; });
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const create = store.createInstance.bind(store);
+    vi.spyOn(store, 'createInstance').mockImplementationOnce(async (data, tasks) => {
+      entered();
+      await held;
+      return create(data, tasks);
+    });
+    const start = engine.startWorkflow({ definition, input });
+    await creating;
+    try {
+      await expect(engine.startWorkflow({ definition, input })).rejects.toMatchObject({ code: 'WORKFLOW_CAPACITY_EXCEEDED' });
+    } finally {
+      release();
+      await start;
+    }
+  });
+
+  it('drops a retained definition when a write finds the workflow gone or closed', async () => {
+    const store = new InMemoryWorkflowStore();
+    const engine = await startEngine(store);
+    const deleted = await engine.startWorkflow({ definition, input });
+    const closed = await engine.startWorkflow({ definition, input });
+    await engine.unregisterWorkflowDescriptor(definition.id);
+    vi.spyOn(store, 'getInstance').mockResolvedValueOnce(null);
+    expect(await engine.applyTaskUpdates(deleted.workflowId, [])).toBeNull();
+    expect(engine.definitionOf(deleted.workflowId, definition.id)).toBeUndefined();
+    await store.updateInstance(closed.workflowId, { status: WorkflowStatus.COMPLETED });
+    await engine.interruptTasks(closed.workflowId, ['read']);
+    expect(engine.definitionOf(closed.workflowId, definition.id)).toBeUndefined();
+  });
+
+  it('cancels before publishing when a store loses the organization on read', async () => {
+    const store = new InMemoryWorkflowStore();
+    const read = store.getInstance.bind(store);
+    vi.spyOn(store, 'getInstance').mockImplementation(async (id) => {
+      const stored = await read(id);
+      if (stored) delete stored.organizationId;
+      return stored;
+    });
+    const engine = new WorkflowEngine();
+    const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    await engine.initialize({}, { store, logger });
+    await engine.registerWorkflowDescriptor({ definition });
+    const listener = vi.fn();
+    engine.onEvent(listener);
+    const workflowId = 'weekly';
+    await expect(engine.startWorkflow({ definition, input, workflowId, organizationId: 'one' })).rejects.toMatchObject({
+      code: 'WORKFLOW_STORE_LOST_ORGANIZATION', message: expect.stringMatching(/createInstance.*organizationId/),
+    });
+    expect(logger.error).toHaveBeenCalledWith(expect.stringContaining('organizationId'), { workflowId });
+    const progress = await engine.getWorkflowProgress(workflowId);
+    expect(progress?.workflow.status).toBe(WorkflowStatus.CANCELLED);
+    expect(progress?.recentEvents).toHaveLength(0);
+    expect(listener).not.toHaveBeenCalled();
+  });
+
+  it('logs a missing or changed definition when taking up a stored workflow', async () => {
+    const store = new InMemoryWorkflowStore();
+    const original = await startEngine(store);
+    const versioned: WorkflowDefinition = { ...definition, version: '1' };
+    await original.registerWorkflowDescriptor({ definition: versioned });
+    const { workflowId } = await original.startWorkflow({ definition: versioned, input });
+    const resumed = new WorkflowEngine();
+    const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    await resumed.initialize({}, { store, logger });
+    const fields = { workflowId, definitionId: definition.id, storedVersion: '1' };
+    const first = await resumed.applyTaskUpdates(workflowId, [{ taskId: 'read', status: WorkflowTaskStatus.COMPLETED }]);
+    expect(first?.tasks.read.status).toBe(WorkflowTaskStatus.COMPLETED);
+    expect(logger.error).toHaveBeenCalledWith(expect.any(String), { ...fields, registeredVersion: undefined });
+    await resumed.registerWorkflowDescriptor({ definition: { ...definition, version: '2' } });
+    const second = await resumed.applyTaskUpdates(workflowId, [{ taskId: 'check', status: WorkflowTaskStatus.COMPLETED }]);
+    expect(second?.tasks.write.status).toBe(WorkflowTaskStatus.READY);
+    expect(logger.warn).toHaveBeenCalledWith(expect.any(String), { ...fields, registeredVersion: '2' });
+    await resumed.applyTaskUpdates(workflowId, [{ taskId: 'write', status: WorkflowTaskStatus.COMPLETED }]);
+    expect(logger.warn).toHaveBeenCalledTimes(1);
   });
 
   it.each(['missing', 'stored'])('rejects the entire batch for a %s task outside the definition', async (state) => {

@@ -202,13 +202,17 @@ export type HttpHandlerDescriptor = ExtensionDescriptor<HttpHandlerPayload> & {
 export interface WorkflowExtensionExecutionContext {
   workflow: WorkflowInstance;
   task: WorkflowTaskDefinition;
-  /** Stop work when the host ends the step, cancels the workflow or shuts down the runtime. */
-  signal: AbortSignal;
+  /** The runtime always supplies this signal. Stop work when it aborts so a retry can start. */
+  signal?: AbortSignal;
 }
 
 export interface WorkflowExtensionExecutionResult {
   output?: unknown;
-  /** Return READY to say "not yet" and queue the step again. Always returning READY runs the step forever. */
+  /**
+   * READY means "not yet". The runtime calls the extension again one second later.
+   * Wait inside the extension for slower polling. IN_PROGRESS hands the step to the
+   * host, which ends it with applyWorkflowTaskUpdates().
+   */
   status?: WorkflowTaskStatus;
   metadata?: Record<string, unknown>;
 }

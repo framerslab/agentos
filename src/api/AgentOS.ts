@@ -1312,6 +1312,7 @@ export class AgentOS implements IAgentOS {
         logger: this.logger,
         workflowEngineConfig: this.config.workflowEngineConfig,
         workflowStore: this.config.workflowStore,
+        tenantRouting: this.config.orchestratorConfig.tenantRouting,
         stepGuardrails: (context, gmiInstanceId, streamId) => {
           const { personaId = 'unknown_persona', sessionId, conversationId = sessionId } = context;
           const report = this.requiredGuardrailReport();

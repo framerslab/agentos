@@ -28,6 +28,7 @@ import type { PersonaEvolutionContext } from '../../../cognition/substrate/perso
 import type { ToolExecutionRequestDetails } from '../../../core/tools/ToolExecutor';
 import {
   EXTENSION_KIND_WORKFLOW_EXECUTOR,
+  type WorkflowExtensionExecutionResult,
   type WorkflowExtensionExecutor,
 } from '../../../extensions/types';
 import type { ExtensionManager } from '../../../extensions';
@@ -121,6 +122,25 @@ class ConcurrencyQueue {
   }
 }
 
+interface RunningStep {
+  controller: AbortController;
+  retry?: WorkflowEvent;
+  extension?: Promise<WorkflowExtensionExecutionResult>;
+}
+
+function waitForRetry(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve) => {
+    if (signal.aborted) return resolve();
+    const timer = setTimeout(finish, ms);
+    signal.addEventListener('abort', finish, { once: true });
+    function finish(): void {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', finish);
+      resolve();
+    }
+  });
+}
+
 /** Runs ready steps and releases their agency when the workflow ends. */
 export class WorkflowRuntime {
   private readonly queue = new ConcurrencyQueue(4);
@@ -128,9 +148,8 @@ export class WorkflowRuntime {
   private readonly extensionManager: ExtensionManager;
   private workflowListener?: (event: WorkflowEvent) => void | Promise<void>;
   private started = false;
-  private readonly running = new Map<string, Map<string, AbortController>>();
+  private readonly running = new Map<string, Map<string, RunningStep>>();
   private readonly agencyOwners = new WeakMap<AgencySession, string | undefined>();
-  private readonly retries = new WeakMap<AbortController, WorkflowEvent>();
 
   constructor(private readonly deps: WorkflowRuntimeDependencies) {
     this.agencyRegistry = deps.agencyRegistry ?? new AgencyRegistry(deps.logger?.child?.({ component: 'AgencyRegistry' }));
@@ -168,7 +187,7 @@ export class WorkflowRuntime {
     this.queue.clear();
     const interrupted: Promise<void>[] = [];
     for (const [workflowId, calls] of this.running) {
-      for (const controller of calls.values()) controller.abort();
+      this.releaseWorkflow(workflowId);
       if (calls.size) {
         interrupted.push(this.deps.workflowEngine.interruptTasks(workflowId, [...calls.keys()]).catch((error) => {
           this.deps.logger?.error?.('WorkflowRuntime: could not restore interrupted tasks', { workflowId, ...listedErrorFields(error) });
@@ -177,7 +196,6 @@ export class WorkflowRuntime {
     }
     const draining = Promise.all([...interrupted, this.queue.onIdle()]);
     await settlesWithin(draining, this.deps.gmiManager.shutdownTimeoutMs);
-    for (const workflowId of this.running.keys()) this.releaseWorkflow(workflowId);
     this.deps.logger?.info?.('Workflow runtime stopped.');
   }
 
@@ -193,7 +211,6 @@ export class WorkflowRuntime {
       }
       case 'workflow_status_changed': {
         if (isTerminal(event.payload?.status)) {
-          for (const call of this.running.get(event.workflowId)?.values() ?? []) call.abort();
           this.releaseWorkflow(event.workflowId);
         }
         break;
@@ -202,21 +219,24 @@ export class WorkflowRuntime {
         const { workflowId, definitionId, taskId } = event;
         if (taskId === undefined) break;
         const status = event.payload?.status;
+        const call = this.running.get(workflowId)?.get(taskId);
         if (status === WorkflowTaskStatus.COMPLETED || status === WorkflowTaskStatus.FAILED || status === WorkflowTaskStatus.SKIPPED) {
           const agency = this.agencyRegistry.getAgencyByWorkflow(workflowId);
           if (agency && ownValue(agency.seats, taskId)?.metadata?.status === 'running') {
             this.agencyRegistry.mergeSeatMetadata(agency.agencyId, taskId, { status });
             void this.emitAgencyUpdate(agency, this.agencyOwners.get(agency));
           }
-          this.running.get(workflowId)?.get(taskId)?.abort();
+          if (call) {
+            call.retry = undefined;
+            call.controller.abort();
+          }
         } else if (status === WorkflowTaskStatus.READY) {
           // A retry can come from the host or from the extension whose call is still running.
-          const call = this.running.get(workflowId)?.get(taskId);
           if (call) {
-            this.retries.set(call, event);
+            call.retry = event;
             break;
           }
-          void this.queue.add(() => this.enqueueTaskExecution(workflowId, definitionId, taskId)).catch((error) => {
+          void this.enqueueTaskExecution(workflowId, definitionId, taskId).catch((error) => {
             this.deps.logger?.error?.('WorkflowRuntime: could not finish task', { workflowId, taskId, ...listedErrorFields(error) });
           });
         }
@@ -228,6 +248,7 @@ export class WorkflowRuntime {
   }
 
   private releaseWorkflow(workflowId: string): void {
+    for (const call of this.running.get(workflowId)?.values() ?? []) call.controller.abort();
     this.running.delete(workflowId);
     const agency = this.agencyRegistry.getAgencyByWorkflow(workflowId);
     if (!agency) return;
@@ -237,25 +258,46 @@ export class WorkflowRuntime {
     this.agencyRegistry.removeAgency(agency.agencyId);
   }
 
-  /** Claims the step before reading the store so a second ready event cannot start it twice. */
+  /** Retry only the store operation. A result write must never repeat the executor. */
+  private async retryStore(signal: AbortSignal, operation: () => Promise<WorkflowInstance | null>): Promise<WorkflowInstance | null> {
+    for (let delay = 1000; !signal.aborted; delay *= 2) {
+      try {
+        return await operation();
+      } catch (error) {
+        if (signal.aborted) return null;
+        if (delay > 16000) throw error;
+        await waitForRetry(delay, signal);
+      }
+    }
+    return null;
+  }
+
+  /** Keep the step reserved until its call settles, even after giving the queue its slot back. */
   private async enqueueTaskExecution(workflowId: string, definitionId: string, taskId: string): Promise<void> {
-    const running = this.running.get(workflowId) ?? new Map<string, AbortController>();
-    if (running.has(taskId)) return;
-    const controller = new AbortController();
-    running.set(taskId, controller);
-    this.running.set(workflowId, running);
+    const call: RunningStep = { controller: new AbortController() };
+    const { signal } = call.controller;
     try {
-      const instance = await this.deps.workflowEngine.getWorkflow(workflowId);
-      if (!instance || isTerminal(instance.status) || controller.signal.aborted) return;
-      if (ownValue(instance.tasks, taskId)?.status !== WorkflowTaskStatus.READY) return;
-      await this.executeTask(instance, definitionId, taskId, controller.signal);
+      await this.queue.add(async () => {
+        const running = this.running.get(workflowId) ?? new Map<string, RunningStep>();
+        if (running.has(taskId)) return;
+        running.set(taskId, call);
+        this.running.set(workflowId, running);
+        const instance = await this.retryStore(signal, () => this.deps.workflowEngine.getWorkflow(workflowId));
+        if (!instance || isTerminal(instance.status) || signal.aborted) return;
+        if (ownValue(instance.tasks, taskId)?.status !== WorkflowTaskStatus.READY) return;
+        await this.executeTask(instance, definitionId, taskId, call);
+      });
     } finally {
-      running.delete(taskId);
-      if (!running.size && !this.agencyRegistry.getAgencyByWorkflow(workflowId)) this.running.delete(workflowId);
-      const retry = this.retries.get(controller);
-      // Let the host cancel even when the extension returns READY synchronously every time.
-      if (retry && !controller.signal.aborted) await new Promise<void>((resolve) => setTimeout(resolve, 0));
-      if (retry && this.started) await this.handleWorkflowEvent(retry);
+      if (call.extension && this.running.get(workflowId)?.get(taskId) === call) {
+        const answer = await call.extension.catch(() => undefined);
+        if (!signal.aborted && call.retry && answer?.status === WorkflowTaskStatus.READY) await waitForRetry(1000, signal);
+      }
+      const running = this.running.get(workflowId);
+      if (running?.get(taskId) === call) {
+        running.delete(taskId);
+        if (!running.size && !this.agencyRegistry.getAgencyByWorkflow(workflowId)) this.running.delete(workflowId);
+        if (call.retry && this.started) await this.handleWorkflowEvent(call.retry);
+      }
     }
   }
 
@@ -264,8 +306,9 @@ export class WorkflowRuntime {
     instance: WorkflowInstance,
     definitionId: string,
     taskId: string,
-    signal: AbortSignal,
+    call: RunningStep,
   ): Promise<void> {
+    const { signal } = call.controller;
     const { workflowId } = instance;
     const engine = this.deps.workflowEngine;
     const definition = engine.definitionOf(workflowId, definitionId);
@@ -277,9 +320,9 @@ export class WorkflowRuntime {
 
     const type = task.executor?.type;
     const status = type === 'human' ? WorkflowTaskStatus.BLOCKED : WorkflowTaskStatus.IN_PROGRESS;
-    const claimed = await engine.applyExecutorUpdate(workflowId, {
+    const claimed = await this.retryStore(signal, () => engine.applyExecutorUpdate(workflowId, {
       taskId, status, startedAt: new Date().toISOString(),
-    }, WorkflowTaskStatus.READY, signal);
+    }, WorkflowTaskStatus.READY, signal));
     if (!claimed || type === 'human' || signal.aborted) return;
 
     const metadata: Record<string, unknown> = {};
@@ -294,7 +337,7 @@ export class WorkflowRuntime {
           result.output = await this.executeToolTask(definition, task, instance, signal);
           break;
         case 'extension': {
-          const answer = await this.executeExtensionTask(task, instance, signal);
+          const answer = await this.executeExtensionTask(task, instance, call);
           result.status = answer?.status ?? WorkflowTaskStatus.COMPLETED;
           result.output = answer?.output;
           result.metadata = answer?.metadata;
@@ -318,8 +361,8 @@ export class WorkflowRuntime {
     }
     if (signal.aborted) return;
     if (result.status !== WorkflowTaskStatus.READY) result.completedAt = new Date().toISOString();
-    await engine.applyExecutorUpdate(workflowId, result, WorkflowTaskStatus.IN_PROGRESS, signal,
-      type === 'gmi' ? () => this.finishSeat(instance, result) : undefined);
+    await this.retryStore(signal, () => engine.applyExecutorUpdate(workflowId, result, WorkflowTaskStatus.IN_PROGRESS, signal,
+      type === 'gmi' ? () => this.finishSeat(instance, result) : undefined));
   }
 
   /** Sends progress to the streams open in the workflow's conversation. */
@@ -552,8 +595,9 @@ export class WorkflowRuntime {
   private async executeExtensionTask(
     taskDefinition: WorkflowTaskDefinition,
     instance: WorkflowInstance,
-    signal: AbortSignal,
+    call: RunningStep,
   ) {
+    const { signal } = call.controller;
     const executorId = taskDefinition.executor.extensionId;
     if (!executorId) {
       throw new GMIError('Workflow extension ID is missing.', 'WORKFLOW_EXTENSION_ID_MISSING');
@@ -574,7 +618,8 @@ export class WorkflowRuntime {
       signal.addEventListener('abort', stop, { once: true });
     });
     try {
-      return await Promise.race([activeDescriptor.payload({ workflow: instance, task: taskDefinition, signal }), stopped]);
+      call.extension = Promise.resolve(activeDescriptor.payload({ workflow: instance, task: taskDefinition, signal }));
+      return await Promise.race([call.extension, stopped]);
     } finally {
       signal.removeEventListener('abort', stop);
     }

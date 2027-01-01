@@ -72,6 +72,7 @@ import {
   type PremiseTurnCoordinator,
 } from './premiseTurnCoordinator';
 import { TurnExecutionPipeline } from './TurnExecutionPipeline';
+import { resolveOrganizationContext } from './organizationContext';
 import { gmiToolCallGateFor } from './toolCallGate';
 import { externalToolPauseCalls, streamedRequestForPause, streamsActionableToolCalls } from './externalToolPause';
 import { addReplyToConversation, finalResponseFieldsOf, keepPausedMemoryRecall, memoryRecallFieldOf } from './turnFinalResponse';
@@ -159,12 +160,6 @@ function clampInteger(value: unknown, fallback: number, min: number, max: number
   return Math.max(min, Math.min(max, Math.trunc(num)));
 }
 
-function normalizeOrganizationId(value: unknown): string | undefined {
-  if (typeof value !== 'string') return undefined;
-  const trimmed = value.trim();
-  return trimmed || undefined;
-}
-
 function resolveLongTermMemoryRecallConfig(
   config: AgentOSLongTermMemoryRecallConfig | undefined
 ): ResolvedLongTermMemoryRecallConfig {
@@ -200,7 +195,7 @@ function resolveTenantRoutingConfig(
 ): ResolvedTenantRoutingConfig {
   return {
     mode: config?.mode === 'single_tenant' ? 'single_tenant' : 'multi_tenant',
-    defaultOrganizationId: normalizeOrganizationId(config?.defaultOrganizationId),
+    defaultOrganizationId: resolveOrganizationContext(undefined, config?.defaultOrganizationId),
     strictOrganizationIsolation: Boolean(config?.strictOrganizationIsolation),
   };
 }
@@ -442,34 +437,7 @@ export class AgentOSOrchestrator {
   }
 
   private resolveOrganizationContext(inputOrganizationId: unknown): string | undefined {
-    const inbound = normalizeOrganizationId(inputOrganizationId);
-    const tenantConfig = this.config.tenantRouting;
-
-    if (tenantConfig.mode === 'single_tenant') {
-      const fallback = tenantConfig.defaultOrganizationId;
-      if (tenantConfig.strictOrganizationIsolation && inbound && fallback && inbound !== fallback) {
-        throw new GMIError(
-          `organizationId '${inbound}' does not match configured single-tenant org '${fallback}'.`,
-          GMIErrorCode.VALIDATION_ERROR,
-          {
-            mode: tenantConfig.mode,
-            inboundOrganizationId: inbound,
-            configuredOrganizationId: fallback,
-          }
-        );
-      }
-      const resolved = inbound ?? fallback;
-      if (tenantConfig.strictOrganizationIsolation && !resolved) {
-        throw new GMIError(
-          'Single-tenant mode requires an organizationId or tenantRouting.defaultOrganizationId.',
-          GMIErrorCode.VALIDATION_ERROR,
-          { mode: tenantConfig.mode }
-        );
-      }
-      return resolved;
-    }
-
-    return inbound;
+    return resolveOrganizationContext(this.config.tenantRouting, inputOrganizationId);
   }
 
   // Task outcome telemetry methods delegated to this.telemetry (TaskOutcomeTelemetryManager)

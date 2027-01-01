@@ -128,7 +128,7 @@ export const LISTED_ERROR_CODES: ReadonlySet<string> = closedList([
   'WIKI_BACKEND_UNPROVED',
   'WORKFLOW_CAPACITY_EXCEEDED', 'WORKFLOW_EXECUTOR_MISSING', 'WORKFLOW_EXTENSION_FAILED',
   'WORKFLOW_EXTENSION_ID_MISSING', 'WORKFLOW_EXTENSION_NOT_FOUND', 'WORKFLOW_PERSONA_MISSING',
-  'WORKFLOW_ROLE_MISSING', 'WORKFLOW_TOOL_NAME_MISSING',
+  'WORKFLOW_ROLE_MISSING', 'WORKFLOW_STORE_LOST_ORGANIZATION', 'WORKFLOW_TOOL_NAME_MISSING',
   'IMAGE_LOCAL_FILE_REFUSED', 'IMAGE_URL_REFUSED',
   // The lower-case codes of the library's own classes: a refused or cut capability call, a ceiling the engine cannot
   // build, a content key, a Deepgram usage read and a segmentation request, and the code a provider error is given

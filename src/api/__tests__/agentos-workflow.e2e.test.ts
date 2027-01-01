@@ -521,6 +521,22 @@ describe('Workflow step ownership', () => {
     expect(chunks.at(-1)).toMatchObject({ finalResponseText: 'Review requested.' });
   });
 
+  it('applies the chat organization rules before storing a direct start', async () => {
+    const { os } = await boot([review], [], {
+      orchestratorConfig: { tenantRouting: { mode: 'single_tenant', defaultOrganizationId: 'one', strictOrganizationIsolation: true } },
+    });
+    const workflowId = 'direct';
+    await expect(os.startWorkflow('report', input, { workflowId, organizationId: 'two' }))
+      .rejects.toMatchObject({ code: GMIErrorCode.VALIDATION_ERROR });
+    await expect(os.startWorkflow('report', { ...input, organizationId: 'two' }, { workflowId }))
+      .rejects.toMatchObject({ code: GMIErrorCode.VALIDATION_ERROR });
+    expect(await os.getWorkflow(workflowId)).toBeNull();
+    await os.startWorkflow('report', input, { workflowId });
+    expect((await os.getWorkflow(workflowId))?.organizationId).toBe('one');
+    const explicit = await os.startWorkflow('report', { ...input, organizationId: 'two' }, { organizationId: 'one' });
+    expect(explicit.organizationId).toBe('one');
+  });
+
   it('uses the stored organization for both a model call to a tool and a direct tool step', async () => {
     const execute = vi.fn<ITool['execute']>().mockResolvedValue({ success: true, output: 'Sent.' });
     const judged: unknown[] = [];
@@ -825,7 +841,7 @@ describe('Workflow step ownership', () => {
     try {
       await vi.advanceTimersByTimeAsync(45);
       expect(stopped).toBe(true);
-      expect(run.mock.calls[0][0].signal.aborted).toBe(true);
+      expect(run.mock.calls[0][0].signal?.aborted).toBe(true);
       expect(provider.aborts).toBe(3);
       const stored = await workflowStore.getInstance(workflowId);
       expect(stored?.status).toBe('running');

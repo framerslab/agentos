@@ -56,6 +56,7 @@ export interface WorkflowTaskUpdate {
 export interface IWorkflowStore {
   /**
    * Persists a newly created workflow instance and its initial tasks snapshot.
+   * Keep every field of `data`, including `organizationId`, and return it on every read.
    * Create atomically. If the ID exists, throw a `GMIError` with code
    * `GMIErrorCode.ALREADY_EXISTS` and leave the instance and its events intact.
    */
