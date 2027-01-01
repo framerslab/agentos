@@ -55,7 +55,7 @@ await copilot.close();
 
 ### 2. Multi-agent team across providers (`agency()`)
 
-Coordinate specialized agents across any combination of 15 model providers using `graph`, `sequential`, `parallel`, `debate`, `review-loop`, `hierarchical`, or `panel` strategies:
+Coordinate specialized agents across any combination of 15 model providers using `graph`, `sequential`, `parallel`, `debate`, `review-loop`, `hierarchical`, or `panel` strategies (export `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, and `GEMINI_API_KEY`, or point every seat at one provider):
 
 ```ts
 import { agency } from '@framers/agentos';
@@ -155,7 +155,7 @@ console.log(checked.reply);
 
 | Surface | Role |
 | --- | --- |
-| **`agent()` / `souledAgent()` / `gmi()`** | `agent()` runs lightweight sessions with tools, hooks, and personality; `souledAgent()` attaches a `SOUL.md` workspace; `gmi()` (or `runtime: 'gmi'`) runs a persistent Generalized Mind Instance with SQLite/PostgreSQL cognitive memory and default-on false-premise checks. |
+| **`agent()` / `souledAgent()` / `gmi()`** | `agent()` runs lightweight sessions with tools, hooks, and personality; `souledAgent()` attaches a `SOUL.md` workspace; `gmi()` (or `runtime: 'gmi'`) runs a persistent Generalized Mind Instance with SQLite/PostgreSQL cognitive memory and default-on false-premise checks. With `systemBlocks`, the soul's prose and style are left out and its hard limits still close the prompt. |
 | **`agency()`** | Multi-agent teams with `7` strategies (`graph`, `sequential`, `parallel`, `debate`, `review-loop`, `hierarchical`, `panel`), approval gates, structured output, provenance, and runtime specialist spawning. |
 | **`AgentOS.create()`** | Full multi-tenant runtime coordinating personas, cognitive memory, streaming guardrails, GraphRAG, voice pipelines, `37` channel adapters, and runtime tool forging. |
 | **Helpers & Graphs** | `createPremiseGuard()`, `verifyPremise()`, `generateText()`, `streamText()`, `generateObject()`, `generateImage()`, `generateVideo()`, `generateMusic()`, `performOCR()`, `embedText()`, plus `workflow()`, `AgentGraph`, and `mission()`. |

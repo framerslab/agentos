@@ -250,9 +250,9 @@ const checked = await guard.check({
   userMessage,
   record: recalledDocs.map((doc, i) => ({ id: doc.id ?? `doc_${i}`, text: doc.pageContent })),
   history: priorTurns
-    .filter((m) => m._getType() === 'human' || m._getType() === 'ai')
+    .filter((m) => m._getType() !== 'system')
     .map((m) => ({
-      role: m._getType() === 'ai' ? 'assistant' : 'user',
+      role: m._getType() === 'human' ? 'user' : 'assistant',
       content: typeof m.content === 'string' ? m.content : JSON.stringify(m.content),
     })),
   generateDraft: async (signal) => {
