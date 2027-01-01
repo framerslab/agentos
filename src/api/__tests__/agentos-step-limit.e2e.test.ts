@@ -1,14 +1,16 @@
 import { describe, expect, it } from 'vitest';
+import type { AgentOSConfig } from '../AgentOS.js';
 import type { AgentOSResponse } from '../types/AgentOSResponse.js';
 import { startRuntime } from './helpers/runtimeLimits.js';
 import { reply } from './helpers/stubProviders.js';
 
-function start(maxToolCallIterations: number, rounds: number) {
+function start(maxToolCallIterations: number, rounds: number, config: Partial<AgentOSConfig> = {}) {
   const calls = Array.from({ length: rounds }, (_, index) =>
     reply.tools([{ id: `check-${index}`, name: 'check', args: {} }]));
   return startRuntime([...calls, reply.text('Done.')], {
     orchestratorConfig: { maxToolCallIterations },
     tools: { check: { description: 'Check once.', execute: async () => 'Checked.' } },
+    ...config,
   });
 }
 
@@ -32,6 +34,12 @@ describe('model steps on the full runtime', () => {
     expect(chunks.find(c => c.type === 'final_response')).toMatchObject({
       finalResponseText: 'Done.', finishReason: 'stop',
     });
+  });
+
+  it('takes the manager limit where the orchestrator one is no number of steps', async () => {
+    const { model, turn } = await start(0, 5, { gmiManagerConfig: { maxToolLoopIterations: 2 } as AgentOSConfig['gmiManagerConfig'] });
+    await turn();
+    expect(model.seen).toHaveLength(2);
   });
 
   it('lets the request lower the limit but never raise it', async () => {

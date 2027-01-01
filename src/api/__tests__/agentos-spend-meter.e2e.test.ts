@@ -130,33 +130,28 @@ describe('the spend meter on processRequest', () => {
     expect(provider.calls).toBe(1);
   });
 
-  it('keeps the reservation of a turn that runs past the lease', async () => {
+  it('keeps the reservation of a turn that is silent for longer than the lease', async () => {
     const meter = await sqlMeter(5);
     const heartbeat = vi.spyOn(meter, 'heartbeat');
     booted = await boot({ meter });
-    const gates = [0, 1].map(() => {
-      let open!: () => void;
-      const shut = new Promise<void>((resolve) => { open = resolve; });
-      return { shut, open };
-    });
+    let open!: () => void;
+    const shut = new Promise<void>((resolve) => { open = resolve; });
     const [first, last] = reply('Monday: chapter 2.');
-    provider.replies.push([first, gates[0].shut, { responseTextDelta: ' Tuesday: rest.' }, gates[1].shut, last]);
-    vi.useFakeTimers({ toFake: ['Date'] });
+    provider.replies.push([first, shut, last]);
+    vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
     try {
-      let words = 0;
-      for await (const chunk of booted.processRequest({ userId: 'person-1', sessionId: 's-long', selectedPersonaId: 'metered', textInput: 'Plan my week.', operationId: 'op-long' })) {
-        if (chunk.type !== AgentOSResponseChunkType.TEXT_DELTA) continue;
-        // The lease is 45 seconds: the second words come at 30, and the reconcile at 60.
-        vi.setSystemTime(Date.now() + 30_000);
-        if (words === 1) {
-          await Promise.all(heartbeat.mock.results.map((call) => call.value));
-          expect(await meter.reconcile()).toMatchObject({ consumed: 0, released: 0 });
-        }
-        gates[words].open();
-        words += 1;
-      }
-      expect(words).toBe(2);
+      const turn = collect(booted, { operationId: 'op-long' });
+      await vi.waitFor(() => expect(provider.calls).toBe(1));
+      // The lease is 45 seconds.
+      await vi.advanceTimersByTimeAsync(60_000);
+      await Promise.all(heartbeat.mock.results.map((call) => call.value));
+      expect(await meter.reconcile()).toMatchObject({ consumed: 0, released: 0 });
+      open();
+      await turn;
       expect(await meter.snapshot('person-1')).toMatchObject({ used: 1, reserved: 0 });
+      const renewed = heartbeat.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(heartbeat).toHaveBeenCalledTimes(renewed);
     } finally {
       vi.useRealTimers();
     }

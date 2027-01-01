@@ -131,6 +131,19 @@ describe('Workflow steps on the full runtime', () => {
     await waitForWorkflow(os, next.workflowId, WorkflowStatus.COMPLETED);
   });
 
+  it('holds a model step to the number of model calls the host set', async () => {
+    const call = reply.tools([{ id: 'look-1', name: 'look', args: {} }]);
+    const { os, provider } = await boot([draft], [call, call, reply.text('Draft.')], {
+      orchestratorConfig: { maxToolCallIterations: 2 },
+      tools: { look: { description: 'Look.', execute: async () => 'Seen.' } },
+    });
+    const { workflowId } = await os.startWorkflow('report', input);
+    await vi.waitFor(async () => {
+      expect(['completed', 'errored']).toContain((await os.getWorkflow(workflowId))?.status);
+    }, { timeout: 5000, interval: 5 });
+    expect(provider.seen).toHaveLength(2);
+  });
+
   it('names the time limit that cut a tool step', async () => {
     const wait = { ...send, executor: { type: 'tool' as const, extensionId: 'wait' } };
     const { os } = await boot([wait], [], {

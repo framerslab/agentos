@@ -157,7 +157,7 @@ const RECALL_PROFILE_DEFAULTS: Record<
 // normalizeTaskOutcomeOverride, normalizeRequestedToolFailureMode
 // moved to TaskOutcomeTelemetryManager
 
-/** How often, at most, a running turn renews its spend reservation: a third of the lease a meter gives by default. */
+/** How often a running turn renews its spend reservation: a third of the lease a meter gives by default. */
 const SPEND_LEASE_RENEWAL_MS = 15_000;
 
 function clampInteger(value: unknown, fallback: number, min: number, max: number): number {
@@ -865,6 +865,14 @@ export class AgentOSOrchestrator {
     // leaves the stream open for orchestrateTurn's fallback, which reports the failure and closes the stream
     let errorReportOwed = false;
     let turnTimer: ReturnType<typeof setTimeout> | undefined;
+    // Kept for as long as the turn runs, its preparation and a slow tool included: a lease that lapses gives the
+    // reservation back, and the turn is then charged nothing.
+    const leaseTimer = spendMeter && meteredOperationId ? setInterval(() => {
+      void spendMeter.heartbeat(meteredOperationId).catch((heartbeatError: unknown) => {
+        console.warn(`AgentOSOrchestrator: the spend meter's heartbeat failed for stream ${agentOSStreamId}.`, heartbeatError);
+      });
+    }, SPEND_LEASE_RENEWAL_MS) : undefined;
+    leaseTimer?.unref?.();
 
     try {
       const timeoutMs = this.config.defaultAgentTurnTimeoutMs;
@@ -965,17 +973,6 @@ export class AgentOSOrchestrator {
         },
       });
 
-      let leaseRenewedAt = -Infinity;
-      /** Renews the lease of the turn's reservation, unless that was done a moment ago. */
-      const renewLease = async (): Promise<void> => {
-        if (!spendMeter || !meteredOperationId || Date.now() - leaseRenewedAt < SPEND_LEASE_RENEWAL_MS) return;
-        leaseRenewedAt = Date.now();
-        await spendMeter.heartbeat(meteredOperationId).catch((heartbeatError: unknown) => {
-          console.warn(`AgentOSOrchestrator: the spend meter's heartbeat failed for stream ${agentOSStreamId}.`, heartbeatError);
-        });
-      };
-      await renewLease();
-
       if (!gmi) {
         throw new Error('AgentOSOrchestrator: GMI not initialized (unexpected).');
       }
@@ -1001,7 +998,6 @@ export class AgentOSOrchestrator {
           }
 
           const gmiChunk = value;
-          void renewLease();
           if (gmiChunk.type === GMIOutputChunkType.STEP_FINISHED) completedSteps++;
           if (gmiChunk.type === GMIOutputChunkType.TEXT_DELTA && typeof gmiChunk.content === 'string' && gmiChunk.content.length > 0) {
             outputReached = true;
@@ -1341,6 +1337,7 @@ export class AgentOSOrchestrator {
       await this.toolResultHandler.endPauseOfFailedStream(agentOSStreamId, conversationContext, currentPersonaId);
     } finally {
       if (turnTimer !== undefined) clearTimeout(turnTimer);
+      clearInterval(leaseTimer);
       // The turn counts when it finished, when it stopped for a tool the host runs (its continuation reserves nothing)
       // or when any of its text reached the stream before an error; a turn that failed before any output is released,
       // a turn that failed while it saved its pause included, since the host never read the request.

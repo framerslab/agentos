@@ -1181,7 +1181,9 @@ export class GMIManager {
 
   /** A step owns its GMI until release. It never opens a chat or claims its session in storage. */
   public createWorkflowSeat(userId: string, seatSessionId: string, personaId: string, agency: GMIAgencyContextOptions) {
-    return this.createSeat({ userId, seatSessionId, persona: { personaId }, toolView: (base) => base }, agency);
+    return this.createSeat({
+      userId, seatSessionId, persona: { personaId }, toolView: (base) => base, maxToolLoopIterations: this.config.maxToolLoopIterations,
+    }, agency);
   }
 
   /** Tracks both kinds of seat through initialization so shutdown waits for their builds. */

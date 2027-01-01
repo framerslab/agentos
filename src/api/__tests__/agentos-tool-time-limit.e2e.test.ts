@@ -80,7 +80,7 @@ describe('tool time limits on the full runtime', () => {
 describe('a tool\'s own time limit on agent()', () => {
   it.each(['send', 'stream'] as const)('answers a tool that never does under %s()', async (how) => {
     const apiKey = `own-limit-${how}`;
-    const model = script('openai', apiKey, { replies: [reply.tools([call]), reply.text('Timed out.')] });
+    const model = script('openai', apiKey, { whole: true, replies: [reply.tools([call]), reply.text('Timed out.')] });
     const signals: AbortSignal[] = [];
     const wait: ITool = {
       id: 'wait', name: 'wait', displayName: 'Wait', description: 'Wait.', inputSchema: { type: 'object', properties: {} },

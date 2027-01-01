@@ -1547,9 +1547,8 @@ export class AgentOS implements IAgentOS {
       this.learningLayer = this.resolveLearningLayer();
 
       // Initialize GMI Manager
-      const maxSteps = stepLimitOrUnset(
-        this.config.orchestratorConfig.maxToolCallIterations ?? this.config.gmiManagerConfig.maxToolLoopIterations,
-      );
+      const maxSteps = stepLimitOrUnset(this.config.orchestratorConfig.maxToolCallIterations)
+        ?? stepLimitOrUnset(this.config.gmiManagerConfig.maxToolLoopIterations);
       const personaSource = resolvePersonaLoader(this.config);
       this.gmiManager = new GMIManager(
         {
