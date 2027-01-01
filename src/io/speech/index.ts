@@ -14,8 +14,14 @@ export * from './providers/DeepgramTextToSpeechProvider.js';
 export * from './providers/AzureSpeechTTSProvider.js';
 export * from './providers/MiniMaxTextToSpeechProvider.js';
 // STT/VAD providers have moved to the hearing/ module
-export * from '../hearing/providers/OpenAIWhisperSpeechToTextProvider.js';
+export {
+  OpenAIWhisperSpeechToTextProvider,
+  type OpenAIWhisperSpeechToTextProviderConfig,
+} from '../hearing/providers/OpenAIWhisperSpeechToTextProvider.js';
 export * from '../hearing/providers/BuiltInAdaptiveVadProvider.js';
-export * from '../hearing/providers/DeepgramBatchSTTProvider.js';
+export {
+  DeepgramBatchSTTProvider,
+  type DeepgramBatchSTTProviderConfig,
+} from '../hearing/providers/DeepgramBatchSTTProvider.js';
 export * from '../hearing/providers/AssemblyAISTTProvider.js';
 export * from '../hearing/providers/AzureSpeechSTTProvider.js';
