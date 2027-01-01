@@ -237,7 +237,7 @@ export class Neo4jKnowledgeGraph implements IKnowledgeGraph {
       `MATCH (e:${ENTITY_LABEL}) ${where}
        RETURN e
        ORDER BY e.updatedAt DESC
-       SKIP $offset LIMIT $limit`,
+       SKIP toInteger($offset) LIMIT toInteger($limit)`,
       { ...params, offset, limit },
     );
 
@@ -588,7 +588,7 @@ export class Neo4jKnowledgeGraph implements IKnowledgeGraph {
 
     const results = await this.cypher.read<{ m: any }>(
       `MATCH (m:${MEMORY_LABEL}) ${where}
-       RETURN m ORDER BY m.importance DESC, m.occurredAt DESC LIMIT $limit`,
+       RETURN m ORDER BY m.importance DESC, m.occurredAt DESC LIMIT toInteger($limit)`,
       { ...params, limit },
     );
 
@@ -602,7 +602,7 @@ export class Neo4jKnowledgeGraph implements IKnowledgeGraph {
     const results = await this.cypher.read<{ m: any }>(
       `MATCH (m:${MEMORY_LABEL})
        WHERE m.summary CONTAINS $query OR m.description CONTAINS $query
-       RETURN m ORDER BY m.importance DESC LIMIT $k`,
+       RETURN m ORDER BY m.importance DESC LIMIT toInteger($k)`,
       { query, k },
     );
 
@@ -667,7 +667,7 @@ export class Neo4jKnowledgeGraph implements IKnowledgeGraph {
        WITH neighbor, min(length(path)) AS depth, relationships(path) AS rels
        RETURN neighbor, depth, rels
        ORDER BY depth ASC
-       LIMIT $maxNodes`,
+       LIMIT toInteger($maxNodes)`,
       {
         startId: startEntityId,
         relTypes: relTypes ?? [],
@@ -739,29 +739,29 @@ export class Neo4jKnowledgeGraph implements IKnowledgeGraph {
   ): Promise<{ entities: KnowledgeEntity[]; relations: KnowledgeRelation[] }> {
     const d = depth ?? 1;
 
-    const results = await this.cypher.read<{ n: any; r: any }>(
-      `MATCH (e:${ENTITY_LABEL} { entityId: $entityId })-[r:KNOWLEDGE_REL*1..${d}]-(n:${ENTITY_LABEL})
+    const results = await this.cypher.read<{ n: any; r: any; srcId: string; tgtId: string }>(
+      `MATCH (e:${ENTITY_LABEL} { entityId: $entityId })-[rels:KNOWLEDGE_REL*1..${d}]-(n:${ENTITY_LABEL})
        WHERE n <> e
-       UNWIND r AS rel
-       WITH DISTINCT n, rel
-       RETURN n, rel`,
+       UNWIND rels AS r
+       WITH DISTINCT n, r
+       RETURN n, r, startNode(r).entityId AS srcId, endNode(r).entityId AS tgtId`,
       { entityId },
     );
 
     const entityMap = new Map<string, KnowledgeEntity>();
-    const relations: KnowledgeRelation[] = [];
+    // Two entities reached over one relation each bring it in a row of their own.
+    const relationMap = new Map<string, KnowledgeRelation>();
 
     for (const row of results) {
       const entity = this.nodeToEntity(row.n);
       entityMap.set(entity.id, entity);
-      if (row.r) {
-        relations.push(this.relPropsToKnowledgeRelation(row.r));
-      }
+      const relation = this.relToKnowledgeRelation(row.r, undefined, row.srcId, row.tgtId);
+      relationMap.set(relation.id, relation);
     }
 
     return {
       entities: Array.from(entityMap.values()),
-      relations,
+      relations: Array.from(relationMap.values()),
     };
   }
 
@@ -794,7 +794,7 @@ export class Neo4jKnowledgeGraph implements IKnowledgeGraph {
       const entityResults = await this.cypher.read<{ e: any }>(
         `MATCH (e:${ENTITY_LABEL})
          WHERE (e.label CONTAINS $query OR e.properties_json CONTAINS $query) ${where}
-         RETURN e LIMIT $limit`,
+         RETURN e LIMIT toInteger($limit)`,
         params,
       );
 
@@ -811,7 +811,7 @@ export class Neo4jKnowledgeGraph implements IKnowledgeGraph {
       const memResults = await this.cypher.read<{ m: any }>(
         `MATCH (m:${MEMORY_LABEL})
          WHERE m.summary CONTAINS $query OR m.description CONTAINS $query
-         RETURN m LIMIT $limit`,
+         RETURN m LIMIT toInteger($limit)`,
         { query: options.query, limit: topK },
       );
 
