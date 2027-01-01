@@ -65,7 +65,7 @@ const BASE_TOKEN_SPLIT_RE = /[\s\-_.,;:!?'"()[\]{}<>/\\|@#$%^&*~`+=]+/;
 // CJK & fullwidth punctuation delimiters (preserves Han ideographic zero U+3007, iteration marks U+3005..3006,
 // Hangzhou Han numerals U+3021..3029/U+3038..303B, fullwidth digits U+FF10..FF19, and fullwidth Latin letters)
 const CJK_PUNCT_SPLIT_RE =
-  /[\u3000-\u3004\u3008-\u3020\u302A-\u3037\u303C-\u303F\uFF01-\uFF0F\uFF1A-\uFF20\uFF3B-\uFF40\uFF5B-\uFF65]+/u;
+  /[\u3000-\u3004\u3008-\u3020\u3030-\u3037\u303C-\u303F\uFF01-\uFF0F\uFF1A-\uFF20\uFF3B-\uFF40\uFF5B-\uFF65]+/u;
 
 /**
  * The built-in tokenizer: lower case, split on whitespace and punctuation, stop words and
