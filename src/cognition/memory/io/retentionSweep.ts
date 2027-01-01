@@ -4,6 +4,8 @@
  * The retention sweep: each subject's conversation traces older than the period are deleted for good, with the pages
  * that were compiled from them.
  */
+import { hasActiveReminder } from '../retrieval/prospective/reminderRows.js';
+import { brainOf } from './facade/handedBrain.js';
 import { memoryLog } from '../log.js';
 import { CONVERSATION_SCOPE, parseConversationScopeKey } from '../retrieval/store/conversationScopeKey.js';
 import type { AgentSession } from '../../../api/agent.js';
@@ -90,7 +92,7 @@ export const RETENTION_DAY_MS = DAY_MS;
  * the subject's open sessions. The pages go first: while a page is left, the expired traces it was built from are left
  * too, so a sweep that stopped is finished by the next one. With `pages: 'rebuild'` the next compile builds such a
  * page again from the traces of it that are left. A page whose sources all survive is not touched, and a page's own
- * age is no second clock. A scope left with no trace and no page loses its registry row. The operator's pages and
+ * age is no second clock. A scope with no trace, page or pending reminder loses its registry row. The operator's pages and
  * memory from before per-user scope are never swept.
  *
  * Then the vector index is written again and the store's write-ahead log emptied, for this sweep's deletes and for
@@ -155,7 +157,8 @@ export async function sweepRetention(options: RetentionSweepOptions): Promise<{ 
       }
       // A scope that holds nothing more is no longer named by the registry.
       const left = await memory.tracesStoredBefore(CONVERSATION_SCOPE, scopeId, Number.MAX_SAFE_INTEGER);
-      if (left.length === 0 && (await memory.listPageRows(scopeId)).length === 0) {
+      if (left.length === 0 && (await memory.listPageRows(scopeId)).length === 0 &&
+          !(await hasActiveReminder(brainOf(memory), CONVERSATION_SCOPE, scopeId))) {
         await memory.deleteScope(CONVERSATION_SCOPE, scopeId);
         swept.scopes += 1;
       }

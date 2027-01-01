@@ -26,6 +26,8 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { Brain } from '../Brain.js';
+import { ProspectiveMemoryManager } from '../../prospective/ProspectiveMemoryManager.js';
+import { refileBrainScopeIds } from '../scopeIdForm.js';
 
 describe('Brain.exportToSqlite + importFromSqlite', () => {
   let tmpDir: string;
@@ -102,6 +104,75 @@ describe('Brain.exportToSqlite + importFromSqlite', () => {
     expect(targetNodes[0]).toMatchObject({ brain_id: 'alice-fork', id: 'n1', label: 'Berlin' });
 
     await target.close();
+  });
+
+  it('adds the reminder owner and tier when it opens an older table', async () => {
+    const file = path.join(tmpDir, 'older.sqlite');
+    const original = await Brain.openSqlite(file);
+    const columns = await original.all<{ name: string }>('PRAGMA table_info(prospective_items)');
+    await original.exec('DROP INDEX IF EXISTS idx_prospective_items_active');
+    for (const name of ['agent_id', 'scope', 'scope_id', 'tier_rank', 'heard']) {
+      if (columns.some((column) => column.name === name)) {
+        await original.exec(`ALTER TABLE prospective_items DROP COLUMN ${name}`);
+      }
+    }
+    const legacy = Brain.erasureView(original.adapter, { brainId: original.brainId, tablePrefix: '' });
+    const { Memory } = await import('../../../io/facade/Memory.js');
+    const facade = await Memory.erasureView(legacy);
+    try {
+      await original.run(
+        'INSERT INTO memory_traces (brain_id, id, type, scope, scope_id, content, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        [original.brainId, 'old-trace', 'episodic', 'user', 'owner', 'old text', 1],
+      );
+      await facade.listLearnerScopeIds();
+      expect(await facade.deleteScope('user', 'owner')).toEqual({ deleted: 1 });
+    } finally {
+      await facade.close();
+    }
+    await original.close();
+
+    const reopened = await Brain.openSqlite(file);
+    try {
+      await reopened.run(
+        'INSERT INTO prospective_items (brain_id, agent_id, id, content, trigger_type, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+        [reopened.brainId, 'agent', 'old', 'review', 'event_based', 1],
+      );
+      expect(await reopened.all('SELECT agent_id, scope, scope_id, tier_rank, heard FROM prospective_items')).toEqual([
+        { agent_id: 'agent', scope: 'user', scope_id: null, tier_rank: null, heard: 0 },
+      ]);
+    } finally {
+      await reopened.close();
+    }
+  });
+
+  it('keeps the scope id form when only reminders name a user', async () => {
+    const file = path.join(tmpDir, 'plain.sqlite');
+    const source = await Brain.openSqlite(file);
+    await new ProspectiveMemoryManager(undefined, { brain: () => source, agentId: 'agent' }).register({
+      content: 'review', scopeId: 'a/b', triggerType: 'time_based', triggerAt: 1, importance: 1, recurring: false,
+    });
+    await source.close();
+    const encoded = path.join(tmpDir, 'encoded.sqlite');
+    const target = await Brain.openSqlite(encoded);
+    await refileBrainScopeIds(target);
+    await target.importFromSqlite(file);
+    expect(await target.all('SELECT scope_id FROM prospective_items')).toEqual([{ scope_id: 'a%2Fb' }]);
+    await target.close();
+    const plain = await Brain.openSqlite(file);
+    try {
+      await expect(plain.importFromSqlite(encoded)).rejects.toThrow(/scope_id_form/);
+      expect(await plain.all('SELECT scope_id FROM prospective_items')).toEqual([{ scope_id: 'a/b' }]);
+    } finally {
+      await plain.close();
+    }
+    const copy = await Brain.openSqlite(path.join(tmpDir, 'copy.sqlite'));
+    try {
+      await copy.importFromSqlite(encoded);
+      await refileBrainScopeIds(copy);
+      expect(await copy.all('SELECT scope_id FROM prospective_items')).toEqual([{ scope_id: 'a%2Fb' }]);
+    } finally {
+      await copy.close();
+    }
   });
 
   it('refuses to overwrite an existing target file on export', async () => {
@@ -499,6 +570,12 @@ describe('Brain.exportToSqlite + importFromSqlite', () => {
     );
     await addHistory(source, 'rt-trace-1', 1_700_000_000_000);
     const history = await historyOf(source, brainId);
+    const reminder = {
+      content: 'call back', scope: 'persona' as const, scopeId: 'alice::coach', tierRank: 2,
+      triggerType: 'time_based' as const, triggerAt: 1_800_000_000_000, importance: 0.5, recurring: false,
+    };
+    const reminders = (brain: Brain) => new ProspectiveMemoryManager(undefined, { brain: () => brain, agentId: 'agent' });
+    const saved = await reminders(source).register(reminder);
     await source.close();
 
     // 2. Open a Postgres brain and import from SQLite.
@@ -506,6 +583,17 @@ describe('Brain.exportToSqlite + importFromSqlite', () => {
     await pgBrain.importFromSqlite(sqliteSourcePath, { strategy: 'replace' });
     const repeated = await pgBrain.importFromSqlite(sqliteSourcePath, { strategy: 'merge' });
     expect(repeated.tablesImported).toMatchObject({ consolidation_log: 0, retrieval_feedback: 0 });
+    const restored = reminders(pgBrain);
+    const scopes = [{ scope: reminder.scope, scopeId: reminder.scopeId }];
+    expect(await restored.check({ now: reminder.triggerAt })).toEqual([]);
+    expect(await restored.check({ scopes, now: reminder.triggerAt, maxTierRank: 1 })).toEqual([]);
+    await expect(pgBrain.transaction(async () => {
+      await restored.register({ ...reminder, heard: true, sourceTraceId: 'rt-trace-1', content: 'rolled back' });
+      expect(await restored.check({ scopes, now: reminder.triggerAt })).toHaveLength(2);
+      throw new Error('roll back reminders');
+    })).rejects.toThrow('roll back reminders');
+    await restored.refresh();
+    expect(restored.getActive()).toMatchObject([{ ...reminder, createdAt: saved.createdAt }]);
 
     // 3. Export the Postgres brain back to a fresh SQLite file.
     await pgBrain.exportToSqlite(sqliteFinalPath);
@@ -529,12 +617,13 @@ describe('Brain.exportToSqlite + importFromSqlite', () => {
     );
     expect(docs).toEqual([{ id: 'rt-doc-1', path: '/test/doc.md' }]);
     expect(await historyOf(final, brainId)).toEqual(history);
+    expect(await reminders(final).check({ scopes, now: reminder.triggerAt })).toMatchObject([reminder]);
 
     await final.close();
 
     // 5. Cleanup Postgres rows.
     const cleanup = await Brain.openPostgres(POSTGRES_URL!, { brainId });
-    for (const table of ['retrieval_feedback', 'consolidation_log', 'memory_traces', 'documents', 'brain_meta']) {
+    for (const table of ['prospective_items', 'retrieval_feedback', 'consolidation_log', 'memory_traces', 'documents', 'brain_meta']) {
       await cleanup.run(`DELETE FROM ${table} WHERE brain_id = $1`, [brainId]);
     }
     await cleanup.close();

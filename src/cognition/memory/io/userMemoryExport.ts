@@ -22,7 +22,9 @@ import type { KeptCorrection, SuppressionSubject } from '../suppression/Forgotte
 import { guardedWrite } from '../suppression/guardedWrite.js';
 import { brainOf } from './facade/handedBrain.js';
 import { readStoredTraceRefs, type Memory } from './facade/Memory.js';
-import type { SubjectPages } from './forgetUserMemory.js';
+import { ownedReminders } from '../retrieval/prospective/reminderRows.js';
+import type { ProspectiveMemoryItem } from '../retrieval/prospective/ProspectiveMemoryManager.js';
+import { scopesFiledFor, type SubjectPages } from './forgetUserMemory.js';
 import { LEGACY_GMI_STORE, legacyGmiTraceIdsOf, readLegacyGmiRowsOf, type LegacyGmiStore } from './legacyGmiStore.js';
 import { LEGACY_SCOPE } from './legacyMemory.js';
 import type { RetentionPeriod } from './retentionSweep.js';
@@ -93,6 +95,8 @@ export interface UserMemoryExport {
   held: {
     /** Each of the subject's traces, oldest first, with what the store keeps of it. */
     traces: HeldTrace[];
+    /** Reminders held under the subject's scopes, including those already shown. */
+    reminders: ProspectiveMemoryItem[];
     /** The verbatim text an archive keeps of a held trace, where one does. */
     archivedOriginals: Array<{ traceId: string; text: string }>;
     /** Typed facts extracted from the subject's traces: none, as no souled agent extracts them. */
@@ -144,6 +148,7 @@ export const EXPORT_STORES = [
   'tombstone copy',
   'older traces',
   'conversation traces',
+  'reminders',
   'memory graph',
   'archived originals',
   'older compiled pages',
@@ -281,6 +286,7 @@ export async function exportSubjectMemory(options: {
     provided: { messages: [] },
     held: {
       traces: [],
+      reminders: [],
       archivedOriginals: [],
       typedFacts: [],
       graphLinks: [],
@@ -415,6 +421,10 @@ export async function exportSubjectMemory(options: {
     await readTraces('older traces', options.legacy.forms.map((form) => [LEGACY_SCOPE, form] as const));
   }
   await readTraces('conversation traces', [[CONVERSATION_SCOPE, key]]);
+  await reading('reminders', async () => {
+    const scopes = await scopesFiledFor(memory, subject, memory.forgotten?.namespaces ?? [''], agentId);
+    return ownedReminders(brainOf(memory), agentId, [{ scope: CONVERSATION_SCOPE, scopeId: key }, ...scopes]);
+  }, (items) => { document.held.reminders = items; });
   document.profiling.moodStamps = document.held.traces.filter((trace) => isMoodStamp(trace.emotionalContext)).length;
   const heldIds = document.held.traces.map((trace) => trace.id);
 

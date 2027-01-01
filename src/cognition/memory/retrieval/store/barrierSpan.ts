@@ -29,6 +29,8 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import type { StorageAdapter, StorageParameters, StorageRunResult } from '@framers/sql-storage-adapter';
 import { physicalAdapterOf, registerAdapterAlias, isAdapterAlias } from './adapterAlias.js';
 import {
+  activeTransactionOf,
+  runWithSavepoint,
   hasTrackedTransactions,
   openRawTransaction,
   runWithActiveTransaction,
@@ -350,6 +352,19 @@ export function runInBarrierSavepoint<T>(
     return Promise.reject(err);
   }
   return savepointIn(held, work, routedAdapter(physical), onFailure);
+}
+
+/** Runs a write atomically, using a savepoint when the caller already holds a transaction. */
+export function runBrainTransaction<T>(
+  brain: import('./Brain.js').Brain,
+  fn: (tx: StorageAdapter) => Promise<T>,
+): Promise<T> {
+  const adapter = brain.adapter;
+  if (!adapter) return brain.transaction(fn);
+  if (heldBarrier(adapter)) return runInBarrierSavepoint(adapter, fn);
+  const activeTrx = activeTransactionOf(adapter);
+  if (activeTrx) return runWithSavepoint(activeTrx, fn);
+  return brain.transaction(fn);
 }
 
 /** Whether an adapter is a PostgreSQL adapter, read as the Brain reads it. */

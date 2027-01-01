@@ -12,7 +12,11 @@
 // Types
 // ---------------------------------------------------------------------------
 
+import type { MemoryScope } from '../../core/types.js';
+
 export interface BufferedMessage {
+  /** The scope under which this message was filed, when known. */
+  owner?: { scope: MemoryScope; scopeId: string };
   role: 'user' | 'assistant' | 'system' | 'tool';
   content: string;
   timestamp: number;
@@ -67,9 +71,10 @@ export class ObservationBuffer {
    * Add a message to the buffer.
    * Returns true if the buffer has reached activation threshold.
    */
-  push(role: BufferedMessage['role'], content: string): boolean {
+  push(role: BufferedMessage['role'], content: string, owner?: BufferedMessage['owner']): boolean {
     const tokenEstimate = estimateTokens(content);
     this.messages.push({
+      ...(owner ? { owner } : {}),
       role,
       content,
       timestamp: Date.now(),

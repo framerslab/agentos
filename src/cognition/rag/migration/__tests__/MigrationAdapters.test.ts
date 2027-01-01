@@ -478,6 +478,35 @@ describe('QdrantTargetAdapter', () => {
     expect(fetchCalls.length).toBe(0);
   });
 
+  it('keeps sidecar reminders only when their source is live in the receiving brain', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'reminder-sidecar-'));
+    const file = join(dir, 'sidecar.sqlite');
+    const target = new QdrantTargetAdapter('http://localhost:6333', undefined, file);
+    const source = new QdrantSourceAdapter('http://localhost:6333', undefined, file);
+    try {
+      const item = {
+        brain_id: 'brain', agent_id: 'agent', scope: 'user', scope_id: 'owner', heard: 0, content: 'review',
+        trigger_type: 'time_based', trigger_at: 1, created_at: 1, importance: 1, triggered: 0, recurring: 0,
+      };
+      await target.ensureTable('prospective_items', item);
+      fetchResponseQueue.push(okJson({ result: [
+        { id: 'live', payload: { brain_id: 'brain', deleted: 0 } },
+        { id: 'gone', payload: { brain_id: 'brain', deleted: 1 } },
+        { id: 'other', payload: { brain_id: 'other', deleted: 0 } },
+      ] }));
+      const rows = ['live', 'gone', 'other', 'missing'].map((id) => ({ ...item, id, source_trace_id: id }));
+      expect(await target.writeBatch('prospective_items', [...rows, { ...item, id: 'free' }])).toBe(2);
+      await target.close();
+      fetchResponseQueue.push(okJson({ result: { collections: [] } }));
+      expect(await source.listTables()).toContain('prospective_items');
+      expect((await source.readBatch('prospective_items', 0, 10)).map((row) => row.id).sort()).toEqual(['free', 'live']);
+    } finally {
+      await source.close();
+      await target.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('writes non-vector tables to sidecar SQLite when configured', async () => {
     const tempDir = mkdtempSync(join(tmpdir(), 'qdrant-target-sidecar-'));
     const sidecarPath = join(tempDir, 'sidecar.sqlite');

@@ -364,6 +364,34 @@ describe('a turn through the soul of its agent', () => {
     expect(JSON.parse(rows[0].metadata).filedBy).toBeUndefined();
   });
 
+  it('gives the observer the person an exchange is with for both of its sides', async () => {
+    const { manager } = await managerOn(await openBrain(), 'all');
+    const { bridge } = bridgeOver(manager);
+    const observe = vi.spyOn(manager, 'observe');
+    await bridge.syncForTurn(userTurn('hello'), 'hi there');
+    expect(observe.mock.calls.map((call) => [call[0], call[3]])).toEqual([
+      ['user', { scope: 'user', scopeId: 'alice' }], ['assistant', { scope: 'user', scopeId: 'alice' }],
+    ]);
+  });
+
+  it('gives the observer the filing scope or the visiting speaker’s own user scope', async () => {
+    const { manager } = await managerOn(await openBrain(), 'all');
+    const { bridge } = bridgeOver(manager);
+    const observe = vi.spyOn(manager, 'observe');
+    await bridge.encode('first', { ...encodeUser, scopeId: 'mine' });
+    await bridge.encode('second', {
+      ...encodeUser,
+      learning: {
+        scopes: { learner: 'none', mode: 'off', namespace: 'org', userScopeId: 'org//s', personaScopeId: 'org//s::p' },
+        turnUserId: 'guest/one',
+      },
+    });
+    expect(observe.mock.calls.map((call) => call[3])).toEqual([
+      { scope: 'user', scopeId: 'mine' },
+      { scope: 'user', scopeId: 'org/guest%2Fone' },
+    ]);
+  });
+
   it('the observer hears only what was kept', async () => {
     const brain = await openBrain();
     const { manager } = await managerOn(brain);
@@ -376,6 +404,7 @@ describe('a turn through the soul of its agent', () => {
       { role: 'assistant', outcome: 'skipped', reason: 'screened' },
     ]);
     expect(observe.mock.calls.map((call) => [call[0], call[1]])).toEqual([['user', 'HELLO']]);
+    expect(observe.mock.calls[0]?.[3]).toEqual({ scope: 'conversation', scopeId: keyOf('alice') });
   });
 
   it('the record does not wait for the observer', async () => {

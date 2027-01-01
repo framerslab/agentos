@@ -235,6 +235,8 @@ export interface MemoryAssemblerInput {
   reservedIds?: string[];
   /** Prospective memory alerts (Batch 2). */
   prospectiveAlerts?: string[];
+  /** Reports the indexes of whole reminder lines in the finished block. @internal */
+  onRemindersShown?: (indexes: number[]) => void;
   /**
    * Graph association context (Batch 2): lines of text, or associations that
    * carry the id of the trace they lead to. An association whose trace the
@@ -1103,6 +1105,7 @@ function assemble(input: MemoryAssemblerInput, secondPass: boolean): AssembledMe
     );
   }
 
+  input.onRemindersShown?.(sections.prospectiveAlerts.shown.flatMap((line, index) => line ? [index] : []));
   const volatileSuffixText = blocks.join('\n\n');
   return {
     contextText: [staticPrefixText, volatileSuffixText].filter(Boolean).join('\n\n'),

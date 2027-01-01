@@ -31,11 +31,13 @@ import type { IMemoryGraph } from '../../retrieval/graph/IMemoryGraph.js';
 import type { PersonalityMutationStore } from '../../../emergent/PersonalityMutationStore.js';
 import { computeCurrentStrength } from '../../core/decay/DecayModel.js';
 import { CONVERSATION_SCOPE } from '../../retrieval/store/conversationScopeKey.js';
+import { relinkReminders } from '../../retrieval/prospective/reminderRows.js';
 import type { MemoryTrace, MemoryType, MemoryScope } from '../../core/types.js';
 import { isQuarantinedFromSemanticPromotion } from '../../core/types.js';
 import {
   buildInitialTraceMetadata,
   parseTraceMetadata,
+  softDeleteTraceRow,
   readPersistedDecayState,
   traceOwnerOf,
   withPersistedDecayState,
@@ -252,10 +254,7 @@ export class ConsolidationLoop {
       const trace = this._rowToMinimalTrace(row);
       const strength = computeCurrentStrength(trace, now);
       if (strength < threshold) {
-        await this.brain.run(
-          `UPDATE ${this.brain.tables.memory_traces} SET deleted = 1 WHERE brain_id = ? AND id = ?`,
-          [brainId, row.id],
-        );
+        await softDeleteTraceRow(this.brain, row.id);
         pruned++;
       }
     }
@@ -424,11 +423,9 @@ export class ConsolidationLoop {
       ],
     );
 
-    // Soft-delete loser.
-    await this.brain.run(
-      `UPDATE ${this.brain.tables.memory_traces} SET deleted = 1 WHERE brain_id = ? AND id = ?`,
-      [this.brain.brainId, loser.id],
-    );
+    // Soft-delete loser. Its reminders go on with the survivor, which says the same.
+    await relinkReminders(this.brain, loser.id, survivor.id);
+    await softDeleteTraceRow(this.brain, loser.id);
 
     deletedIds.add(loser.id);
   }

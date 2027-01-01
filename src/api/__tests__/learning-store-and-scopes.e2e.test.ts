@@ -6759,7 +6759,7 @@ describe("an operator's calls on a learner: freezes and suspensions, operatorSet
     expect(unreached.map((line) => line.split(': ')[0])).toEqual([
       'the memory archive',
       "a conversation's own history",
-      "memory's observer and reflector buffers and prospective reminders",
+      "memory's observer and reflector buffers, and reminders registered under no scope id of the user",
       "a session's forged tools",
       "an organization scope a host's policy shares",
     ]);
@@ -7066,7 +7066,7 @@ describe("an operator's calls on a learner: freezes and suspensions, operatorSet
     expect(withoutFacade).toEqual([
       'the memory archive: an archived original carries no scope id to find it by',
       "a conversation's own history: the full runtime's conversation store and a gmi() session's history keep a conversation's messages until the host deletes them, and a later compaction summarizes them again",
-      "memory's observer and reflector buffers and prospective reminders: they carry no user id",
+      "memory's observer and reflector buffers, and reminders registered under no scope id of the user: they carry no user id",
       "a session's forged tools: they carry no user id",
       "an organization scope a host's policy shares: it is the organization's, which the host's shareWithOrganization policy files into",
       'a memory tools facade the layer was not handed: a host that registers the memory tools itself passes their facade as learning.memoryTools',

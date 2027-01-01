@@ -585,13 +585,14 @@ Prospective memory handles **future intentions** — "remember to do X when Y ha
 |------|-----------|---------|
 | `time_based` | Current time >= `triggerAt` | "Remind me at 3pm" |
 | `event_based` | Named event in `context.events` | "When user mentions deployment" |
-| `context_based` | Query embedding similarity > threshold | "When we discuss pricing" |
+| `context_based` | Query embedding similarity >= threshold | "When we discuss pricing" |
 
 ### Registration
 
 ```typescript
-await manager.register({
+await manager.registerProspective({
   content: 'Remind user about the PR review',
+  scopeId: 'reviewer',
   triggerType: 'time_based',
   triggerAt: Date.now() + 3_600_000, // 1 hour
   importance: 0.8,
@@ -599,13 +600,30 @@ await manager.register({
 });
 ```
 
+With a Brain, the manager saves reminders and their delivery state. After a restart, an overdue reminder fires at the next eligible check. A one-shot reminder that already fired stays silent, even if two managers check the same Brain. Without a Brain, reminders live only in the process. A manager configured with `rows: 'mind'` also keeps them in memory only.
+
+A reminder without a `scopeId` is available to every call of the agent that registered it. To give it an owner, set `scopeId` and optionally `scope` (default `user`). Only calls that include that pair in `scopes` can deliver it, even if the owner's id equals the agent's. Pass the scopes to `assembleForPrompt()`, `AgentMemory.getContext()` or `checkProspective()`. Omitting them checks only agent-wide reminders. The host can list all of the agent's active reminders with `listProspective()` or `AgentMemory.reminders()`.
+
+Deleting a whole scope removes its reminders, whichever agent registered them, including those already delivered. Deleting a trace removes reminders linked by `sourceTraceId`, and taking the deletion back restores them. When consolidation merges two notes that say the same, the reminders of both stay with the one that is kept. A scope delete limited to a `turnUserId` takes only reminders linked to the traces it deletes. The deletion count includes traces only.
+
 ### Checking
 
-`assembleForPrompt()` checks the items each turn and puts the triggered ones in the "Reminders" section of the assembled memory context. Items can be `recurring` or fire just once.
+Prompt assembly checks time and context alongside recall. A one-shot reminder counts as delivered only when its line fits in the Reminders section and this call claims it. The most important lines get first choice. If recall fails, the section is off or a line has no room, the reminder stays due. A failed reminder read leaves the section out for that turn.
 
-When the observer notices a promise with importance 0.5 or more, it registers a one-shot `context_based` reminder. The full note is the cue, so words such as “next Friday” stay in the reminder when the subject comes up again. The observer does not work out a date from those words. Qualifying preferences about future plans use the same kind of reminder.
+A direct check delivers the items it returns. For example, this check looks for the named event in one user's scope and among the agent-wide reminders.
 
-Context-based triggers use cosine similarity between the cue embedding and the current query embedding, with a configurable `similarityThreshold` (default 0.7).
+```ts
+const reminders = await manager.checkProspective({
+  events: ['ready'],
+  scopes: [{ scope: 'user', scopeId: 'reviewer' }],
+});
+```
+
+Pass `scope` and `scopeId` with each message to `observe()` to keep reminders from conversations. If any message in a batch has no owner, or the messages have different owners, the observer still makes notes but makes no reminders. A host that omits the owner gets no reminders from conversations.
+
+A promise with importance 0.5 or more and a qualifying preference about a future plan become one-shot `context_based` reminders. The full note is the cue. Words such as “next Friday” stay in the reminder when the subject comes up again. The observer does not work out a date from those words. Each agent keeps the latest 50 reminders heard per owner. Making room for one leaves explicitly registered reminders alone.
+
+Context-based triggers use cosine similarity between the cue embedding and the current query embedding, with a configurable `similarityThreshold` (default 0.7). A check embeds missing or mismatched cues together and saves the new vectors. If a cue gets no vector, the next check can try again.
 
 ---
 

@@ -18,7 +18,7 @@ const QDRANT_COLLECTIONS = ['memory_traces', 'document_chunks'];
 const SIDECAR_TABLES = [
   'brain_meta', 'knowledge_nodes', 'knowledge_edges',
   'documents', 'document_images', 'consolidation_log',
-  'retrieval_feedback', 'conversations', 'messages',
+  'retrieval_feedback', 'conversations', 'messages', 'prospective_items',
 ];
 
 export class QdrantSourceAdapter implements IMigrationSource {

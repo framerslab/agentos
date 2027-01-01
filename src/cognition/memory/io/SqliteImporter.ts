@@ -54,6 +54,7 @@
  *     list. Any other page comes in with its chunks, which are written as
  *     traces of their own, never merged into a trace the brain holds, and the
  *     row lists the ids they were written under.
+ * - **prospective_items** keeps delivery state and follows each imported trace to its new id.
  * - **memory_legacy_owner**: the user each agent's memory from before
  *   per-user scope is attributed to. An owner comes in for an agent the brain
  *   records no owner of; an owner it records is never moved.
@@ -110,6 +111,7 @@ import {
 } from './importScope.js';
 import { fillScopeIds } from '../retrieval/store/migrations/v2-to-v3.js';
 import { keyTraceCopies, storedCopyTraceId } from '../retrieval/store/SqlKnowledgeGraph.js';
+import { writeReminderRow } from '../retrieval/prospective/reminderRows.js';
 import { parseTraceMetadata } from '../retrieval/store/tracePersistence.js';
 import {
   conversationPagesOf,
@@ -185,7 +187,7 @@ interface ScopeRow {
 }
 
 /** The tables the importer reads. */
-const SOURCE_TABLES = ['memory_traces', 'knowledge_nodes', 'knowledge_edges'] as const;
+const SOURCE_TABLES = ['memory_traces', 'knowledge_nodes', 'knowledge_edges', 'prospective_items'] as const;
 type SourceTable = (typeof SOURCE_TABLES)[number];
 
 /** The statement and parameters that read a source table's rows. */
@@ -193,6 +195,7 @@ type SourceRead = (table: SourceTable) => [sql: string, params: unknown[]];
 
 /** The source's rows of each table it reads; `null` for a table the file does not hold or that cannot be read. */
 interface SourceRows {
+  reminders: Record<string, unknown>[] | null;
   traces: TraceRow[] | null;
   nodes: NodeRow[] | null;
   edges: EdgeRow[] | null;
@@ -265,6 +268,7 @@ export class SqliteImporter {
       const { value: rows, encoded: sourceRecord } = await readInOneScopeIdForm(
         async () => sourceBrainId !== undefined && (await readScopeIdFormRecord(sourceAdapter, sourceBrainId)),
         async (): Promise<SourceRows> => ({
+          reminders: await this._readSource<Record<string, unknown>>(sourceAdapter, read, 'prospective_items'),
           traces: await this._readSource<TraceRow>(sourceAdapter, read, 'memory_traces'),
           nodes: await this._readSource<NodeRow>(sourceAdapter, read, 'knowledge_nodes'),
           edges: await this._readSource<EdgeRow>(sourceAdapter, read, 'knowledge_edges'),
@@ -272,7 +276,9 @@ export class SqliteImporter {
       );
       // A source whose user and persona scope ids read the same in both forms is taken as a plain one, so a Brain
       // without the record keeps its plain form.
-      const sourceEncoded = sourceRecord && holdsScopeIdsTheFormChanges(rows.traces ?? [], rows.nodes ?? []);
+      const sourceEncoded = sourceRecord && (
+        holdsScopeIdsTheFormChanges(rows.traces ?? [], rows.nodes ?? []) || holdsScopeIdsTheFormChanges(rows.reminders ?? [])
+      );
 
       // The registry of conversation scopes, the wiki pages and the owners of older memory. A file older than the
       // tables holds none of them; a table the file holds and that cannot be read stops the import before anything is
@@ -328,6 +334,24 @@ export class SqliteImporter {
           rows.traces && chunksLeftOut.size > 0 ? rows.traces.filter((row) => !chunksLeftOut.has(row.id)) : rows.traces;
         const merged = await this._mergeTraces(sourceTraces, result, trx, options, encodePlainIds, chunksIn);
         traces = merged;
+        for (const row of rows.reminders ?? []) {
+          const source = row.source_trace_id;
+          // Without the copy of its trace the id could name another trace of this brain.
+          if (typeof source === 'string' && !merged.resolved.has(source)) {
+            result.skipped++;
+            continue;
+          }
+          const saved = await writeReminderRow(trx, this.brain.tables.prospective_items, this.brain.tables.memory_traces,
+            this.brain.features.dialect.name === 'postgres', {
+              ...row,
+              brain_id: this.brain.brainId,
+              source_trace_id: typeof source === 'string' ? merged.resolved.get(source) : null,
+              scope_id: encodePlainIds && typeof row.scope_id === 'string'
+                ? encodePlainScopeId(String(row.scope), row.scope_id) : row.scope_id,
+            });
+          if (saved) result.imported++;
+          else result.skipped++;
+        }
         result.imported += await mergeImportedScopesAndPages(
           trx,
           this.brain.brainId,

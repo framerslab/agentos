@@ -215,8 +215,16 @@ CREATE TABLE IF NOT EXISTS ${tables.messages} (
 CREATE INDEX IF NOT EXISTS ${brainIndexName(prefix, 'messages_brain_conversation')}
   ON ${tables.messages} (brain_id, conversation_id, created_at);
 `,
-    `
-CREATE TABLE IF NOT EXISTS ${tables.prospective_items} (
+    reminderTableSql(tables.prospective_items),
+    ...archiveSchemaSql(prefix),
+    ...relationshipSchemaSql(tables, prefix),
+  ];
+}
+
+/** The reminder table also used when a migration creates a store from its first row. */
+export function reminderTableSql(table: string): string {
+  return `
+CREATE TABLE IF NOT EXISTS ${table} (
   brain_id             TEXT    NOT NULL,
   id                   TEXT    NOT NULL,
   content              TEXT    NOT NULL,
@@ -230,11 +238,13 @@ CREATE TABLE IF NOT EXISTS ${tables.prospective_items} (
   triggered            INTEGER NOT NULL DEFAULT 0,
   recurring            INTEGER NOT NULL DEFAULT 0,
   source_trace_id      TEXT,
+  agent_id             TEXT    NOT NULL,
+  scope                TEXT    NOT NULL DEFAULT 'user',
+  scope_id             TEXT,
+  tier_rank            REAL,
+  heard                INTEGER NOT NULL DEFAULT 0,
   created_at           INTEGER NOT NULL,
   PRIMARY KEY (brain_id, id)
 );
-`,
-    ...archiveSchemaSql(prefix),
-    ...relationshipSchemaSql(tables, prefix),
-  ];
+`;
 }

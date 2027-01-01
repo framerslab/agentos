@@ -32,7 +32,7 @@ import type {
   MemoryTrace,
   MemoryType,
 } from '../memory/core/types.js';
-import { couldBeSessionForm, scopeIdOf, taggedScopeId } from '../learning/scopes.js';
+import { couldBeSessionForm, learnerUserScopeId, scopeIdOf, taggedScopeId } from '../learning/scopes.js';
 import type { GuardedMemoryWrite, TurnScopes } from '../learning/types.js';
 import { safeClamp } from '../relationship/transitions.js';
 import { GMIMood, GMIInteractionType } from './IGMI';
@@ -1058,7 +1058,13 @@ export class CognitiveMemoryBridge {
     let linkedPrevId: string | undefined;
     const observe = async (): Promise<void> => {
       if (filingOptions.quarantinedFromSemanticPromotion) return;
-      await this.cognitiveMemory.observe?.(options.role, content, padForWrite);
+      await this.cognitiveMemory.observe?.(options.role, content, padForWrite, {
+        scope: 'user',
+        // Both sides of an exchange belong to the person it is with, wherever each is filed.
+        scopeId: learning?.turnUserId
+          ? learnerUserScopeId({ namespace: learning.scopes.namespace, userId: learning.turnUserId })
+          : chainScopeId,
+      });
     };
     const file = async (): Promise<MemoryTrace> => {
       const link =
@@ -1340,7 +1346,7 @@ export class CognitiveMemoryBridge {
         const entry = writeEntryOf(role, answer) ?? failedWriteEntry(role, new TypeError('the soul gave no write entry'));
         if (entry.outcome === 'written' && kept && !filingOptions.quarantinedFromSemanticPromotion) {
           // Started here and not awaited: the record settles on the gate's answer, never on the observer's model call.
-          void this.observeKept(options.role, kept.text, kept.pad, role).catch(() => undefined);
+          void this.observeKept(options.role, kept.text, kept.pad, role, own).catch(() => undefined);
         } else if (entry.outcome !== 'written') {
           this.traceSoulEntry(entry);
         }
@@ -1358,9 +1364,9 @@ export class CognitiveMemoryBridge {
    * Feeds the observer the text a souled agent's gate kept. It is called at once and never rejects: a failure is one
    * reasoning-trace warning with the error's class name.
    */
-  private async observeKept(observedRole: CognitiveMemoryEncodeOptions['role'], text: string, pad: PADState, role: 'user' | 'assistant'): Promise<void> {
+  private async observeKept(observedRole: CognitiveMemoryEncodeOptions['role'], text: string, pad: PADState, role: 'user' | 'assistant', owner: SoulTurnMemory['scope']): Promise<void> {
     try {
-      await this.cognitiveMemory.observe?.(observedRole, text, pad);
+      await this.cognitiveMemory.observe?.(observedRole, text, pad, owner);
     } catch (error: unknown) {
       this.addTraceEntry('WARNING', 'Cognitive memory observation failed.', { role, errorName: errorNameOf(error) });
     }

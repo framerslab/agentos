@@ -177,6 +177,7 @@ describe('Cognitive Memory — full pipeline integration', () => {
 
   // ── Task 3: Commitment auto-registers as prospective ─────────────────────
   it('commitment notes are auto-registered as prospective items', async () => {
+    await memory.observe('user', 'I will check back next Friday.', { scope: 'user', scopeId: 'one' });
     const items = await memory.getProspectiveItems();
     // At least 1 prospective item from the commitment note
     expect(items.length).toBeGreaterThanOrEqual(1);
@@ -186,7 +187,9 @@ describe('Cognitive Memory — full pipeline integration', () => {
   });
 
   it('brings up a commitment once when its subject comes up again', async () => {
-    const query = { queryEmbedding: [0.1, 0.2, 0.3] };
+    const owner = { scope: 'user' as const, scopeId: 'two' };
+    await memory.observe('user', 'I will check back next Friday.', owner);
+    const query = { queryEmbedding: [0.1, 0.2, 0.3], scopes: [owner] };
     const promise = 'User will check back next Friday';
     expect(await manager.checkProspective(query)).toContainEqual(
       expect.objectContaining({ content: promise, triggerType: 'context_based', cueText: promise }),
