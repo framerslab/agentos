@@ -1067,16 +1067,14 @@ describe.each(modes)('settings and usage on %s', mode => {
   });
 
   it('bills saved work once, checks one new call and shows the approver all three', async () => {
-    const first = team({ controls: { maxCostUSD: 0, onLimitReached: 'error' } });
-    failAt('c');
-    await expect(run(first, mode)).rejects.toThrow(/desk offline/);
+    const first = team({ controls: { maxCostUSD: 0.00004, onLimitReached: 'error' } });
+    await expect(run(first, mode)).rejects.toThrow(/Cost limit exceeded/);
     const id = runId;
     const usage = await first.usage() as { totalTokens: number; costUSD: number };
     expect(usage.totalTokens).toBe(14);
     expect(usage.costUSD).toBeGreaterThan(0);
     await expect(run(first, mode)).rejects.toThrow(/Cost limit exceeded/);
-    expect(requests).toHaveLength(3);
-    failAt('');
+    expect(requests).toHaveLength(2);
     const approvals: ApprovalRequest[] = [];
     const next = team({
       controls: { maxAgentCalls: 1, maxTotalTokens: 7, onLimitReached: 'error' },

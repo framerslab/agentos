@@ -73,8 +73,7 @@ exported classes a host wires itself.
 
 **3. A team-wide coordination shell wraps the whole agency.** HITL approval
 gates (`hitl.approvals.beforeTool` is enforced on every member's tool calls),
-run limits (the token, cost, time and call limits on `controls`, checked when a
-run ends and before the next one starts) and structured Zod output (`output`).
+[run limits and a shared budget](#resource-controls) and structured Zod output (`output`).
 These apply to the team rather than per-agent. `agency()` accepts
 `guardrails`, `security`, `permissions`, `observability`, `rag` and `memory`
 without applying them. The full runtime sets guardrails, observability,
@@ -225,10 +224,10 @@ over the agency-level values, and each of the four is inherited on its own when
 the seat leaves it out. A seat `baseUrl` that is empty or whitespace alone is
 unset and counts as left out: the seat inherits the agency-level `baseUrl`
 under the rule below, as a seat with none does. A seat's `tools` are merged
-with the agency's `tools`. Nothing else is inherited: `effort`, `thinking`,
-`maxTokens` and `instructions` apply to the seat that sets them, and
-agency-level `effort`, `thinking` and `maxTokens` reach neither the seats nor
-the chair. Agency-level `instructions`
+with the agency's `tools`. The seats and chair share the agency's [budget](#resource-controls).
+Set `effort`, `thinking` and `maxTokens` on each seat. Setting them on the
+agency gives a warning because they reach neither the seats nor the chair.
+Agency-level `instructions`
 go to the chair (parallel), the judge (debate) and the coordinator
 (hierarchical). The agency applies its [output schema](#structured-output-with-zod)
 to the final text or, in a sequential or graph stream, to the last seat's
@@ -1271,6 +1270,11 @@ request against configurable criteria and returns a structured decision with a
 confidence score. When the LLM's confidence falls below the threshold, the
 decision is escalated to a fallback handler.
 
+An approval judge runs outside the agency run. The run's limit neither counts
+nor stops the judge's own calls. Pass the same `SpendBudget` instance to
+`agency()` and `hitl.llmJudge({ budget })` to cover both. If the budget
+refuses the judge's request, the fallback handler decides.
+
 ```typescript
 import { agency, hitl } from '@framers/agentos';
 
@@ -1298,6 +1302,7 @@ const qualityGated = agency({
 | `provider` | `string` | `'openai'` | Judge provider (`AGENTOS_JUDGE_PROVIDER` overrides the default). Pinning a provider other than `openai` requires an explicit `model`. |
 | `effort` | `string` | `'max'` | Reasoning effort. The default applies only when the resolver also chose the model; a caller-pinned `model` gets no effort unless one is passed. |
 | `criteria` | `string` | `'Evaluate whether this action is safe, relevant, and appropriate.'` | Custom rubric the judge evaluates against. |
+| `budget` | `SpendBudget` or `SpendBudgetOptions` | None | Settings create one budget shared by every call to this handler. |
 | `confidenceThreshold` | `number` | `0.7` | Confidence threshold (0-1). Below this the fallback handler is used. |
 | `fallback` | [`HitlHandler`](https://github.com/framerslab/agentos/blob/master/src/api/hitl.ts) | `hitl.autoReject(...)` | Handler invoked when confidence is below threshold or LLM call fails. |
 | `apiKey` | `string` | - | Optional API key override. |
@@ -1485,14 +1490,45 @@ const budgeted = agency({
 });
 ```
 
-When a run ends, its tokens, cost, duration and agent calls are compared with
-the limits; before each run starts, the agency's cumulative tokens and cost are
-compared with them. A breach calls `on.limitReached`, and with
-`onLimitReached: 'error'` it throws an `AgencyConfigError` instead, so an agency
-past `maxCostUSD` refuses further runs. `'stop'` and `'warn'` both report
-through the callback. No limit interrupts a run in progress.
-`maxStepsPerAgent` and `maxEmergentAgents` are accepted and not read: cap a
-member's tool loop with its `maxSteps`, and spawned specialists with
+Before a call starts, the agency checks its cumulative tokens and cost. At
+the end it checks the run's tokens, cost, duration and agent calls. With
+`'warn'` or no policy a breach calls `on.limitReached` and the run continues.
+The deprecated `'stop'` does the same.
+
+With `onLimitReached: 'error'` a breach throws `AgencyConfigError`. Before
+each model request the agency also checks what the run has already spent.
+If it exceeds `maxCostUSD` or `maxTotalTokens`, no further request goes out.
+A call at the limit can still run. Calls already under way can finish,
+including the provider's own retries, so the limit may save only the
+synthesis or chair request. Once over the limit, the run skips approval
+for the next seat. A stream delivers any earlier text before `textStream`
+and `fullStream` throw the same error that rejects `text` and `result`.
+A budget refusal that ends a run reaches all four readers the same way.
+
+Each validation attempt starts a new count. It includes billed failures,
+repairs and upkeep calls, even when the answer omits them. When a run with
+an error limit or a budget fails, `usage()` adds its total tokens and cost.
+The prompt and completion counts are those of the seats that finished. A
+graph run rejects as soon as one seat fails: a seat still waiting for
+approval does not start, and one already running is added to `usage()` as
+its calls end.
+
+To refuse a request whose **estimate** would pass a cap, set
+`budget: { maxCostUSD: 0.50 }` on the agency. All seats, the manager,
+specialist judge, synthesizer and chair share it across calls. The budget
+holds each estimate while the call runs, so seats that run at once cannot
+pass the cap together. A seat's own cap applies alongside the agency budget
+and any run limit. A `budget` passed to `generate()`, `stream()` or
+`resume()` replaces the agency budget for that call, including retries. It
+also replaces the seats' own budgets. Each call is then checked against it
+before it is sent and holds no estimate, so seats that run at once can pass
+it by one call each. With an error limit on cost or tokens a call's budget
+works as the agency's does. Pass a
+[`SpendBudget`](../safety/COST_OPTIMIZATION.md#a-spend-budget-for-a-run-of-calls)
+instance to share spending across agencies.
+
+The deprecated `maxStepsPerAgent` and `maxEmergentAgents` give a warning
+and have no effect. Use a seat's `maxSteps` and the agency's
 `emergent.planner.maxSpecialists`. `maxValidationRetries` is described under
 [Structured Output with Zod](#structured-output-with-zod).
 

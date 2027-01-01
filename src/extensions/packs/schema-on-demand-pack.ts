@@ -123,6 +123,8 @@ function listActiveToolNames(manager: ExtensionManager): string[] {
   return manager
     .getRegistry<any>(EXTENSION_KIND_TOOL)
     .listActive()
+    // A tool that came with another request is none the pack added.
+    .filter((d: any) => !d?.payload?.forTurn)
     .map((d: any) => String(d?.id))
     .filter(Boolean);
 }

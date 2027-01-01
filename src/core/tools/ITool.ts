@@ -187,6 +187,9 @@ export interface ToolExecutionContext {
  * This standardization is crucial for tool discovery, LLM interaction, validation, and orchestrated execution.
  */
 export interface ITool<TInput extends Record<string, any> = any, TOutput = any> {
+  /** For a name that several requests share: the tool of the request whose turn is running, or undefined when it brought none. */
+  forTurn?(): ITool | undefined;
+
   /**
    * A globally unique identifier for this specific tool (e.g., "web-search-engine-v1.2", "stock-price-fetcher").
    * This ID is used for internal registration, management, and precise identification.

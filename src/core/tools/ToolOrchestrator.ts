@@ -673,6 +673,7 @@ export class ToolOrchestrator implements IToolOrchestrator {
    *
    * This dramatically reduces the tool list sent to the LLM,
    * preventing context rot from unused tool schemas.
+   * The tools that came with the turn's own request stay beside what was found: discovery does not know them.
    */
   public async listDiscoveredTools(
     discoveryResult: import('../../cognition/discovery/types').CapabilityDiscoveryResult,
@@ -703,7 +704,9 @@ export class ToolOrchestrator implements IToolOrchestrator {
 
     // Get all available tools and filter to discovered ones
     const allTools = await this.listAvailableTools(context);
-    return allTools.filter((tool) => discoveredToolNames.has(tool.name));
+    const found = allTools.filter((tool) => discoveredToolNames.has(tool.name));
+    if (found.length === 0) return found;
+    return allTools.filter((tool) => found.includes(tool) || this.toolExecutor.cameWithRequest(tool.name));
   }
 
   /**

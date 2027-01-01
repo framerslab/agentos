@@ -48,6 +48,41 @@ beforeEach(() => {
 });
 
 describe("mission().planner({ style: 'llm' })", () => {
+  it('checks planning against the same budget as the planned steps', async () => {
+    const real = await vi.importActual<typeof import('../../api/generateText.js')>('../../api/generateText.js');
+    generate.mockImplementation(options => real.generateText(options));
+    let requests = 0;
+    vi.stubGlobal('fetch', async (url: unknown) => {
+      if (/\/models/.test(String(url))) return Response.json({ object: 'list', data: [
+        { id: defaults.model, object: 'model', created: 1, owned_by: defaults.provider },
+      ] });
+      requests++;
+      return Response.json({
+        id: 'plan', object: 'chat.completion', created: 1, model: defaults.model,
+        choices: [{ index: 0, message: { role: 'assistant', content: plan(deliver).text }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 4000, completion_tokens: 1000, total_tokens: 5000 },
+      });
+    });
+    try {
+      const compile = (maxCostUSD: number) => trip().planner({ style: 'llm', maxSteps: 1 })
+        .compile({ ...defaults, budget: { maxCostUSD } });
+      await expect(compile(0).explain(input)).rejects.toThrow(/Cost cap/);
+      expect(requests).toBe(0);
+
+      // The plan costs $0.02. The step's output estimate alone costs over $0.04.
+      const m = compile(0.05);
+      expect((await m.explain(input)).planning?.usage.costUSD).toBeCloseTo(0.02, 8);
+      const events: GraphEvent[] = [];
+      for await (const event of m.stream(input)) events.push(event);
+      expect(events.find(e => e.type === 'error')).toMatchObject({
+        nodeId: 'itinerary', error: { message: expect.stringContaining('Cost cap') },
+      });
+      expect(requests).toBe(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('compiles different steps for two goals with the same mission name and schemas', async () => {
     generate.mockImplementation(async request => String(request.messages![0].content).includes('packing list')
       ? plan({ ...deliver, id: 'packing-list' })

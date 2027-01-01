@@ -216,14 +216,22 @@ describe('1-2. seats, chair and the ledger', () => {
 describe('3. quorum failures keep the ledger and the bill', () => {
   it('two seats on 500 reject with AgencyQuorumError carrying seats and usage, and no request goes elsewhere', async () => {
     route([[OPENAI_LIST, openaiListing], [OPENAI_CHAT, openaiError(500, 'down')], [ANTHROPIC, anthropicText('A')], [GEMINI, geminiError(500, 'down')]]);
-    // 15 tokens billed by the failed run; the next call's pre-check compares them against the limit, so the limit sits below them.
-    const team = panel({ controls: { maxTotalTokens: 10, onLimitReached: 'error' } });
+    const team = panel({ controls: { maxTotalTokens: 15, onLimitReached: 'error' } });
     const err = await team.generate('review').catch((e) => e);
     expect(err).toBeInstanceOf(AgencyQuorumError);
     expect(err.seats).toHaveLength(3);
     expect(err.usage.totalTokens).toBe(15);
     expect(fetchMock.mock.calls.every(([u]) => !OPENROUTER.test(String(u)))).toBe(true);
+    expect(await team.usage()).toMatchObject({ totalTokens: 15 });
+  });
+  it('reports a breached limit ahead of a quorum failure and bills the seats once', async () => {
+    route([[OPENAI_LIST, openaiListing], [OPENAI_CHAT, openaiError(500, 'down')], [ANTHROPIC, anthropicText('A')], [GEMINI, geminiError(500, 'down')]]);
+    const team = panel({ controls: { maxTotalTokens: 10, onLimitReached: 'error' } });
+    await expect(team.generate('review')).rejects.toThrow('Token limit exceeded: 15 > 10');
+    expect(await team.usage()).toMatchObject({ totalTokens: 15 });
+    const callsBefore = fetchMock.mock.calls.length;
     await expect(team.generate('again')).rejects.toThrow(/Token limit exceeded/);
+    expect(fetchMock.mock.calls).toHaveLength(callsBefore);
   });
   it("the floor of two holds with quorum: { onShortfall: 'error' } and no minAgents", async () => {
     route([[OPENAI_LIST, openaiListing], [OPENAI_CHAT, openaiError(500, 'down')], [ANTHROPIC, anthropicText('A')], [GEMINI, geminiError(500, 'down')]]);
@@ -233,9 +241,9 @@ describe('3. quorum failures keep the ledger and the bill', () => {
     threeProviders();
     const team = panel({ controls: { maxTotalTokens: 30, onLimitReached: 'error' } });
     await expect(team.generate('review')).rejects.toThrow(/Token limit exceeded/);
-    expect(((await team.usage()) as { totalTokens: number }).totalTokens).toBe(60); // three seats and the chair, 15 each, counted before the limit check threw
+    expect(((await team.usage()) as { totalTokens: number }).totalTokens).toBe(45); // The three seats finished before the chair was refused.
     await expect(team.generate('again')).rejects.toThrow(/Token limit exceeded/);
-    expect(calls(ANTHROPIC, 'POST')).toHaveLength(2);
+    expect(calls(ANTHROPIC, 'POST')).toHaveLength(1);
   });
 });
 

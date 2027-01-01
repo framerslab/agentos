@@ -23,6 +23,8 @@ export interface EmulatedLoopCall {
   runId: string;
   /** The options of the call: its guards, hook, approval gate, signal and user. */
   opts: GenerateTextOptions;
+  /** The same budget the native tool loop passes to each tool. */
+  budget?: import('../spendBudget.js').SpendBudget;
   /** The call's mask (an agency seat's), for what a tool returns. */
   mask: ToolTextMask;
   /** The steps the call ran before this loop (a continuation's shim starts after the rounds before it). */
@@ -148,6 +150,7 @@ export async function runEmulatedToolLoop(
           source: call.source,
           runId: call.runId,
           opts: call.opts,
+          budget: call.budget,
           mask: call.mask,
           onExecute: call.onExecute,
         }),

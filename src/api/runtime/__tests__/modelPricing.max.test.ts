@@ -102,6 +102,28 @@ describe('the bound on the prompt', () => {
 describe('the rate the bound is priced at', () => {
   const long = (bytes: number) => [{ role: 'user', content: 'a'.repeat(bytes) }];
 
+  it('bounds both routes of the legacy Flash-Lite id and keeps the registered rate first', () => {
+    const model = 'gemini-2.5-flash-lite';
+    const request = { messages: long(1000), maxOutputTokens: CAP };
+    const tokens = maxInputTokens(request)!;
+    expect(estimateMaxCallCostUSD('gemini', model, request)).toBeCloseTo((tokens * 0.30 + CAP * 2.50) / 1e6, 12);
+    registerModelPricing('gemini', id => id === model ? { inputPerMTokUSD: 1, outputPerMTokUSD: 3 } : undefined);
+    try {
+      expect(estimateMaxCallCostUSD('gemini', model, request)).toBeCloseTo((tokens + CAP * 3) / 1e6, 12);
+    } finally {
+      registerModelPricing('gemini', () => undefined);
+    }
+  });
+
+  it('prices the whole prompt and answer at the long rate above 200,000 tokens', () => {
+    const request = { messages: long(200_000), maxOutputTokens: CAP };
+    const tokens = maxInputTokens(request);
+    if (tokens === undefined) throw new Error('Expected a text prompt');
+    expect(tokens).toBeGreaterThan(200_000);
+    expect(estimateMaxCallCostUSD('gemini', 'gemini-3.1-pro-preview', request))
+      .toBeCloseTo((tokens * 4 + CAP * 18) / 1e6, 12);
+  });
+
   it('takes the long-context rates once the bound passes the threshold: Claude Haiku 5.5 over 100,000 tokens', () => {
     // https://platform.claude.com/docs/en/about-claude/pricing, read 2026-11-04: $0.10 / $0.50 per MTok up to 100,000
     // prompt tokens, $0.50 / $2.50 over.
@@ -266,6 +288,23 @@ describe('what the bound cannot price', () => {
 describe('modelPricing and a host\'s tables', () => {
   afterEach(() => {
     for (const provider of ['openrouter', 'openai']) registerModelPricing(provider, () => undefined);
+  });
+
+  it('uses a registered price first and restores the catalog when the host removes it', () => {
+    const model = 'gemini-3.1-pro-preview';
+    const host = { inputPerMTokUSD: 1, outputPerMTokUSD: 3 };
+    registerModelPricing('gemini', id => id === model ? host : undefined);
+    try {
+      expect(modelPricing('gemini', model)).toEqual(host);
+      expect(modelPricing('gemini', 'gemini-embedding-2')).toEqual({ inputPerMTokUSD: 0.2, outputPerMTokUSD: 0 });
+      expect(modelPricing('gemini', 'gemini-embedding-001')).toBeUndefined();
+    } finally {
+      registerModelPricing('gemini', () => undefined);
+    }
+    expect(modelPricing('gemini', model)).toEqual({
+      inputPerMTokUSD: 2, outputPerMTokUSD: 12,
+      longContext: { thresholdTokens: 200_000, inputPerMTokUSD: 4, outputPerMTokUSD: 18 },
+    });
   });
 
   it("reads OpenAI's and Anthropic's tables in one shape, US dollars per million tokens", () => {

@@ -200,6 +200,19 @@ describe('full-runtime sentiment overlap', () => {
     expect(current.sentimentTracker.events).toEqual([]);
   });
 
+  it('asks for no sentiment of a turn that was stopped while its feedback was stored', async () => {
+    await boot();
+    await turn();
+    const asked = wire.utility;
+    const caller = new AbortController();
+    vi.spyOn(os!.getGMIManager(), 'processUserFeedback').mockImplementation(() => {
+      caller.abort(new Error('The page was closed.'));
+      return new Promise<void>(() => undefined);
+    });
+    await turn('This is worse.', { userFeedback: { rating: 'negative' }, options: { abortSignal: caller.signal } });
+    expect(wire.utility).toBe(asked);
+  });
+
   it('logs one failure after a sentiment reply and its repair do not parse', async () => {
     wire.utilityReply = async () => 'not json';
     await boot();

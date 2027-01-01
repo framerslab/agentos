@@ -1639,9 +1639,10 @@ configured registry by tool name. Use `externalTools` for helper-level fallback
 execution; use `AgentOSConfig.tools` when the tool should be permanently
 registered and prompt-visible on direct runtime turns too.
 If an `externalTools` entry also provides `description` and `inputSchema`, the
-helper temporarily registers a proxy tool so the model can see and plan against
-it during the turn. Execution-only entries without prompt metadata still work
-for fallback execution, but they are not visible to the model up front.
+helper offers it to the model for that request's turn alone. Requests that
+overlap can use the same name with different descriptions, schemas and
+functions. Execution-only entries without prompt metadata still work for
+fallback execution, but they are not visible to the model up front.
 
 If you need fully dynamic routing instead of a fixed tool map, keep using
 `fallbackExternalToolHandler`.
@@ -1696,9 +1697,10 @@ host-managed tool map, either configure `externalTools` once on
 the registered tool calls itself and only delegate missing tool names to that
 host registry before resuming the stream. Per-call `externalTools` override the
 configured registry by tool name.
-Prompt-aware entries with `description` and `inputSchema` are also registered
-temporarily during the resumed stream so follow-up model calls can plan against
-the same host tools.
+Entries with `description` and `inputSchema` are offered to the model for the
+resumed turn alone, its follow-up calls included. Requests that overlap can use
+the same name. A tool that the runtime itself has under the name takes
+precedence.
 
 If you need fully dynamic routing instead of a fixed tool map, keep using
 `fallbackExternalToolHandler`.

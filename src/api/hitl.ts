@@ -31,6 +31,7 @@
  * ```
  */
 
+import { asSpendBudget, type SpendBudget, type SpendBudgetOptions } from './runtime/spendBudget.js';
 import { askApprovalJudge } from './runtime/approvalJudge.js';
 import type { ApprovalRequest, ApprovalDecision } from './types.js';
 import { resolveJudgeLlm } from '../core/llm/providers/judge-config.js';
@@ -294,6 +295,12 @@ export const hitl = {
     effort?: EffortLevel;
     /** Custom evaluation criteria/rubric. @default 'Evaluate whether this action is safe, relevant, and appropriate.' */
     criteria?: string;
+    /**
+     * One budget for this handler. The approval judge runs outside the agency run.
+     * The run limit neither counts nor stops the judge. Pass the same SpendBudget
+     * instance to the agency and judge to cover both. A refused request goes to the fallback.
+     */
+    budget?: SpendBudget | SpendBudgetOptions;
     /** Confidence threshold — below this, escalate to fallback handler. @default 0.7 */
     confidenceThreshold?: number;
     /** Fallback handler when confidence is below threshold. @default hitl.autoReject('LLM judge confidence too low') */
@@ -309,6 +316,7 @@ export const hitl = {
   } = {}): HitlHandler {
     const judge = resolveJudgeLlm({ model: config.model, provider: config.provider, effort: config.effort });
     const criteria = config.criteria ?? 'Evaluate whether this action is safe, relevant, and appropriate.';
+    const budget = asSpendBudget(config.budget);
     const threshold = config.confidenceThreshold ?? 0.7;
     const fallback = config.fallback ?? hitl.autoReject('LLM judge confidence too low');
 
@@ -344,6 +352,7 @@ export const hitl = {
           prompt: userPrompt,
           threshold,
           apiKey: config.apiKey,
+          ...(budget && { budget }),
           ...(config.baseUrl !== undefined ? { baseUrl: config.baseUrl } : {}),
         });
         if (decision) {

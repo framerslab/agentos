@@ -50,6 +50,7 @@ describe('mission() API', () => {
       builder.costCap(12).maxAgents(3).compile();
       const line = (...settings: string[]) => [{
         component: 'MissionBuilder', event: 'workflow.settings_not_applied', mission: 'review', settings,
+        ...(settings.includes('costCap') ? { hint: 'Use compile({ budget: { maxCostUSD } }) to limit spending.' } : {}),
       }];
       expect(warn.mock.calls).toEqual([line('costCap'), line('costCap', 'maxAgents')]);
     } finally {

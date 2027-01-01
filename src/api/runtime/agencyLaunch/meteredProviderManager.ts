@@ -102,7 +102,7 @@ export function meteredProvider(provider: IProvider, budget: SpendBudget, what: 
     let last: ModelUsage | undefined;
     let thrown: ModelUsage | undefined;
     try {
-      for await (const chunk of held.stream(provider.generateCompletionStream(modelId, messages, sentWith(options, held)))) {
+      for await (const chunk of held.stream(() => provider.generateCompletionStream(modelId, messages, sentWith(options, held)))) {
         if (chunk.usage) last = chunk.usage;
         yield chunk;
       }

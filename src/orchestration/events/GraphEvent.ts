@@ -51,10 +51,8 @@ export interface NodeTelemetry {
   iterationsExhausted?: boolean;
   /**
    * Cumulative LLM token usage and cost across every round of the node's
-   * ReAct loop. Populated by executors that route through a usage-aware
-   * provider call (`runToolCallingTurn` in wunderland); omitted when the
-   * provider didn't return usage data. Token counts are integers, cost
-   * is in USD, all summed across rounds.
+   * tool loop. The default model executor and host executors that report
+   * usage supply these fields.
    */
   promptTokens?: number;
   completionTokens?: number;
@@ -154,10 +152,17 @@ export type GraphEvent =
   | { type: 'discovery_result'; nodeId: string; toolsFound: string[] }
 
   /**
-   * Emitted once when the graph run concludes normally.
+   * Emitted when the graph finishes, fails or pauses.
    * `totalDurationMs` is wall-clock time from `run_start` to `run_end`.
    */
-  | { type: 'run_end'; runId: string; finalOutput: unknown; totalDurationMs: number }
+  | {
+      type: 'run_end';
+      runId: string;
+      finalOutput: unknown;
+      totalDurationMs: number;
+      /** Usage reported by node attempts in this run or resume, including failures and retries. */
+      usage?: { promptTokens: number; completionTokens: number; totalTokens: number; costUSD?: number };
+    }
 
   /** Emitted when a node's wall-clock execution time exceeds `GraphNode.timeout`. */
   | { type: 'node_timeout'; nodeId: string; timeoutMs: number }

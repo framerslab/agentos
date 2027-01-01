@@ -50,12 +50,14 @@
 import type { GraphNode, GraphState } from '../ir/types.js';
 import {
   NodeExecutor,
+  nodeUsage,
   toolActivityText,
   toolOutputText,
   type NodeExecutionResult,
   type NodeExecutorDeps,
 } from './NodeExecutor.js';
 import { renderGraphPrompt, renderGraphText, renderValue } from './graphText.js';
+import type { SpendBudget, SpendBudgetOptions } from '../../api/runtime/spendBudget.js';
 import type { AdaptableToolInput } from '../../api/runtime/toolAdapter.js';
 import type { ITool, ToolExecutionContext } from '../../core/tools/ITool.js';
 import type { ToolExecutor } from '../../core/tools/ToolExecutor.js';
@@ -89,6 +91,8 @@ export type GraphGuardrails =
  * `guardrail` node passes with a logged warning.
  */
 export interface DefaultNodeExecutorOptions {
+  /** One budget for model planning, approval judges and default `gmi` steps across every run of the compiled graph. */
+  budget?: SpendBudget | SpendBudgetOptions;
   /**
    * Tools a `tool` node runs by name and a `gmi` node may call: the shapes
    * `generateText({ tools })` takes (a record of `{ description, parameters,
@@ -172,6 +176,7 @@ export function defaultNodeExecutorDeps(
   const loadTools = toolSetLoader(options.tools);
   return {
     toolOrchestrator: createToolOrchestrator(loadTools),
+    ...(options.budget !== undefined && { judgeBudget: () => graphBudget(options) }),
     ...(options.guardrails ? { guardrailEngine: createGuardrailEngine(options.guardrails) } : {}),
     ...(hostRunsGmi ? {} : { gmiExecutor: createGmiExecutor(options, options.tools !== undefined ? loadTools : undefined) }),
     ...hostDeps,
@@ -184,6 +189,7 @@ export function pickDefaultNodeExecutorOptions(
 ): DefaultNodeExecutorOptions {
   if (!source) return {};
   const picked: DefaultNodeExecutorOptions = {};
+  if (source.budget !== undefined) picked.budget = source.budget;
   if (source.tools !== undefined) picked.tools = source.tools;
   if (source.guardrails !== undefined) picked.guardrails = source.guardrails;
   if (source.provider !== undefined) picked.provider = source.provider;
@@ -191,6 +197,22 @@ export function pickDefaultNodeExecutorOptions(
   if (source.apiKey !== undefined) picked.apiKey = source.apiKey;
   if (source.baseUrl !== undefined) picked.baseUrl = source.baseUrl;
   return picked;
+}
+
+// The builders pick a fresh options object for each compilation. A mission
+// keeps that object even when it builds a new executor for the next run.
+const budgets = new WeakMap<DefaultNodeExecutorOptions, SpendBudget>();
+
+/** Load the budget with the first model call and share it with every branch. @internal */
+export async function graphBudget(options: DefaultNodeExecutorOptions): Promise<SpendBudget | undefined> {
+  if (options.budget === undefined) return undefined;
+  const { asSpendBudget, runBudgetOf } = await import('../../api/runtime/spendBudget.js');
+  // Check after the import so concurrent first calls create only one budget.
+  const cached = budgets.get(options);
+  if (cached) return cached;
+  const budget = runBudgetOf(asSpendBudget(options.budget));
+  budgets.set(options, budget);
+  return budget;
 }
 
 // ---------------------------------------------------------------------------
@@ -433,14 +455,17 @@ function createGmiExecutor(
       }
     }
 
-    const { generateText } = await import('../../api/generateText.js');
+    const generation = await import('../../api/generateText.js');
+    let failedUsage: import('../../api/generateText.js').TokenUsage | undefined;
     try {
       const toolSet = loadTools ? await loadTools() : undefined;
       const tools = toolSet && toolSet.tools.length > 0
         ? Object.fromEntries(toolSet.tools.map((tool) => [tool.name, schemaCheckedTool(tool, toolSet.executor)] as const))
         : undefined;
-      const result = await generateText({
+      const result = await generation.generateText({
         ...target,
+        __onFailedUsage: usage => { failedUsage = usage; },
+        ...(options.budget !== undefined ? { budget: await graphBudget(options) } : {}),
         system: config.instructions,
         prompt: renderGraphPrompt(state),
         ...(tools ? { tools, maxSteps: config.maxInternalIterations ?? 10 } : {}),
@@ -466,10 +491,12 @@ function createGmiExecutor(
           toolCalls: succeeded.length,
           toolErrors: failed.length,
           iterationsExhausted,
+          ...nodeUsage(result.usage),
         },
       };
     } catch (err) {
-      return { success: false, error: `GMI execution failed: ${errorText(err)}` };
+      const metadata = nodeUsage(failedUsage ?? generation.usageOfError(err), true);
+      return { success: false, error: `GMI execution failed: ${errorText(err)}`, ...(metadata && { metadata }) };
     }
   };
 }

@@ -222,10 +222,17 @@ export class ToolExecutor {
   *
   * @public
   * @param {string} toolName - The `name` of the tool (as specified in `ITool.name` and used in `ToolCallRequest.name`).
-  * @returns {ITool | undefined} The `ITool` instance if found in the registry; otherwise, `undefined`.
+  * @returns {ITool | undefined} The `ITool` instance if found in the registry; otherwise, `undefined`. For a tool that
+  *   came with a request, the one of the request whose turn is running.
   */
   public getTool(toolName: string): ITool | undefined {
-    return this.toolRegistry.getActive(toolName)?.payload;
+    const tool = this.toolRegistry.getActive(toolName)?.payload;
+    return tool?.forTurn ? tool.forTurn() : tool;
+  }
+
+  /** Whether the tool under this name came with a request. No index of capabilities holds such a tool. */
+  public cameWithRequest(toolName: string): boolean {
+    return Boolean(this.toolRegistry.getActive(toolName)?.payload.forTurn);
   }
 
   /**
@@ -274,7 +281,7 @@ export class ToolExecutor {
   }
 
   /**
-  * Returns an array of definitions for all currently registered tools.
+  * Returns an array of definitions for all tools the running turn can find.
   * This list typically includes essential information like the tool's name, description,
   * input/output schemas, category, and required capabilities, making it suitable for
   * LLM consumption for function calling or for UI display.
@@ -286,15 +293,12 @@ export class ToolExecutor {
   public listAvailableTools(): Array<
     Pick<ITool, 'name' | 'description' | 'inputSchema' | 'outputSchema' | 'displayName' | 'category' | 'requiredCapabilities'>
   > {
-    return this.toolRegistry.listActive().map(({ payload }) => ({
-      name: payload.name,
-      displayName: payload.displayName,
-      description: payload.description,
-      inputSchema: payload.inputSchema,
-      outputSchema: payload.outputSchema,
-      category: payload.category,
-      requiredCapabilities: payload.requiredCapabilities,
-    }));
+    return this.toolRegistry.listActive().flatMap(({ payload }) => {
+      const tool = payload.forTurn ? payload.forTurn() : payload;
+      if (!tool) return [];
+      const { name, displayName, description, inputSchema, outputSchema, category, requiredCapabilities } = tool;
+      return [{ name, displayName, description, inputSchema, outputSchema, category, requiredCapabilities }];
+    });
   }
 
   /**
@@ -328,8 +332,7 @@ export class ToolExecutor {
         return { success: false, error: errorMsg, details: { receivedRequest: toolCallRequest, code: GMIErrorCode.VALIDATION_ERROR } };
     }
     const toolName = toolCallRequest.name;
-    const toolDescriptor = this.toolRegistry.getActive(toolName);
-    const tool = toolDescriptor?.payload;
+    const tool = this.getTool(toolName);
 
     const logContext = `ToolExecutor (GMI: ${gmiId}, Persona: ${personaId}, Tool: ${toolName}, LLMCallID: ${toolCallRequest.id || 'N/A'})`;
 
