@@ -1002,7 +1002,7 @@ export class ToolOrchestrator implements IToolOrchestrator {
 
     // A call whose stop has already come (the next call of a turn that stopped, a step its composed call or workflow
     // reached after the stop) is refused here, after its checks and before its approval, so no one is asked about a
-    // call that cannot run; a stop that comes while the approval is pending refuses the call after it, below.
+    // call that cannot run; a stop that comes while the approval is pending ends the wait and refuses the call, below.
     if (signal?.aborted) {
       return ended(stopped(), 'orchestrator_refused');
     }

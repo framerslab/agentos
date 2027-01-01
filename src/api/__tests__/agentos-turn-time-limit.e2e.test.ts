@@ -103,6 +103,7 @@ describe('stopping a turn on the full runtime', () => {
 
   it('takes a value that is no abort signal for none', async () => {
     const { turn } = await startRuntime([reply.text('Ready.')], { orchestratorConfig });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     const abortSignal = {} as AbortSignal;
     expect((await turn({ abortSignal })).at(-1)).toMatchObject({ type: 'final_response', finalResponseText: 'Ready.' });
   });
