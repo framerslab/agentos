@@ -115,12 +115,13 @@ A step with none of these becomes a tool node for a tool named `unknown`.
 }
 ```
 
-`compile()` rejects `requiresApproval: true` on any step, including a branch route or a parallel step. Put `.step('approve', { human: { prompt } })` before the action. Resume the workflow only on approval. A [human step](#human-step) pauses the run and a resume continues it regardless of the answer.
+`compile()` rejects `requiresApproval: true` on any step but a human one, including a branch route or a parallel step. Put `.step('approve', { human: { prompt } })` before the action. Resume the workflow only on approval. A [human step](#human-step) pauses the run and a resume continues it regardless of the answer.
 
 The compiler logs one `workflow.settings_not_applied` warning listing the affected step ids and settings when it finds any of these cases.
 
 - `onFailure: 'skip'` cannot skip a failed step. A failure stops the run once attempts run out.
 - `onFailure: 'retry'` has no effect without a `retryPolicy` on a `tool` step. The policy retries that tool regardless of `onFailure`.
+- `retryPolicy` on a step without a `tool` retries nothing.
 - Step `guardrails` perform no checks. Use a [guardrail node](../architecture/AGENT_GRAPH.md#guardrailnode) in an `AgentGraph` or enforce the check in a host executor passed to `compile({ deps })`.
 
 `timeout` reaches every step but `gmi` and `subgraph` steps. When a failure stops the run, the runtime saves a checkpoint and emits `error`, `interrupt` and `run_end`. The failed step writes nothing to the run's state, and a resume runs it again. What a failed attempt did outside the run, such as a call a tool made before it failed, is not undone, so a step that runs again, by its `retryPolicy` or on resume, repeats it.

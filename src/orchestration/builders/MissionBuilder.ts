@@ -343,9 +343,16 @@ export class MissionBuilder {
       ...(this._executionModel && { executionModel: this._executionModel }),
     };
 
-    if (this._costCap !== undefined) {
+    const unused = Object.entries({
+      costCap: this._costCap,
+      autonomy: this._autonomy,
+      providerStrategy: this._providerStrategy,
+      maxAgents: this._maxAgents,
+      branches: this._branchCount,
+    }).filter(([, value]) => value !== undefined);
+    if (unused.length) {
       warn('MissionBuilder', {
-        event: 'workflow.settings_not_applied', mission: this.name, settings: ['costCap'],
+        event: 'workflow.settings_not_applied', mission: this.name, settings: unused.map(([setting]) => setting),
       });
     }
     const store = options?.checkpointStore ?? new InMemoryCheckpointStore();
@@ -516,7 +523,8 @@ export class CompiledMission {
         throw new Error(`Run "${checkpoint.runId}" was not made with this mission's steps. To resume it, ${savedPlan}.`);
       }
     }
-    return this.createRuntime().resume(ir, checkpointId, patch);
+    // The checkpoint that was checked: the run may have gone on meanwhile, and a patch answers this one.
+    return this.createRuntime().resume(ir, checkpoint?.id ?? checkpointId, patch);
   }
 
   /**

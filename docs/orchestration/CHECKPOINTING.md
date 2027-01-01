@@ -275,13 +275,17 @@ for await (const event of graph.stream(input)) {
 const result = await graph.resume(runId!);
 ```
 
-On a compiled `AgentGraph` or `mission()`, pass a patch to continue the same run with a reviewer's answer. The runtime marks the suspended human step complete. A refusal stops the run only if [the graph routes on the answer](../architecture/AGENT_GRAPH.md#humannode).
+On a compiled `AgentGraph` or `mission()`, pass a patch to continue the same run with a reviewer's answer. The runtime marks the suspended human step complete. A refusal holds a step back only where [a router reads the answer](../architecture/AGENT_GRAPH.md#humannode). A mission is a plain chain of steps and has none: leave it suspended when the answer is no.
 
 ```typescript
 await graph.resume(runId!, { artifacts: { review: { approved: false } } });
 ```
 
-`resume(id, patch)` merges the top-level fields of `input`, `scratch`, `artifacts` and `diagnostics` into a copy of the saved state before routing. As in `fork()`, a non-object value such as a text input replaces the partition. Other state fields are ignored. The original checkpoint stays intact. The next checkpoint saves the change under the same run id. If the process stops before then, pass the patch again. To keep the original run separate, use [`fork(checkpointId, patch)`](#time-travel-with-fork) and resume the new run id.
+`resume(id, patch)` merges the top-level fields of `input`, `scratch`, `artifacts` and `diagnostics` into a copy of the saved state before routing. As in `fork()`, a non-object value such as a text input replaces the partition. Other state fields are ignored. The original checkpoint stays intact, and the run keeps a copy of the patch, so changing your object afterwards changes nothing. The next checkpoint saves the change under the same run id. If the process stops before then, pass the patch again. A run that ends first, as one does when a refusal skips its last step, saves nothing more, and its latest checkpoint still holds the open question: keep the answer yourself.
+
+The patch applies to the checkpoint the id names. A run id names the run's latest one: where several people answer, or the run may have gone on, pass the exact checkpoint id the answer was given for (`checkpointId` on `checkpoint_saved`). A step that is complete does not run again, so an answer that comes once the router has run changes nothing: a refusal does not take `publish` back, and an approval after a refusal does not bring it back. To decide again, resume the checkpoint of the interrupt itself.
+
+ To keep the original run separate, use [`fork(checkpointId, patch)`](#time-travel-with-fork) and resume the new run id.
 
 A compiled `workflow()` takes only the id. A mission refuses a run that visited a step it does not have. One with `style: 'llm'` takes only the runs it started itself, so after a restart give the mission the saved plan with `.planner({ plan })` ([Resuming a run](./MISSION_API.md#resuming-a-run)).
 

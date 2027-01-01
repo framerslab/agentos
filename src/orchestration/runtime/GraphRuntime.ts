@@ -1012,8 +1012,9 @@ export class GraphRuntime {
       throw new Error(`Checkpoint "${checkpoint.id}" of run "${checkpoint.runId}" was saved by agency(); resume it with that agency's resume()`);
     }
 
-    // A store may return the snapshot it holds. Only patch a private copy, before input is frozen.
-    const saved = patch ? structuredClone(checkpoint.state) : checkpoint.state;
+    // A store may return the snapshot it holds, with live values a node left in scratch (a voice transport): only the
+    // partitions a patch names are copied.
+    const saved = { ...checkpoint.state };
     if (patch) patchCheckpointState(saved, patch);
     const stateManager = new StateManager(graph.reducers);
     const state: GraphState = {

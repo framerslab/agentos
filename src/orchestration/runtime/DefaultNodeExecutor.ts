@@ -326,6 +326,8 @@ interface GmiCallTarget {
   model?: string;
   apiKey?: string;
   baseUrl?: string;
+  /** The call takes no key and no base URL from a default that names no provider. */
+  __strictCredentials?: true;
 }
 
 /** A non-empty string, else undefined: a planner's node assignment is not type-checked when it is read. */
@@ -363,42 +365,48 @@ async function resolvedProvider(target: { provider?: string; model?: string }): 
 
 /**
  * The provider, model and credentials a default `gmi` node calls. The node's own `llm`
- * assignment wins. `apiKey`, `baseUrl` and `model` belong to the executor's provider
- * ({@link executorProvider}): they go with an assigned call only when it reaches that
- * same provider, as `generateText()` resolves it (the assignment's `providerId`, else
- * the executor's `provider`, with the assignment's model and its `provider:` prefix).
- * A call that reaches another provider, or one that resolves to none, leaves them
- * behind, so that provider is called with its own key and base URL (the
- * `setDefaultProvider()` default naming it, else its environment variables) and the
- * assignment's model, else its default model.
+ * assignment wins. A model assigned without a provider stays on the executor's own
+ * ({@link executorProvider}), unless its `provider:` prefix names another; under Ollama a
+ * colon id is a tag, so no prefix leads away from it. `apiKey`, `baseUrl` and `model`
+ * belong to the executor's provider: they go with an assigned call only when it reaches
+ * that same provider, as `generateText()` resolves it. A call that reaches another
+ * provider, or one that resolves to none, leaves them behind, so that provider is called
+ * with its own key and base URL (the `setDefaultProvider()` default naming it, else its
+ * environment variables) and the assignment's model, else its default model. A default
+ * that holds a key and names no provider is the executor's too, and never follows a call
+ * to another one.
  */
 async function gmiCallTarget(options: DefaultNodeExecutorOptions, node: GraphNode | undefined): Promise<GmiCallTarget> {
-  const assignedProvider = nonEmpty(node?.llm?.providerId);
-  let assignedModel = nonEmpty(node?.llm?.model);
-  const assigned = assignedProvider !== undefined || assignedModel !== undefined;
-  let provider = assignedProvider ?? options.provider;
-  let ownProvider = true;
-  if (assigned) {
-    const own = await executorProvider(options);
-    if (!assignedProvider && assignedModel?.includes(':')) {
-      if (own === 'ollama') {
-        provider = own;
-      } else {
-        const { knownProviderPrefixOf } = await import('../../api/model.js');
-        provider = knownProviderPrefixOf(assignedModel) ?? provider;
-        // The resolver keeps colons in model tags once this provider is explicit.
-        if (provider === 'ollama') assignedModel = assignedModel.slice(provider.length + 1);
-      }
-    }
-    const reached = assignedModel !== undefined ? await resolvedProvider({ provider, model: assignedModel }) : provider;
-    ownProvider = own !== undefined && reached === own;
+  let provider = nonEmpty(node?.llm?.providerId);
+  let model = nonEmpty(node?.llm?.model);
+  const { apiKey, baseUrl } = options;
+  const credentials = { ...(apiKey !== undefined ? { apiKey } : {}), ...(baseUrl !== undefined ? { baseUrl } : {}) };
+  if (provider === undefined && model === undefined) {
+    return {
+      ...(options.provider !== undefined ? { provider: options.provider } : {}),
+      ...(options.model !== undefined ? { model: options.model } : {}),
+      ...credentials,
+    };
   }
-  const model = assignedModel ?? (ownProvider ? options.model : undefined);
+  const own = await executorProvider(options);
+  if (provider === undefined && model !== undefined) {
+    const { knownProviderPrefixOf } = await import('../../api/model.js');
+    provider = own === 'ollama' ? own : knownProviderPrefixOf(model) ?? own;
+  }
+  // The resolver keeps every colon of a model id once the provider is Ollama, the prefix's too.
+  if (provider === 'ollama') model = model?.replace(/^ollama:/, '');
+  const reached = model !== undefined ? await resolvedProvider({ provider, model }) : provider;
+  if (own !== undefined && reached === own) {
+    model ??= options.model;
+    return { ...(provider !== undefined ? { provider } : {}), ...(model !== undefined ? { model } : {}), ...credentials };
+  }
+  const { getDefaultProvider } = await import('../../api/runtime/global-default.js');
+  const shared = getDefaultProvider();
+  const unnamed = shared !== undefined && !shared.provider && (shared.apiKey !== undefined || shared.baseUrl !== undefined);
   return {
     ...(provider !== undefined ? { provider } : {}),
     ...(model !== undefined ? { model } : {}),
-    ...(ownProvider && options.apiKey !== undefined ? { apiKey: options.apiKey } : {}),
-    ...(ownProvider && options.baseUrl !== undefined ? { baseUrl: options.baseUrl } : {}),
+    ...(unnamed ? { __strictCredentials: true } : {}),
   };
 }
 

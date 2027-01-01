@@ -252,20 +252,7 @@ After an automatic approval (`autoAccept`, the judge or `onTimeout: 'accept'`), 
 
 When a person answers, [`resume(id, patch)`](../orchestration/CHECKPOINTING.md#resuming-a-run) on a compiled `AgentGraph` puts the answer in the state. It marks the suspended human node complete with its recorded output (`{ prompt }`) without asking again. A plain edge to the next step continues even after a refusal.
 
-Here a router checks the answer before the graph publishes a draft. Give it both edges when building the graph. Only an explicit approval selects `publish`.
-
-```typescript
-import { END, routerNode } from '@framers/agentos/orchestration';
-
-graph
-  .addNode('route', routerNode(state => state.artifacts['human-review']?.approved === true ? 'publish' : END))
-  .addEdge('human-review', 'route')
-  .addEdge('route', 'publish')
-  .addEdge('route', END);
-
-// After the interrupt, pass the answer to the same compiled graph.
-await compiled.resume(runId, { artifacts: { 'human-review': { approved } } });
-```
+To stop on a refusal, put a router after the human node that leads to the next step only on an explicit approval. [The `humanNode` section](../architecture/AGENT_GRAPH.md#humannode) has a whole graph, from the interrupt to the answer.
 
 ## Runtime [`HumanInteractionManager`](https://github.com/framerslab/agentos/blob/master/src/orchestration/hitl/HumanInteractionManager.ts)
 

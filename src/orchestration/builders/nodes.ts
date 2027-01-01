@@ -196,12 +196,12 @@ export function judgeNode(config: {
     config.rubric,
     '',
     '## Schema',
-    JSON.stringify(outputSchema),
+    JSON.stringify(lowerZodToJsonSchema(config.schema, { sizeConstraints: true })),
     '',
     '## Instructions',
     '1. Read the content in the conversation carefully.',
-    '2. Score each dimension in the rubric on a scale of 1-10.',
-    '3. Respond with ONLY a JSON object matching the required schema.',
+    '2. Score each dimension in the rubric on a scale of 1-10, or within the limits the schema sets.',
+    '3. Respond with ONLY a JSON object matching the schema above.',
     '4. Do not include any other text, explanation, or commentary.',
     config.threshold
       ? `\n## Pass Threshold\nA score of ${config.threshold} or higher on each dimension is required to pass.`

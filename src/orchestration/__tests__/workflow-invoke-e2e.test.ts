@@ -64,6 +64,11 @@ describe('workflow step settings', () => {
     expect(processToolCall).not.toHaveBeenCalled();
   });
 
+  it('accepts requiresApproval on a human step, which waits for a person', () => {
+    const builder = build().step('approve', { human: { prompt: 'Delete it all?' }, requiresApproval: true });
+    expect(() => builder.compile()).not.toThrow();
+  });
+
   function captureWarnings() {
     const warn = vi.fn();
     setLoggerFactory(() => ({ info: vi.fn(), warn, error: vi.fn() }));
@@ -80,12 +85,19 @@ describe('workflow step settings', () => {
       .compile({ deps: { toolOrchestrator: fakeToolOrchestrator({ write: 'drafted', read: 'checked' }) } });
 
     expect(await compiled.invoke({})).toEqual({ draft: 'drafted', check: 'checked' });
-    await vi.dynamicImportSettled();
     expect(warn.mock.calls).toEqual([['workflow.settings_not_applied', {
       event: 'workflow.settings_not_applied',
-      steps: [{ id: 'draft', settings: ['onFailure'] }, { id: 'check', settings: ['guardrails'] }],
+      steps: ['draft: onFailure', 'check: guardrails'],
     }]]);
     expect(JSON.stringify(warn.mock.calls)).not.toContain('private-rule');
+  });
+
+  it('writes its warning to the logger that is set when it compiles', () => {
+    const warn = captureWarnings();
+    build().step('draft', { tool: 'write', onFailure: 'skip' }).compile();
+    const later = captureWarnings();
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(later).not.toHaveBeenCalled();
   });
 
   it('warns for retry without a tool policy and retries a tool with a policy silently', async () => {
@@ -95,10 +107,9 @@ describe('workflow step settings', () => {
       .step('missing', { tool: 'read', onFailure: 'retry' })
       .step('other', { gmi: { instructions: 'Read.' }, onFailure: 'retry', retryPolicy })
       .compile();
-    await vi.dynamicImportSettled();
     expect(warn.mock.calls).toEqual([['workflow.settings_not_applied', {
       event: 'workflow.settings_not_applied',
-      steps: [{ id: 'missing', settings: ['onFailure'] }, { id: 'other', settings: ['onFailure'] }],
+      steps: ['missing: onFailure', 'other: onFailure, retryPolicy'],
     }]]);
     warn.mockClear();
 
@@ -109,7 +120,6 @@ describe('workflow step settings', () => {
       .compile({ deps: { toolOrchestrator: { processToolCall } } });
     expect(await compiled.invoke({})).toEqual({ lookup: 'ready' });
     expect(processToolCall).toHaveBeenCalledTimes(2);
-    await vi.dynamicImportSettled();
     expect(warn).not.toHaveBeenCalled();
   });
 });

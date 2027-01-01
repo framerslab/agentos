@@ -411,7 +411,8 @@ export class CompiledAgentGraph<TState extends GraphState = GraphState> {
 
   /**
    * Resume the same run without rewriting its checkpoint. A suspended human node
-   * counts as complete. Route on the patched answer to stop on a refusal.
+   * counts as complete whatever the answer was: a router after it that reads the
+   * patched answer decides whether the step it leads to runs.
    *
    * @param checkpointId - Either the original run id or an exact checkpoint id.
    * @param patch        - Fields to merge into the saved input, scratch, artifacts and diagnostics.

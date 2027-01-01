@@ -386,7 +386,7 @@ workflow('content-approval')
 
 The `human` step saves a checkpoint and emits `interrupt` with the reason `human_approval`, followed by `run_end`. Resume this workflow only on approval. `resume(runId)` marks the step complete with its recorded output (`{ prompt }`) and runs `publish`. To route on the answer, use [an AgentGraph with a router](../safety/HUMAN_IN_THE_LOOP.md#graph-human-nodes).
 
-`compile()` rejects `requiresApproval: true`. Put a human step before the action. Compilation logs one [`workflow.settings_not_applied` warning](./WORKFLOW_DSL.md#step-primitives) for step `guardrails`, `onFailure: 'skip'` or `onFailure: 'retry'` without a tool retry policy. Only tool steps use `retryPolicy`, whatever `onFailure` says. A failed step stops the run once attempts run out. The runtime ignores step `memory` and `discovery` policies.
+`compile()` rejects `requiresApproval: true` on a step that is no human step. Put a human step before the action. Compilation logs one [`workflow.settings_not_applied` warning](./WORKFLOW_DSL.md#step-primitives) for step `guardrails`, `onFailure: 'skip'` or `onFailure: 'retry'` without a tool retry policy. Only tool steps use `retryPolicy`, whatever `onFailure` says. A failed step stops the run once attempts run out. The runtime ignores step `memory` and `discovery` policies.
 
 ---
 
@@ -412,8 +412,7 @@ const artifacts = await research.invoke({ topic: 'quantum error correction' });
 - `planner.plan` takes precedence. Otherwise `style` selects a template (`research`, `qa` or `creative`) or asks a model for steps (`llm`). Omit `style` to select a template from the goal.
 - With `style: 'llm'`, the first `explain()`, `invoke()` or `stream()` plans once. `maxSteps` defaults to 8. Await `explain(input)` before exporting the graph and save its `plan` for [resuming elsewhere](./MISSION_API.md#resuming-a-run).
 - Generated instructions start with the goal in `<mission_goal>` tags. The compiler leaves `{{variable}}` placeholders in place. `.anchor(id, node, constraints)` splices a node into the chain.
-- `plannerModel()` overrides the planning model and `executionModel()` sets the model for generated steps. `strategy`, `autonomy()`, `providerStrategy()`, `maxAgents()` and `branches()` have no effect.
-- With `costCap()`, `compile()` logs `workflow.settings_not_applied`. The mission enforces no spending limit.
+- `plannerModel()` overrides the planning model and `executionModel()` sets the model for generated steps. `strategy`, `autonomy()`, `providerStrategy()`, `costCap()`, `maxAgents()` and `branches()` have no effect, and `compile()` names the methods you called in a `workflow.settings_not_applied` warning. The mission enforces no spending limit.
 
 ---
 

@@ -107,7 +107,7 @@ export interface StepConfig {
   discovery?: DiscoveryPolicy;
   /** The runtime ignores this policy. Use a guardrail node in an AgentGraph or a host executor in `compile({ deps })`. */
   guardrails?: GuardrailPolicy;
-  /** @deprecated Compilation rejects `true`. Put a human step before the action and resume only on approval. */
+  /** @deprecated Compilation refuses it on any step but a human one. Put a human step before the action and resume only on approval. */
   requiresApproval?: boolean;
   /** A failed step stops the run. Use `retryPolicy` to retry a tool step. */
   onFailure?: 'abort' | 'skip' | 'retry';
@@ -143,8 +143,6 @@ export interface StepConfig {
 // ---------------------------------------------------------------------------
 // Internal step representation
 // ---------------------------------------------------------------------------
-
-type IgnoredStepSettings = { id: string; settings: string[] };
 
 /**
  * Discriminated union representing the three step kinds the builder collects
@@ -370,7 +368,7 @@ export class WorkflowBuilder {
    *
    * @param options - Optional compilation options.
    * @throws {Error} When `.input()` or `.returns()` was not called.
-   * @throws {Error} When a step sets `requiresApproval: true`.
+   * @throws {Error} When a step that is no human step sets `requiresApproval`.
    * @throws {Error} When the compiled graph contains a cycle (should never happen via this API).
    */
   compile(options?: {
@@ -398,7 +396,7 @@ export class WorkflowBuilder {
     }
 
     const nodes = new Map<string, GraphNode>();
-    const ignored: IgnoredStepSettings[] = [];
+    const ignored: string[] = [];
     const edges: GraphEdge[] = [];
     const reducers: StateReducers = {};
     let edgeCounter = 0;
@@ -572,11 +570,11 @@ export class WorkflowBuilder {
    *
    * @param id     - Node id to assign.
    * @param config - Caller-supplied step configuration.
-   * @param ignored - Steps and settings to report together once the workflow compiles.
+   * @param ignored - Collects the steps with settings that do nothing, each as `id: setting, setting`.
    * @returns A fully constructed `GraphNode` ready for the IR.
    */
-  private configToNode(id: string, config: StepConfig, ignored: IgnoredStepSettings[]): GraphNode {
-    if (config.requiresApproval === true) {
+  private configToNode(id: string, config: StepConfig, ignored: string[]): GraphNode {
+    if (config.requiresApproval && !config.human) {
       throw new Error(
         `workflow(): step "${id}" sets requiresApproval, which adds no approval. Put a human step before it: .step('approve', { human: { prompt } })`,
       );
@@ -585,8 +583,9 @@ export class WorkflowBuilder {
     if (config.onFailure === 'skip' || (config.onFailure === 'retry' && (!config.tool || !config.retryPolicy))) {
       settings.push('onFailure');
     }
+    if (config.retryPolicy && !config.tool) settings.push('retryPolicy');
     if (config.guardrails) settings.push('guardrails');
-    if (settings.length) ignored.push({ id, settings });
+    if (settings.length) ignored.push(`${id}: ${settings.join(', ')}`);
 
     // Attach `outputAs` to the node's metadata so the runtime knows which
     // artifact key to populate after a successful execution. The runtime
