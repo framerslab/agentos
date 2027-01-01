@@ -1130,6 +1130,8 @@ interface DeletedTracesReapplied {
    * lists of traces already gone: the next re-application tries again.
    */
   missed: number;
+  /** The rows of forgotten people, left to their own deletion, which takes the documents the rows name as well. */
+  left: number;
 }
 
 /**
@@ -1147,7 +1149,7 @@ interface DeletedTracesReapplied {
  * Deletes again, in `memory`, the traces the ledger records as deleted that it holds, with each page built from one,
  * under the ledger's barrier held alone: the step a re-application runs on the agent's own store, for another Brain on
  * its adapter. `missed` counts the traces left, a vector index or log step that failed, and a log checkpoint another
- * connection held. @internal
+ * connection held, and not the rows of a forgotten person, whose erase in that Brain comes after this step. @internal
  */
 export async function reapplyDeletedTracesIn(input: {
   memory: Memory;
@@ -1179,7 +1181,7 @@ async function reapplyDeletedTraces(
   later: Array<() => Promise<void>>,
 ): Promise<DeletedTracesReapplied> {
   const { memory, mind } = options;
-  const done: DeletedTracesReapplied = { traces: 0, missed: 0 };
+  const done: DeletedTracesReapplied = { traces: 0, missed: 0, left: 0 };
   const marked = await ledger.deletedTraceIds();
   if (marked.length === 0) return done;
   const byKey = new Map<string, string[]>();
@@ -1208,11 +1210,10 @@ async function reapplyDeletedTraces(
   /** The pages a key's own pass below reached, deleted or not, by key and id: the pass across keys leaves them. */
   const reached = new Set<string>();
   for (const [key, ids] of byKey) {
-    // A forgotten subject's own deletion, run before this, takes the documents its rows name as well. What it left is
-    // in its report, and the rows stay for it to find them again.
+    // The rows stay for the person's own deletion to find them.
     const owner = parseConversationScopeKey(key)?.subject;
     if (owner && owner.kind !== 'operator' && (await ledger.isForgotten(owner))) {
-      done.missed += ids.length;
+      done.left += ids.length;
       continue;
     }
     const gone = new Set(ids);
@@ -1666,6 +1667,8 @@ export async function reapplyTombstones(options: ReapplyTombstonesOptions): Prom
     })),
   );
   await runOnceReleased(ledger, afterRelease);
+  // Each person's own deletion ran above: what it left of their rows is missed.
+  traces.missed += traces.left;
   try {
     // A rewrite of the vector index or a checkpoint of the log that a deletion could not finish runs again, though
     // the store may hold nothing more of the subject to find it by.

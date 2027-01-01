@@ -48,6 +48,7 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createPostgresAdapter, resolveStorageAdapter, type StorageAdapter } from '@framers/sql-storage-adapter';
+import { resetLoggerFactory, setLogger } from '../../../../core/logging/loggerFactory.js';
 import { Memory } from '../../io/facade/Memory.js';
 import { attachMemoryWiki } from '../../io/attachMemoryWiki.js';
 import { routedAdapter, withBarrier } from '../../retrieval/store/barrierSpan.js';
@@ -728,7 +729,18 @@ describe.skipIf(!RUNS)('per-user wiki memory on PostgreSQL', () => {
       ['other-brain', 'restored-1', 'BEES-2', Date.now(), conversationScopeKey(AGENT, ALICE)],
     );
     expect(await contents('other-brain')).toEqual(['BEES-2', 'GOATS-3']);
-    const reports = await within(reapplyInOtherBrains({ memory, ledger, agentId: AGENT }), 'the re-application in the other Brain');
+    // Recorded by its id as well, as a page that could not be deleted leaves one: her erase takes the row, and no step
+    // counts as skipped for it.
+    await within(ledger.markTracesDeleted(['restored-1']), 'the marker');
+    const warn = vi.fn();
+    setLogger({ debug: vi.fn(), info: vi.fn(), warn, error: vi.fn(), fatal: vi.fn(), child() { return this; } });
+    let reports: Awaited<ReturnType<typeof reapplyInOtherBrains>>;
+    try {
+      reports = await within(reapplyInOtherBrains({ memory, ledger, agentId: AGENT }), 'the re-application in the other Brain');
+    } finally {
+      resetLoggerFactory();
+    }
+    expect(warn.mock.calls.filter((call) => JSON.stringify(call).includes('deletion_step_skipped'))).toEqual([]);
     expect(reports).toHaveLength(1);
     expect(reports[0]!.stores[0]).toEqual({ store: 'Brain other-brain', reached: true, deleted: expect.any(Number) });
     expect(await contents('other-brain')).toEqual(['GOATS-3']);
