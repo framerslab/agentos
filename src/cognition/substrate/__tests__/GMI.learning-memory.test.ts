@@ -87,7 +87,7 @@ const change = (subject: string): SessionSelfChange<string> => ({
 });
 
 describe('a GMI with no learner session', () => {
-  it('files the input under the user id and the reply under the session id, and recalls the lists it read before', async () => {
+  it('files both the input and the reply under the user id (preserving multi-session exchange links), and recalls the lists it read before', async () => {
     const { manager, brain } = await managerOver(tempFile(), 'brain-1');
     const { provider } = scriptedProvider([textReply('Noted.')]);
     const { gmi } = await createScriptedGmi({ provider, config: { cognitiveMemory: manager } });
@@ -96,7 +96,7 @@ describe('a GMI with no learner session', () => {
     expect(await filed(brain)).toEqual(
       expect.arrayContaining([
         { scope: 'user', scopeId: 'user-1', content: 'My canary is LARK-7.' },
-        { scope: 'user', scopeId: 'session-1', content: 'Noted.' },
+        { scope: 'user', scopeId: 'user-1', content: 'Noted.' },
       ]),
     );
     expect(recallScopes(assemble)).toEqual([

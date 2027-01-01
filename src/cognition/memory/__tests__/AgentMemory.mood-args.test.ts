@@ -92,10 +92,11 @@ describe('AgentMemory.remember mood arg', () => {
     } as never);
     const outcome = await mem.forceReflection();
     expect(reflector.pendingNotes).toContain(extractedNote);
-    expect(flushReflection).toHaveBeenCalledWith(
-      { valence: 0, arousal: 0, dominance: 0 },
-      { scope: 'user', scopeId: 'u-rust' },
-    );
+    expect((extractedNote as { owner?: unknown }).owner).toEqual({
+      scope: 'user',
+      scopeId: 'u-rust',
+    });
+    expect(flushReflection).toHaveBeenCalledWith({ valence: 0, arousal: 0, dominance: 0 });
     expect(outcome).toEqual({ traces: 1, superseded: 1 });
   });
 });

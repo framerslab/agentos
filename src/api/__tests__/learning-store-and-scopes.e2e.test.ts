@@ -8103,7 +8103,7 @@ describe("a turn's memory, filed and read by its scopes, on gmi(), the full runt
   it.each([
     ['no learner session', undefined],
     ["a host's session that names no scopes", hostSession()],
-  ] as const)('files and reads as it did before the layer with %s: the input under the user id, the reply under the session id, feedback under its own user', async (_name, learning) => {
+  ] as const)('files and reads with %s: both the input and the reply under the user id, feedback under its own user', async (_name, learning) => {
     quiet();
     const { brain, memory } = await memoryOnFile();
     const { provider } = scriptedProvider([textReply('Noted.')]);
@@ -8116,7 +8116,7 @@ describe("a turn's memory, filed and read by its scopes, on gmi(), the full runt
     expect(await filed(brain)).toEqual(
       expect.arrayContaining([
         { scope: 'user', scopeId: 'user-1', content: 'My canary is LARK-7.' },
-        { scope: 'user', scopeId: 'session-1', content: 'Noted.' },
+        { scope: 'user', scopeId: 'user-1', content: 'Noted.' },
         { scope: 'user', scopeId: 'user-9', content: 'User feedback (positive): Good.' },
       ]),
     );
@@ -8172,7 +8172,7 @@ describe("a turn's memory, filed and read by its scopes, on gmi(), the full runt
     expect(await filed(thrown.brain)).toEqual(
       expect.arrayContaining([
         { scope: 'user', scopeId: 'user-1', content: 'My canary is LARK-7.' },
-        { scope: 'user', scopeId: 'session-1', content: 'Noted.' },
+        { scope: 'user', scopeId: 'user-1', content: 'Noted.' },
       ]),
     );
     expect(second.gmi.getReasoningTrace().entries.filter((entry) => entry.type === ReasoningEntryType.WARNING && entry.message.includes("did not name the turn's scope ids (no ids here)"))).toHaveLength(1);

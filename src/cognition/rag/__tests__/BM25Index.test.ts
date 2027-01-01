@@ -221,5 +221,22 @@ describe('BM25Index', () => {
       expect(index.search('ＡＢ１２').map((r) => r.id)).toContain('fw-doc');
       expect(index.search('alpha—beta').map((r) => r.id)).toContain('em-doc');
     });
+
+    it('preserves Han numerals (〇〇 / 二〇〇八) and matches pre-existing serialized whole-run fromJSON indexes', () => {
+      const index = new BM25Index();
+      index.addDocuments([
+        { id: 'han-zero', text: '二〇〇八年北京〇〇档案' },
+      ]);
+      expect(index.search('〇〇').map((r) => r.id)).toContain('han-zero');
+      expect(index.search('二〇〇八').map((r) => r.id)).toContain('han-zero');
+
+      // Simulate a legacy pre-change serialized index whose postings stored only the whole Han run "上海静安"
+      const legacyIndex = new BM25Index({
+        tokenize: (text) => text.toLowerCase().split(/\s+/).filter((t) => t.length >= 2),
+      });
+      legacyIndex.addDocument('legacy-doc', '上海静安');
+      const restored = BM25Index.fromJSON(legacyIndex.toJSON());
+      expect(restored.search('上海静安').map((r) => r.id)).toContain('legacy-doc');
+    });
   });
 });

@@ -1287,6 +1287,9 @@ describe('page-atlas module', () => {
       expect(
         checkControlPremise([packedS1], 'Click the Export table button.'),
       ).toContain('No page in memory shows “Export table”.');
+      expect(
+        checkControlPremise([packedS1], 'Does the Save Draft button toggle the panel?'),
+      ).toBeUndefined();
       const bracketedLabelCheck = verifyCitedQuotes(
         '- [P1] shows button "Archive [P99]".',
         [{ id: 'P1', text: 'button "Archive [P99]"' }],

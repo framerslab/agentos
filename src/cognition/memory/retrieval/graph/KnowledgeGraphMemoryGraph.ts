@@ -136,6 +136,7 @@ export class KnowledgeGraphMemoryGraph implements IMemoryGraph {
       }
     };
 
+    let bulkHydrated = false;
     if (existing.length > 0 && typeof this.kg.getRelationsForEntities === 'function') {
       try {
         const bulkRelations = await this.kg.getRelationsForEntities(
@@ -143,10 +144,12 @@ export class KnowledgeGraphMemoryGraph implements IMemoryGraph {
           { direction: 'both' },
         );
         hydrateRelations(bulkRelations);
+        bulkHydrated = true;
       } catch {
-        // Best-effort edge hydration on backends without bulk relation scanning
+        // Fall back to per-entity getRelations below when bulk relation scanning fails
       }
-    } else if (typeof this.kg.getRelations === 'function') {
+    }
+    if (!bulkHydrated && typeof this.kg.getRelations === 'function') {
       for (const entity of existing) {
         try {
           const relations = await this.kg.getRelations(entity.id, { direction: 'both' });

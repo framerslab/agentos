@@ -490,8 +490,8 @@ export class MemoryReflector {
 
     const bucketIdSet = new Set(bucketNotes.map((n) => n.id));
     const validConsumed = consumedNoteIds.filter((id) => bucketIdSet.has(id));
-    // If no specific notes from this bucket were claimed, consider all notes in this bucket consumed.
-    if (validConsumed.length === 0 && traces.length > 0) {
+    // Only fall back to consuming all notes in this bucket when the LLM omitted consumedNotes entirely.
+    if (consumedNoteIds.length === 0 && traces.length > 0) {
       validConsumed.push(...bucketNotes.map((n) => n.id));
     }
 

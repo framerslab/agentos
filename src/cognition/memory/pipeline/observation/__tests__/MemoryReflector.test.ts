@@ -195,5 +195,31 @@ describe('MemoryReflector', () => {
     expect(flushed.traces[0].scope).toBe('user');
     expect(flushed.traces[0].scopeId).toBe('user-alice');
     expect(reflector.getPendingNoteCount()).toBe(0);
+
+    // If the LLM explicitly claims only foreign note IDs outside the bucket, unmentioned bucket notes stay pending
+    const foreignClaimInvoker = vi.fn().mockResolvedValue(
+      JSON.stringify({
+        type: 'semantic',
+        scope: 'user',
+        scopeId: 'user-bob',
+        content: 'Partial summary',
+        entities: [],
+        tags: [],
+        confidence: 0.8,
+        sourceType: 'reflection',
+        supersedes: [],
+        consumedNotes: ['alice-foreign'],
+      }),
+    );
+    const foreignReflector = new MemoryReflector(defaultTraits, {
+      activationThresholdNotes: 2,
+      activationThresholdTokens: 100_000,
+      llmInvoker: foreignClaimInvoker,
+    });
+    await foreignReflector.addNotes(
+      [makeNote({ id: 'b-keep-1' }), makeNote({ id: 'b-keep-2' })],
+      { scope: 'user', scopeId: 'user-bob' },
+    );
+    expect(foreignReflector.getPendingNoteCount()).toBe(2);
   });
 });
