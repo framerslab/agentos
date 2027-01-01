@@ -70,3 +70,61 @@ describe('Neo4jVectorStore.scanByMetadata', () => {
     });
   });
 });
+
+describe('Neo4jVectorStore metadata filters', () => {
+  it('filters full-text hits before cutting and ranking them, even when metadata is omitted', async () => {
+    const store = new Neo4jVectorStore();
+    const read = vi.fn().mockResolvedValueOnce([]).mockResolvedValueOnce([
+      { docId: 'other', metadata_json: '{"tenantId":"b"}', score: 3 },
+      { docId: 'best', metadata_json: '{"tenantId":"a"}', score: 2 },
+      { docId: 'next', metadata_json: '{"tenantId":"a"}', score: 1 },
+    ]);
+    Object.assign(store, { cypher: { read } });
+
+    const result = await store.hybridSearch('docs', [1, 0], 'invoice', {
+      filter: { tenantId: 'a' }, includeMetadata: false, lexicalTopK: 1, topK: 2,
+    });
+
+    expect(read).toHaveBeenLastCalledWith(
+      expect.stringMatching(/ORDER BY score DESC\s+LIMIT/),
+      expect.objectContaining({ lexicalTopK: 3 }),
+    );
+    expect(result.documents.map((doc) => doc.id)).toEqual(['best']);
+    expect(result.documents[0].similarityScore).toBeCloseTo(0.7 / 62 + 0.3 / 61);
+  });
+
+  it.each([false, true])('deletes only matching chunks with deleteAll=%s', async (deleteAll) => {
+    const store = new Neo4jVectorStore();
+    const ids = Array.from({ length: 1001 }, (_, i) => `chunk-${i}`);
+    const read = vi.fn().mockResolvedValue([
+      { docId: 'other', metadata_json: '{"originalDocumentId":"d2"}' },
+      ...ids.map((docId) => ({ docId, metadata_json: '{"originalDocumentId":"d1"}' })),
+    ]);
+    const write = vi.fn().mockResolvedValueOnce([{ deletedCount: 1000 }])
+      .mockResolvedValueOnce([{ deletedCount: 1 }]);
+    Object.assign(store, { cypher: { read, write } });
+
+    const result = await store.delete('docs', undefined, {
+      filter: { originalDocumentId: 'd1' }, deleteAll,
+    });
+
+    expect(write).toHaveBeenCalledTimes(2);
+    for (const [index, [statement, params]] of write.mock.calls.entries()) {
+      expect(statement).toContain('WHERE n.docId IN $ids');
+      expect(statement).toContain('RETURN size(nodes) AS deletedCount');
+      expect(params).toEqual({ collectionName: 'docs', ids: ids.slice(index * 1000, (index + 1) * 1000) });
+    }
+    expect(result.deletedCount).toBe(1001);
+  });
+
+  it('uses the count of the whole collection for deleteAll', async () => {
+    const store = new Neo4jVectorStore();
+    const write = vi.fn().mockResolvedValue([{ deletedCount: 7 }]);
+    Object.assign(store, { cypher: { write } });
+
+    expect(await store.delete('docs', undefined, { deleteAll: true })).toEqual({ deletedCount: 7 });
+    expect(write).toHaveBeenCalledWith(expect.stringContaining('RETURN size(nodes) AS deletedCount'), {
+      collectionName: 'docs',
+    });
+  });
+});

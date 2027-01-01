@@ -346,7 +346,9 @@ export class Neo4jVectorStore implements IVectorStore {
 
     // Lexical search via fulltext index
     const ftName = fulltextIndexName(this.indexPrefix, collectionName);
-    const lexResults = await this.cypher.read<{
+    const filter = options?.filter;
+    const hasFilter = filter && Object.keys(filter).length > 0;
+    let lexResults = await this.cypher.read<{
       docId: string;
       embedding: number[];
       textContent: string;
@@ -361,9 +363,15 @@ export class Neo4jVectorStore implements IVectorStore {
               node.textContent AS textContent,
               node.metadata_json AS metadata_json,
               score
+       ORDER BY score DESC
        LIMIT $lexicalTopK`,
-      { ftName, queryText, collectionName, lexicalTopK },
+      { ftName, queryText, collectionName, lexicalTopK: hasFilter ? lexicalTopK * METADATA_OVER_FETCH_FACTOR : lexicalTopK },
     );
+    if (hasFilter) {
+      lexResults = lexResults
+        .filter((row) => matchesFilter(deserializeMetadata(row.metadata_json), filter))
+        .slice(0, lexicalTopK);
+    }
 
     // RRF fusion
     const denseRanks = new Map<string, number>();
@@ -472,26 +480,43 @@ export class Neo4jVectorStore implements IVectorStore {
     ids?: string[],
     options?: DeleteOptions,
   ): Promise<DeleteResult> {
-    if (options?.deleteAll) {
-      const results = await this.cypher.write<{ count: number }>(
-        `MATCH (n:${VECTOR_DOC_LABEL} { collectionName: $collectionName })
-         WITH n, count(n) AS total
-         DETACH DELETE n
-         RETURN total AS count`,
-        { collectionName },
-      );
-      const count = Number(results[0]?.count ?? 0);
-      return { deletedCount: count };
-    }
-
     if (ids && ids.length > 0) {
       const results = await this.cypher.write<{ deletedCount: number }>(
         `MATCH (n:${VECTOR_DOC_LABEL} { collectionName: $collectionName })
          WHERE n.docId IN $ids
-         WITH n, count(n) AS cnt
-         DETACH DELETE n
-         RETURN cnt AS deletedCount`,
+         WITH collect(n) AS nodes
+         FOREACH (n IN nodes | DETACH DELETE n)
+         RETURN size(nodes) AS deletedCount`,
         { collectionName, ids },
+      );
+      return { deletedCount: Number(results[0]?.deletedCount ?? 0) };
+    }
+
+    const filter = options?.filter;
+    if (filter && Object.keys(filter).length > 0) {
+      const rows = await this.cypher.read<{ docId: string; metadata_json: string }>(
+        `MATCH (n:${VECTOR_DOC_LABEL} { collectionName: $collectionName })
+         RETURN n.docId AS docId, n.metadata_json AS metadata_json`,
+        { collectionName },
+      );
+      const matchingIds = rows
+        .filter((row) => matchesFilter(deserializeMetadata(row.metadata_json), filter))
+        .map((row) => row.docId);
+      let deletedCount = 0;
+      for (let i = 0; i < matchingIds.length; i += 1000) {
+        const result = await this.delete(collectionName, matchingIds.slice(i, i + 1000));
+        deletedCount += result.deletedCount;
+      }
+      return { deletedCount };
+    }
+
+    if (options?.deleteAll) {
+      const results = await this.cypher.write<{ deletedCount: number }>(
+        `MATCH (n:${VECTOR_DOC_LABEL} { collectionName: $collectionName })
+         WITH collect(n) AS nodes
+         FOREACH (n IN nodes | DETACH DELETE n)
+         RETURN size(nodes) AS deletedCount`,
+        { collectionName },
       );
       return { deletedCount: Number(results[0]?.deletedCount ?? 0) };
     }
