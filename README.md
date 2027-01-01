@@ -45,14 +45,14 @@ AgentOS tied Mastra for the top strict score (`68/100`, exact McNemar `p = 1.000
       <source media="(min-width: 721px) and (prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/framerslab/agentos/master/assets/benchmarks/agentos-memory-pipeline-light.svg" />
       <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/framerslab/agentos/master/assets/benchmarks/agentos-memory-pipeline-mobile-dark.svg" />
       <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/framerslab/agentos/master/assets/benchmarks/agentos-memory-pipeline-mobile-light.svg" />
-      <img src="https://raw.githubusercontent.com/framerslab/agentos/master/assets/benchmarks/agentos-memory-pipeline-light.svg" alt="AgentOS memory pipeline: batch exchange ingestion into SQLite or PostgreSQL, BM25 and dense vector hybrid retrieval via RRF, and pooled local MiniLM-L6 ONNX cross-encoder reranking." width="100%" />
+      <img src="https://raw.githubusercontent.com/framerslab/agentos/master/assets/benchmarks/agentos-memory-pipeline-light.svg" alt="AgentOS memory pipeline: Batch exchange ingestion into SQLite or PostgreSQL, BM25 and dense vector hybrid retrieval via RRF, and pooled local MiniLM-L6 ONNX cross-encoder reranking." width="100%" />
     </picture>
   </a>
 </p>
 
 ## Quick Start
 
-Requires Node.js 22+ (ESM). TypeScript 5.4+ declarations ship in the package. Export `ANTHROPIC_API_KEY=sk-ant-...` to run the stateful session below (use [`gmi()`](#monthly-budget-recipes) or [`souledAgent()`](https://docs.agentos.sh/features/personas) when memory must persist across process restarts with default-ON false-premise checks):
+Requires Node.js 22+ (ESM). TypeScript 5.4+ declarations ship in the package. Export `ANTHROPIC_API_KEY=sk-ant-...` to run the stateful session below (when memory must persist across process restarts with default-ON false-premise checks, pass `memory.store` with `learning` and `learning.agentKey` to [`gmi()`](#monthly-budget-recipes), or point [`souledAgent()`](https://docs.agentos.sh/features/personas) at a `SOUL.md` folder, which opens `memory/.store/memory.sqlite` by default; inline souls do not open a file store):
 
 ```ts
 import { agent } from '@framers/agentos';

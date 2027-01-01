@@ -146,7 +146,7 @@ Throws if you list an unknown provider id (typo guard). Pass an empty array to d
 
 ### Environment variables
 
-For zero-code setup, set any one of the supported env vars. AgentOS reads them from `process.env` and does not open a `.env` file itself: keep them in one and start Node with `--env-file=.env` ([Node.js command-line options](https://nodejs.org/api/cli.html#--env-filefile)), or load it with a package of your choice before the first call. A coding agent that works in the same project can read that `.env` too. With [GUARDS.md](https://www.guards.md/agents/) its calls on `.env` and any other `deny_paths` file are refused, and `node --env-file=.env` still runs.
+For zero-code setup, set any one of the supported env vars. AgentOS reads them from `process.env` and does not open a `.env` file itself: keep them in one and start Node with `--env-file=.env` ([Node.js command-line options](https://nodejs.org/api/cli.html#--env-filefile)), or load it with a package of your choice before the first call. A coding agent that works in the same project can read that `.env` too. With [GUARDS.md](https://www.guards.md/agents/) its calls on `.env` and any other `deny_paths` file are refused, and `node --env-file=.env` still runs. The hooks do not stop a script that the agent runs through the shell from opening these files, so run the agent inside an OS or container sandbox.
 
 ```bash
 # Cloud providers (pick one or more)
