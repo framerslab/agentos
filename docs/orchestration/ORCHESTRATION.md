@@ -412,7 +412,8 @@ const artifacts = await research.invoke({ topic: 'quantum error correction' });
 - `planner.plan` takes precedence. Otherwise `style` selects a template (`research`, `qa` or `creative`) or asks a model for steps (`llm`). Omit `style` to select a template from the goal.
 - With `style: 'llm'`, the first `explain()`, `invoke()` or `stream()` plans once. `maxSteps` defaults to 8. Await `explain(input)` before exporting the graph and save its `plan` for [resuming elsewhere](./MISSION_API.md#resuming-a-run).
 - Generated instructions start with the goal in `<mission_goal>` tags. The compiler leaves `{{variable}}` placeholders in place. `.anchor(id, node, constraints)` splices a node into the chain.
-- `plannerModel()` overrides the planning model and `executionModel()` sets the model for generated steps. `strategy`, `autonomy()`, `providerStrategy()`, `costCap()`, `maxAgents()` and `branches()` have no effect, and `compile()` names the methods you called in a `workflow.settings_not_applied` warning. The mission enforces no spending limit.
+- `plannerModel()` overrides the planning model and `executionModel()` sets the model for generated steps. `strategy`, `autonomy()`, `providerStrategy()`, `costCap()`, `maxAgents()` and `branches()` have no effect, and `compile()` names the methods you called in a `workflow.settings_not_applied` warning.
+- `compile({ budget: { maxCostUSD: 5 } })` limits what planning and the default model steps spend.
 
 ---
 
@@ -551,7 +552,11 @@ for await (const event of graph.stream({ topic: 'AI safety' })) {
 | `node_timeout` | `nodeId`, `timeoutMs` | A node's `timeout` expired |
 | `error` | `nodeId`, `error.code`, `error.message` | A node failed (`NODE_EXECUTION_FAILED` or `NODE_TIMEOUT`) |
 | `guardrail:hitl-override` | `nodeId`, `guardrailId`, `reason` | A human node's post-approval guardrails rejected the approval |
-| `run_end` | `runId`, `finalOutput` (the artifacts), `totalDurationMs` | The run ends |
+| `run_end` | `runId`, `finalOutput` (the artifacts), `totalDurationMs`, optional `usage` | The run finishes, fails or pauses |
+
+The default `gmi` executor and the approval judge in `humanNode({ judge })` report `promptTokens`, `completionTokens`, `totalTokens` and, when available, `costUSD` in `node_end.telemetry`. The same fields in `run_end.usage` sum every attempt that reported usage, including failures, retries and parallel branches. A resume counts only new attempts. A child graph's usage counts in its parent when the runtime that `deps.createSubgraphRuntime()` returns has a `stream()`, as `GraphRuntime` does. A host executor can include these fields in its result's `metadata`.
+
+Pass `compile({ budget: { maxCostUSD: 5 } })` to a workflow, mission or `AgentGraph` to check each default model call before sending it. This budget covers every run of that compiled graph and holds estimates for calls in progress. A refused `gmi` step emits an `error` and stops the run. If the budget refuses an approval judge, the human node pauses for a decision. A host that supplies its own `providerCall` handles its own spending.
 
 A model-planned mission yields `mission:planning_start` and `mission:graph_compiled` before `run_start` on every stream; the second carries the plan's cost once. A `GraphRuntime` built with an `expansionHandler` also emits `mission:*` events; none of the builders sets one. The checkpoint it saves before an expansion is described in [Checkpointing](./CHECKPOINTING.md#the-checkpoint-before-an-expansion). The other event types the union declares (`text_delta`, `tool_call`, `tool_result`, `memory_read`, `memory_write`, `discovery_result`, `guardrail_result`) are not emitted by the runtime.
 

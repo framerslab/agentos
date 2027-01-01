@@ -182,6 +182,8 @@ const compiled = wf.compile({
 });
 ```
 
+Pass `wf.compile({ budget: { maxCostUSD: 5 } })` to check the estimated cost of each default `gmi` call. A refusal fails the step before it sends the request. The compiled workflow shares one budget across runs. Compile once per run for separate limits, or pass your own `SpendBudget` instance. Read [`node_end.telemetry` and `run_end.usage`](./ORCHESTRATION.md) for reported tokens and cost.
+
 A compiled workflow checkpoints after every step (`checkpointPolicy: 'every_node'`) and after a step that fails or interrupts the run.
 
 ## Execution

@@ -124,7 +124,7 @@ An anchor without a phase goes at the end of the graph. The compiled node takes 
 
 ### Other builder methods
 
-`autonomy()`, `providerStrategy()`, `costCap()`, `maxAgents()` and `branches()` store settings that `mission()` does not use, and `compile()` names the ones you set in a `workflow.settings_not_applied` warning. In particular, the mission enforces no spending limit.
+`autonomy()`, `providerStrategy()`, `costCap()`, `maxAgents()` and `branches()` store settings that `mission()` does not use, and `compile()` names the ones you set in a `workflow.settings_not_applied` warning. To limit spending, pass `compile({ budget: { maxCostUSD: 5 } })`. Model planning, including corrections, and all default model steps share that budget across runs. A refused plan rejects the call. A refused step ends the run with an `error` event. Read `explain().planning.usage` for planning and `run_end.usage` for the steps.
 
 ## Compilation
 
@@ -139,7 +139,7 @@ const compiled = trip().planner({ style: 'qa' }).compile({
 
 `compile()` checks the required fields and returns a [`CompiledMission`](https://github.com/framerslab/agentos/blob/master/src/orchestration/builders/MissionBuilder.ts). It is synchronous and makes no model call. A model-generated graph is reused for the life of that instance. Templates and supplied plans compile afresh on each call.
 
-The default node executor takes `tools`, `guardrails`, `provider`, `model`, `apiKey` and `baseUrl` from `compile()`. Use `deps` to replace an executor for a node type ([executor options](./ORCHESTRATION.md#executors-the-default-or-the-hosts)).
+The default node executor takes `budget`, `tools`, `guardrails`, `provider`, `model`, `apiKey` and `baseUrl` from `compile()`. Use `deps` to replace an executor for a node type ([executor options](./ORCHESTRATION.md#executors-the-default-or-the-hosts)).
 
 - A reasoning node calls `generateText()` with its own `llm` assignment or the mission defaults. It can call the tools in `tools`. The executor checks each call's arguments against the tool's `inputSchema`.
 - With no provider configured, a default reasoning node logs a warning and returns `'gmi-placeholder'`. A model whose provider cannot be resolved fails the node. Model planning requires a working provider even if you supply your own step executor.

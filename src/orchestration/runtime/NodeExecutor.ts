@@ -71,10 +71,22 @@ export interface NodeExecutionResult {
   interrupt?: boolean;
   /**
    * Optional per-executor telemetry surfaced on the `node_end` event.
-   * Populated today by the GMI executor (iteration / tool-call counters);
-   * other executors leave it undefined.
+   * Model steps and approval judges report their usage here.
    */
   metadata?: import('../events/GraphEvent.js').NodeTelemetry;
+}
+
+/** Keep only the usage fields that belong to node telemetry. @internal */
+export function nodeUsage(usage: unknown, failed = false): NodeExecutionResult['metadata'] {
+  if (!usage || typeof usage !== 'object') return undefined;
+  const counts: NonNullable<NodeExecutionResult['metadata']> = {};
+  for (const key of ['promptTokens', 'completionTokens', 'totalTokens', 'costUSD'] as const) {
+    const value = (usage as Record<string, unknown>)[key];
+    if (typeof value === 'number' && Number.isFinite(value)) counts[key] = value;
+  }
+  // A refusal before the first request supplies empty counters to the failure callback.
+  if (failed && !counts.promptTokens && !counts.completionTokens && !counts.totalTokens && counts.costUSD === undefined) return undefined;
+  return counts;
 }
 
 // ---------------------------------------------------------------------------
@@ -92,6 +104,9 @@ export interface NodeExecutionResult {
  * once those subsystems are available.
  */
 export interface NodeExecutorDeps {
+  /** Load the compiled graph's shared budget when a human node asks its judge. @internal */
+  judgeBudget?: () => Promise<import('../../api/runtime/spendBudget.js').SpendBudget | undefined>;
+
   /**
    * Routes tool-call requests to registered `ITool` implementations.
    * When absent, any `tool` node will resolve with `success: false`.
@@ -174,6 +189,8 @@ export interface NodeExecutorDeps {
    */
   createSubgraphRuntime?: (graph: CompiledExecutionGraph) => {
     invoke(graph: CompiledExecutionGraph, input: unknown): Promise<unknown>;
+    /** When present the node reads the child run here, so that what it used counts in the parent's run. */
+    stream?(graph: CompiledExecutionGraph, input: unknown): AsyncIterable<GraphEvent>;
   };
 
   /**
@@ -574,6 +591,7 @@ export class NodeExecutor {
     }
 
     // --- LLM judge: delegate to an LLM for the approval decision ---
+    const telemetry: Pick<NodeExecutionResult, 'metadata'> = {};
     if (config.judge) {
       // Report invalid judge settings to the caller.
       const judge = resolveJudgeLlm(config.judge);
@@ -589,6 +607,11 @@ export class NodeExecutor {
 
         const decision = await askApprovalJudge({
           judge,
+          budget: await this.deps.judgeBudget?.(),
+          onUsage: (usage, failed) => {
+            const metadata = nodeUsage(usage, failed);
+            if (metadata) telemetry.metadata = metadata;
+          },
           system: systemPrompt,
           prompt: [
             config.prompt,
@@ -602,10 +625,11 @@ export class NodeExecutor {
           if (decision.approved) {
             const judgeResult = { ...decision, decidedBy: 'llm-judge' };
             const guardrailCheck = await this.runHumanNodeGuardrails(nodeId, config, judgeResult);
-            if (guardrailCheck) return guardrailCheck;
+            if (guardrailCheck) return { ...guardrailCheck, ...telemetry };
           }
           return {
             success: true,
+            ...telemetry,
             output: { ...decision, decidedBy: 'llm-judge' },
           };
         }
@@ -619,6 +643,7 @@ export class NodeExecutor {
       success: false,
       interrupt: true,
       error: 'Awaiting human input',
+      ...telemetry,
       output: { prompt: config.prompt },
     };
   }
@@ -837,7 +862,15 @@ export class NodeExecutor {
       }
 
       const runtime = this.deps.createSubgraphRuntime(childGraph);
-      const childOutput = await runtime.invoke(childGraph, childInput);
+      let childOutput: unknown;
+      let usage: unknown;
+      if (runtime.stream) {
+        for await (const event of runtime.stream(childGraph, childInput)) {
+          if (event.type === 'run_end') ({ finalOutput: childOutput, usage } = event);
+        }
+      } else {
+        childOutput = await runtime.invoke(childGraph, childInput);
+      }
 
       // Map child artifacts back to parent scratch via outputMapping.
       let scratchUpdate: Record<string, unknown> | undefined;
@@ -849,7 +882,7 @@ export class NodeExecutor {
         }
       }
 
-      return { success: true, output: childOutput, scratchUpdate };
+      return { success: true, output: childOutput, scratchUpdate, metadata: nodeUsage(usage) };
     } catch (err) {
       return {
         success: false,

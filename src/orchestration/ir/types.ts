@@ -456,11 +456,11 @@ export interface MemoryView {
  * Appended to `GraphState.diagnostics` after each node completes.
  */
 export interface DiagnosticsView {
-  /** Cumulative LLM tokens consumed across all `gmi` nodes. */
+  /** Unused. Read `run_end.usage.totalTokens` for the run's reported tokens. */
   totalTokensUsed: number;
   /** Wall-clock duration from graph start to the latest completed node. */
   totalDurationMs: number;
-  /** Per-node timing and token attribution. */
+  /** Per-node timing. The runtime leaves `tokensUsed` empty. Read `node_end.telemetry` and `run_end.usage`. */
   nodeTimings: Record<string, { startMs: number; endMs: number; tokensUsed: number }>;
   /** Results from each `DiscoveryPolicy`-triggered capability lookup. */
   discoveryResults: Record<string, { query: string; toolsFound: string[]; latencyMs: number }>;
