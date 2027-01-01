@@ -38,6 +38,8 @@ export interface ToolDefinition {
    * agent-made composition may only chain a tool that says which it is.
    */
   hasSideEffects?: boolean;
+  /** Execution limit in milliseconds. Zero disables the orchestrator's limit. */
+  executionTimeoutMs?: number;
   /**
    * Async function that receives the parsed tool arguments and returns any value.
    * Omit to create a no-op tool (returns `{ success: true }`).
@@ -70,6 +72,8 @@ type NamedExternalToolEntry = {
   category?: string;
   version?: string;
   hasSideEffects?: boolean;
+  /** Execution limit in milliseconds. Zero disables the orchestrator's limit. */
+  executionTimeoutMs?: number;
 };
 
 function defaultObjectSchema(): JSONSchemaObject {
@@ -196,6 +200,7 @@ function createToolFromDefinition(name: string, def: ToolDefinition): ITool {
     inputSchema: parameterSchemaOf(name, def.parameters),
     // Left unset when the host says nothing: `false` would vouch for the tool in the host's name.
     hasSideEffects: def.hasSideEffects,
+    executionTimeoutMs: def.executionTimeoutMs,
     async execute(args: any, _ctx: ToolExecutionContext): Promise<ToolExecutionResult> {
       try {
         return normalizeExecutionResult(await executeFn(args));
@@ -231,6 +236,7 @@ function createToolFromExternalEntry(name: string, entry: NamedExternalToolEntry
     category: entry.category,
     version: entry.version,
     hasSideEffects: entry.hasSideEffects,
+    executionTimeoutMs: entry.executionTimeoutMs,
     async execute(args: any, context: ToolExecutionContext): Promise<ToolExecutionResult> {
       try {
         return normalizeExecutionResult(await executeFn(args, context));

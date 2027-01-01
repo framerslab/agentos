@@ -191,6 +191,8 @@ export class ForgeToolMetaTool implements ITool<ForgeToolInput, ForgeResult> {
 
   /** @inheritdoc */
   readonly name = 'forge_tool';
+  /** Each operation handles its own time limit. */
+  readonly executionTimeoutMs = 0;
 
   /** @inheritdoc */
   readonly displayName = 'Forge Tool';

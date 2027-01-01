@@ -64,10 +64,12 @@ export interface ToolExecutionRequestDetails {
    * the workflow call's own. A call whose stop has come by the time its checks
    * pass is refused (`STEP_ABORTED`) before its approval is asked, so no one is
    * asked about a call that cannot run; one whose stop comes while its approval
-   * is pending is refused after it. Nothing runs either way, and a call already
-   * running is not cut.
+   * is pending is refused after it. A turn stop lets a running call finish.
+   * An execution timeout signals the tool and ends the wait for its answer.
    */
   signal?: AbortSignal;
+  /** Limit in milliseconds after validation and approval, unless the tool sets its own. Zero means no limit. */
+  timeoutMs?: number;
   /** The calling turn's live objects; copied into the tool's context (see ToolExecutionContext.callerTurn). */
   callerTurn?: CallerTurnContext;
   /**
@@ -412,11 +414,31 @@ export class ToolExecutor {
       ...(requestDetails.callerModel ? { callerModel: requestDetails.callerModel } : {}),
     };
 
+    let timer: ReturnType<typeof setTimeout> | undefined;
     let startTime = Date.now();
     try {
       if (logToolCalls) console.log(`${logContext}: Executing tool '${tool.name}' (ID: '${tool.id}') with validated arguments:`, parsedArgs);
       startTime = Date.now();
-      const result: ToolExecutionResult = await tool.execute(parsedArgs, executionContext);
+      const timeoutMs = tool.executionTimeoutMs ?? requestDetails.timeoutMs;
+      let result: ToolExecutionResult;
+      if (timeoutMs !== undefined && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+        const expiry = new AbortController();
+        executionContext.signal = signal ? AbortSignal.any([signal, expiry.signal]) : expiry.signal;
+        const timeout = new Promise<ToolExecutionResult>(resolve => {
+          timer = setTimeout(() => {
+            // Settle first so a tool that answers on abort cannot replace the timeout.
+            resolve({
+              success: false,
+              error: `Tool '${toolName}' did not answer within ${timeoutMs} ms; it may still be running.`,
+              details: { toolName, code: GMIErrorCode.TIMEOUT, timeoutMs },
+            });
+            expiry.abort();
+          }, timeoutMs);
+        });
+        result = await Promise.race([tool.execute(parsedArgs, executionContext), timeout]);
+      } else {
+        result = await tool.execute(parsedArgs, executionContext);
+      }
       const durationMs = Date.now() - startTime;
       
       if (result.success) {
@@ -495,6 +517,8 @@ export class ToolExecutor {
           stack: err.stack 
         } 
       };
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
     }
   }
 

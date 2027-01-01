@@ -149,7 +149,7 @@ export class ToolOrchestrator implements IToolOrchestrator {
    */
   private static readonly DEFAULT_CONFIG: Required<ToolOrchestratorConfig> = {
     orchestratorId: '',
-    defaultToolCallTimeoutMs: 30000,
+    defaultToolCallTimeoutMs: 0,
     maxConcurrentToolCalls: 10,
     // tool arguments and outputs reach the console in development only; a host turns it on elsewhere by name
     logToolCalls: typeof process !== 'undefined' && process.env?.NODE_ENV === 'development',
@@ -1189,7 +1189,12 @@ export class ToolOrchestrator implements IToolOrchestrator {
     try {
       // the executor's console lines follow this orchestrator's setting for this call (another orchestrator may share the executor)
       // The permission manager allowed this call above, capabilities included, so the executor does not ask again.
-      const executorRequest: ToolExecutionRequestDetails = { ...requestDetails, logToolCalls: this.config.logToolCalls === true, permissionChecked: true };
+      const executorRequest: ToolExecutionRequestDetails = {
+        ...requestDetails,
+        logToolCalls: this.config.logToolCalls === true,
+        timeoutMs: this.config.defaultToolCallTimeoutMs,
+        permissionChecked: true,
+      };
       // An own forge call runs in its record's scope, so forge_tool takes the record this call started with. The
       // executor is still entered synchronously: forgeCallScope.run calls its function at once.
       coreExecutorResult = await (forgeRecord

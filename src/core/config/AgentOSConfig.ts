@@ -633,7 +633,6 @@ export async function createAgentOSConfig(
 
     const toolOrchestratorConfig: ToolOrchestratorConfig = {
       orchestratorId: 'default-tool-orchestrator',
-      defaultToolCallTimeoutMs: 30000,
       maxConcurrentToolCalls: 10,
       logToolCalls: env.NODE_ENV === 'development',
       globalDisabledTools: [],

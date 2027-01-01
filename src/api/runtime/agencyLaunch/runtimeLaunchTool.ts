@@ -433,6 +433,7 @@ export function createRuntimeLaunchTool(deps: RuntimeLaunchToolDeps): ITool<Laun
   return {
     id: 'agentos-launch-agency',
     name: LAUNCH_AGENCY_TOOL_NAME,
+    executionTimeoutMs: 0,
     displayName: 'Launch agency',
     description: launchAgencyDescription(deps.limits, { field: 'personaId' }),
     inputSchema: launchAgencyInputSchema(deps.limits, { field: 'personaId' }),

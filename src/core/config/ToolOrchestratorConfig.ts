@@ -68,9 +68,9 @@ export interface ToolOrchestratorHITLConfig {
  * If not provided, one may be generated automatically (e.g., by the orchestrator's constructor).
  * This ID is useful for logging, debugging, and potentially for managing multiple orchestrator instances
  * in more complex or distributed setups.
- * @property {number} [defaultToolCallTimeoutMs=30000] - Default timeout in milliseconds (default: 30 seconds)
- * for a tool execution if the tool itself does not specify a more granular timeout or if the `ToolExecutor`
- * needs a fallback. (Note: Actual timeout enforcement is typically handled by the `ToolExecutor` or the tool implementation).
+ * @property {number} [defaultToolCallTimeoutMs=0] - Milliseconds to wait for a tool after validation and approval.
+ * A positive finite limit signals the tool and returns a timeout error on expiry. The tool may still be running.
+ * A tool's `executionTimeoutMs` takes precedence. Zero means no limit.
  * @property {number} [maxConcurrentToolCalls=10] - Maximum number of tool calls that the orchestrator, or more likely
  * the underlying `ToolExecutor`, will attempt to process concurrently. This helps in managing system resources
  * and preventing overload from too many simultaneous tool executions. (Conceptual for orchestrator, executor enforces).

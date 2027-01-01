@@ -153,9 +153,10 @@ export interface ToolExecutionContext {
    * step's timer joined with the workflow call's own. A tool that runs other
    * tools on the caller's behalf (a composed tool) passes it on, so a step
    * whose call stopped starts nothing: it is refused before its approval is
-   * asked, or after the approval when the stop came while it was pending. A
-   * tool may end its own work when it aborts; nothing else cuts a call already
-   * running.
+   * asked, or after the approval when the stop came while it was pending.
+   * A turn stop lets a running tool finish. An execution timeout also aborts
+   * this signal and returns a tool error immediately. The tool must stop its
+   * own work when the signal fires.
    */
   signal?: AbortSignal;
   /**
@@ -296,6 +297,8 @@ export interface ITool<TInput extends Record<string, any> = any, TOutput = any> 
    * @readonly
    */
   readonly hasSideEffects?: boolean;
+  /** Execution limit in milliseconds, overriding the orchestrator's limit. Zero lets the tool end itself. */
+  readonly executionTimeoutMs?: number;
 
   /**
    * Executes the core logic of the tool with the provided arguments and execution context.

@@ -1377,7 +1377,7 @@ export function gmi(opts: GmiOptions): GmiHandle {
     await permissions.initialize({ strictCapabilityChecking: false, logToolCalls: false, toolToSubscriptionFeatures: {} });
     const orchestrator = new ToolOrchestrator();
     await orchestrator.initialize(
-      { orchestratorId: `gmi-tools-${persona.id}`, defaultToolCallTimeoutMs: 30_000, maxConcurrentToolCalls: 10, logToolCalls: false, globalDisabledTools: [] },
+      { orchestratorId: `gmi-tools-${persona.id}`, maxConcurrentToolCalls: 10, logToolCalls: false, globalDisabledTools: [] },
       permissions,
       // Each build's executor has a registry of its own, holding exactly the tools the model is offered, each under its
       // name: the agent's own and the packs' it kept. A pack tool that shares a name with one of the agent's is in

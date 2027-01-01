@@ -2681,7 +2681,7 @@ export class EmergentCapabilityEngine {
       category: 'emergent',
       emergentMode: tool.implementation.mode,
       ...(tool.implementation.mode === 'compose'
-        ? { stepTools: [...new Set(tool.implementation.steps.map((step) => step.tool))] }
+        ? { executionTimeoutMs: 0, stepTools: [...new Set(tool.implementation.steps.map((step) => step.tool))] }
         : {}),
       // A composition has side effects when one of its steps does (or is a
       // composition itself); each such step is then asked at the step (see

@@ -121,6 +121,29 @@ describe('a tool that names a capability the persona lacks', () => {
   });
 });
 
+it('allows a 31-second call with no configured timeout', async () => {
+  const executor = new ToolExecutor();
+  const execute = vi.spyOn(executor, 'executeTool');
+  const orchestrator = new ToolOrchestrator();
+  await orchestrator.initialize(undefined, createPermissionManager(), executor, [
+    buildEchoTool({
+      execute: async () => {
+        await new Promise<void>(resolve => setTimeout(resolve, 31_000));
+        return { success: true, output: { echoed: 'hello' } };
+      },
+    }),
+  ]);
+  vi.useFakeTimers();
+  try {
+    const result = orchestrator.processToolCall(makeRequest());
+    await vi.advanceTimersByTimeAsync(31_000);
+    expect(await result).toMatchObject({ isError: false, output: { echoed: 'hello' } });
+    expect(execute).toHaveBeenCalledWith(expect.objectContaining({ timeoutMs: 0 }));
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 describe('ToolOrchestrator', () => {
   let orchestrator: ToolOrchestrator;
   let permissionManager: IToolPermissionManager;

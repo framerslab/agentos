@@ -178,6 +178,8 @@ export class CreateWorkflowTool implements ITool<CreateWorkflowInput> {
 
   /** @inheritdoc */
   readonly name = 'create_workflow';
+  /** Each operation handles its own time limit. */
+  readonly executionTimeoutMs = 0;
 
   /** @inheritdoc */
   readonly displayName = 'Create Workflow';
