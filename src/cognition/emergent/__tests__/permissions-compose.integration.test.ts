@@ -123,6 +123,20 @@ describe('compositions and workflows: one gate, one rule', () => {
     expect(sent).toEqual([]);
   });
 
+  it('refuses a listed host tool at composition and never executes its concrete function', async () => {
+    const execute = vi.fn(async () => ({ success: true, output: { text: 'hi' } }));
+    const host = await makeForgeHost({
+      tools: [{ ...echoTool(), execute, runBy: 'host' }],
+      config: { compose: { sideEffectingTools: ['echo'] } },
+    });
+    const forged = await callTool(host.orchestrator, 'forge_tool', composeOver('echo_once', 'echo'));
+    expect(forged.errorDetails?.message).toMatch(/step_not_chainable.*host/);
+    expect(host.judge).not.toHaveBeenCalled();
+    const direct = await callTool(host.orchestrator, 'echo', { text: 'hi' });
+    expect(direct.errorDetails?.message).toContain('host');
+    expect(execute).not.toHaveBeenCalled();
+  });
+
   it('refuses to chain a tool with side effects that the host has not listed, before any test case runs', async () => {
     const sent: Array<Record<string, unknown>> = [];
     const host = await makeForgeHost({ tools: [sendMessageTool(sent), echoTool()] });

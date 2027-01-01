@@ -14,19 +14,20 @@
 import type { StreamId } from '../../core/streaming/StreamingManager';
 import type { StreamChunkEmitter } from './StreamChunkEmitter';
 import type { AgentOSOrchestratorDependencies } from '../types/OrchestratorConfig';
+import type { ProcessingOptions } from '../types/AgentOSInput';
 import type { AgentOSToolResultInput } from '../types/AgentOSToolResult';
-import type {
-  AgentOSPendingExternalToolRequest,
-  AgentOSResumeExternalToolRequestOptions,
+import {
+  AGENTOS_PENDING_EXTERNAL_TOOL_REQUEST_METADATA_KEY as requestKey,
+  type AgentOSPendingExternalToolRequest,
+  type AgentOSResumeExternalToolRequestOptions,
 } from '../types/AgentOSExternalToolRequest';
-import { AGENTOS_PENDING_EXTERNAL_TOOL_REQUEST_METADATA_KEY } from '../types/AgentOSExternalToolRequest';
 import {
   AgentOSResponseChunkType,
 } from '../types/AgentOSResponse';
 import type { ConversationContext } from '../../core/conversation/ConversationContext';
 import { conversationFor } from '../../core/conversation/conversationOwner.js';
-import { MessageRole, createConversationMessage } from '../../core/conversation/ConversationMessage';
-import type { ConversationMessage } from '../../core/conversation/ConversationMessage';
+import { MessageRole, type ConversationMessage } from '../../core/conversation/ConversationMessage';
+import { startTurnTimer, type TurnExecutionPipeline } from './TurnExecutionPipeline';
 import type {
   IGMI,
   GMIOutput,
@@ -34,10 +35,11 @@ import type {
   GMIToolResultOptions,
   GMITurnInput,
   ToolCallRequest,
+  ToolCallResult,
   ToolResultPayload,
 } from '../../cognition/substrate/IGMI';
+import { toolResultContent } from '../../cognition/substrate/ConversationHistoryManager';
 import { GMIPrimeState } from '../../cognition/substrate/IGMI';
-import { turnContentText } from '../../cognition/substrate/turnContent';
 import type { RagRetrievedChunk } from '../../cognition/rag/IRetrievalAugmentor';
 import { refusedToolCallResult } from '../../cognition/substrate/toolCallGate';
 import type { GuardrailToolCallGate } from '../../safety/guardrails/guardrailDispatcher';
@@ -46,7 +48,8 @@ import {
   type PremiseTurnCoordinator,
 } from './premiseTurnCoordinator';
 import { gmiToolCallGateFor } from './toolCallGate';
-import { externalToolPauseCalls } from './externalToolPause';
+import { externalToolPauseCalls, pauseIn, setPause, requestOf, savedTurnOptions, type HeldPause, type RunPendingCalls } from './externalToolPause';
+import { pauseCurrentTurn } from './sessionTurns';
 import { hostApplicationNote } from './applicationNote';
 import { addReplyToConversation, finalResponseFieldsOf, keepPausedMemoryRecall, memoryRecallFieldOf } from './turnFinalResponse';
 import { GMIError, GMIErrorCode } from '../../core/utils/errors.js';
@@ -54,8 +57,7 @@ import { snapshotPersonaDetails } from '../../orchestration/turn-planner/helpers
 import {
   withAgentOSSpan,
   recordAgentOSToolResultMetrics,
-  startAgentOSSpan,
-  runWithSpanContext,
+  recordAgentOSUsageMetrics,
 } from '../../safety/evaluation/observability/otel';
 import { ORGANIZATION_ID_METADATA_KEY } from '../../core/conversation/LongTermMemoryPolicy';
 import { createContentSafeConsole } from '../../core/logging/contentSafeConsole.js';
@@ -63,11 +65,7 @@ import { createContentSafeConsole } from '../../core/logging/contentSafeConsole.
 /** This module's fixed diagnostic origin; no runtime name enters telemetry. */
 const console = createContentSafeConsole('runtime');
 
-/**
- * Internal state for managing an active stream of GMI interaction.
- * Mirrors the definition inside AgentOSOrchestrator so that the handler
- * can operate on the same map reference.
- */
+/** State kept while the turn or its continuation has a stream. */
 export interface ActiveStreamContext {
   gmi: IGMI;
   userId: string;
@@ -77,13 +75,9 @@ export interface ActiveStreamContext {
   organizationId?: string;
   conversationContext: ConversationContext;
   userApiKeys?: Record<string, string>;
-  processingOptions?: {
-    preferredModelId?: string;
-    preferredProviderId?: string;
-    structuredReply?: unknown;
-    responseFormat?: unknown;
-    customModelParams?: Record<string, unknown>;
-  };
+  processingOptions?: ProcessingOptions;
+  /** A saved turn can require structured output even when the host did not restore its schema. */
+  structured?: boolean;
   languageNegotiation?: any;
   /**
    * The sources the stream's turn retrieved, as the stream announced them (`METADATA_UPDATE.updates.ragSources`);
@@ -97,16 +91,11 @@ export interface ActiveStreamContext {
   streamedMemoryRecall?: import('../../cognition/memory/retrieval/recall/capture.js').MemoryRecallCapture;
   /** Emit internal-only `__guardrailMemoryContext` updates when output guardrails are active on this stream. */
   emitGuardrailMemory?: boolean;
-  /**
-   * The GMI's own history of the paused turn's conversation, with the pause's calls, read when the turn (or a
-   * continuation) stopped for the host: the GMI's whole history while it held that conversation alone, and otherwise
-   * the conversation's stored history before the turn followed by the turn's own messages as the GMI held them; unset
-   * when the runtime kept none ({@link ExternalToolResultHandler.pausedTurnHistoryOf}). It holds what the conversation
-   * store does not: the calls the GMI ran itself in the turn, their results and the thinking blocks of its assistant
-   * turns. A continuation sets it on a GMI that does not hold the paused turn
-   * ({@link ExternalToolResultHandler.setPausedTurnOn}).
-   */
-  pausedTurnHistory?: ConversationMessage[];
+  /** The prepared prompt and live resources stay on the stream. */
+  preparedInput?: GMITurnInput;
+  /** The opaque feedback belongs to the retrieval that prepared this prompt. */
+  retrievalFeedback?: { queryText: string; feedbackPayload: unknown };
+  spend?: HeldPause['spend'];
   /**
    * The output guardrails' tool-call gate of the stream: the one its turn ran with, or for a resumed stream the one
    * the resume was given, else the paused stream's. A continuation of the stream given no gate of its own is judged
@@ -123,30 +112,6 @@ export interface ActiveStreamContext {
   applicationNote?: string;
 }
 
-/**
- * Marks a GMI whose own history holds turns of more than one conversation since this runtime last set it.
- */
-const SEVERAL_CONVERSATIONS = Symbol('several conversations');
-
-/**
- * `history` ending with an assistant message that names each call of the pause the history does not name. A GMI
- * whose turn a host's own tool layer stopped never recorded the calls the host runs (the shipped GMI runs every call
- * of its tool rounds itself), and a provider takes a tool result only after the assistant message that made its call.
- */
-function withPauseCalls(history: ConversationMessage[], pauseCalls: ToolCallRequest[]): ConversationMessage[] {
-  const named = new Set(
-    history.flatMap((message) =>
-      message.role === MessageRole.ASSISTANT && Array.isArray(message.tool_calls)
-        ? message.tool_calls.map((call) => call.id)
-        : [],
-    ),
-  );
-  const missing = pauseCalls.filter((call) => !named.has(call.id));
-  return missing.length === 0
-    ? history
-    : [...history, createConversationMessage(MessageRole.ASSISTANT, null, { tool_calls: missing })];
-}
-
 /** Whether `gmi` was shut down or is shutting down, so it continues nothing. */
 function isShutDown(gmi: IGMI): boolean {
   const state = typeof gmi.getCurrentState === 'function' ? gmi.getCurrentState() : undefined;
@@ -155,20 +120,7 @@ function isShutDown(gmi: IGMI): boolean {
 
 /** The history a conversation holds, as a turn's prompt reads it: every message but errors and thoughts. */
 function storedHistoryOf(conversationContext: ConversationContext) {
-  return conversationContext.getHistory(undefined, [MessageRole.ERROR, MessageRole.THOUGHT]);
-}
-
-/**
- * Whether `stored`, a message of the conversation, records the turn input `held` as a GMI's history holds it: the same
- * role and the same text, since the turn pipeline stores a multimodal input as its text.
- */
-function recordsTurnInput(stored: ConversationMessage | undefined, held: ConversationMessage | undefined): boolean {
-  return (
-    stored !== undefined &&
-    held !== undefined &&
-    stored.role === held.role &&
-    turnContentText(stored.content as GMITurnInput['content']) === turnContentText(held.content as GMITurnInput['content'])
-  );
+  return conversationContext.getHistory?.(undefined, [MessageRole.ERROR, MessageRole.THOUGHT]) ?? [];
 }
 
 /**
@@ -204,10 +156,13 @@ function buildToolCallChunkMetadata(
  * the same calls. A snapshot read before its pause was answered, dropped or replaced names none the conversation holds.
  */
 function isHeldPendingRequest(
-  held: AgentOSPendingExternalToolRequest | undefined,
+  held: HeldPause | undefined,
   given: AgentOSPendingExternalToolRequest,
-): boolean {
-  if (!held || held.streamId !== given.streamId || !Array.isArray(held.toolCalls) || !Array.isArray(given.toolCalls)) {
+): held is HeldPause {
+  if (!held || held.streamId !== given.streamId || held.sessionId !== given.sessionId ||
+    held.conversationId !== given.conversationId || held.userId !== given.userId || held.personaId !== given.personaId ||
+    held.requestedAt !== given.requestedAt ||
+    !Array.isArray(held.toolCalls) || !Array.isArray(given.toolCalls)) {
     return false;
   }
   return (
@@ -231,38 +186,47 @@ function answersCallsOf(
   toolResults: readonly AgentOSToolResultInput[],
 ): boolean {
   const calls = Array.isArray(pendingRequest.toolCalls) ? pendingRequest.toolCalls : [];
-  const callIds = new Set(calls.map((call) => call.id));
-  return callIds.size > 0 && toolResults.every((tr) => callIds.has(tr.toolCallId));
+  const remaining = new Map(calls.map(call => [call.id, call.name]));
+  return toolResults.length > 0 && toolResults.every(result =>
+    remaining.get(result.toolCallId) === result.toolName && remaining.delete(result.toolCallId));
 }
 
-/** The message that records `toolResult` in the conversation. It throws for an output that has no JSON form. */
+function failedAnswer(call: ToolCallRequest, code: string, message: string): ToolCallResult {
+  const error = { code, message };
+  return { toolCallId: call.id, toolName: call.name, output: error, isError: true, errorDetails: error };
+}
+
+/** Match by id, then keep the assistant's order even when the host left a call out. */
+function orderedAnswers(pause: HeldPause, results: AgentOSToolResultInput[]): ToolCallResult[] {
+  const byId = new Map(results.map(result => [result.toolCallId, result]));
+  return pause.toolCalls.map(call => {
+    const result = byId.get(call.id);
+    if (!result) return failedAnswer(call, EXTERNAL_TOOL_NOT_RUN_CODE,
+      `The host passed back results for this pause without one for '${call.name}', so the call has none.`);
+    if (!result.isSuccess) return failedAnswer(call, 'EXTERNAL_TOOL_ERROR',
+      result.errorMessage || `External tool '${call.name}' execution failed.`);
+    return { toolCallId: call.id, toolName: call.name, output: result.toolOutput, isError: false };
+  });
+}
+
 function toolResultMessage(
-  toolResult: AgentOSToolResultInput,
+  result: ToolCallResult,
   personaId: string | undefined,
 ): Parameters<ConversationContext['addMessage']>[0] {
   return {
     role: MessageRole.TOOL,
-    content: typeof toolResult.toolOutput === 'string' ? toolResult.toolOutput : JSON.stringify(toolResult.toolOutput),
-    tool_call_id: toolResult.toolCallId,
-    name: toolResult.toolName,
+    content: toolResultContent(result),
+    tool_call_id: result.toolCallId,
+    name: result.toolName,
     metadata: {
       agentPersonaId: personaId,
-      source: 'agentos_tool_result',
-      isSuccess: toolResult.isSuccess,
+      source: result.errorDetails?.code === EXTERNAL_TOOL_NOT_RUN_CODE ? 'agentos_tool_call_not_run' : 'agentos_tool_result',
+      isSuccess: !result.isError,
     },
   };
 }
 
-/** What the log says of it. The error names the conversation to the caller alone. */
-const STALE_RESUME_LINE = 'AgentOSOrchestrator: refused a resume: its conversation no longer holds the pause.';
-
-/** The message of the error that refuses a resume of `pendingRequest`. */
-function staleResumeMessage(pendingRequest: AgentOSPendingExternalToolRequest): string {
-  return (
-    `The conversation '${pendingRequest.conversationId}' no longer holds the pending tool request of stream ` +
-    `'${pendingRequest.streamId}': it was answered, dropped, replaced or is being resumed already, so it is not resumed.`
-  );
-}
+const staleResumeMessage = 'The pending tool request was answered, dropped, replaced or is being resumed already.';
 
 /** The details of the error that refuses a resume of `pendingRequest`. */
 function staleResumeDetails(pendingRequest: AgentOSPendingExternalToolRequest): Record<string, unknown> {
@@ -283,55 +247,41 @@ function answerAsNotRun(
   personaId: string | undefined,
   why: (call: ToolCallRequest) => string,
 ): void {
+  const messages = conversationContext.getAllMessages();
   for (const call of calls) {
-    const notRun = { code: EXTERNAL_TOOL_NOT_RUN_CODE, message: why(call) };
-    conversationContext.addMessage({
-      role: MessageRole.TOOL,
-      content: `Error from tool '${call.name}': ${JSON.stringify(notRun)}`,
-      tool_call_id: call.id,
-      name: call.name,
-      metadata: {
-        agentPersonaId: personaId,
-        source: 'agentos_tool_call_not_run',
-        isSuccess: false,
-      },
-    });
+    // A provider refuses an answer whose call the conversation no longer holds.
+    if (!messages.some((message) => message.tool_calls?.some((asked) => asked.id === call.id))) continue;
+    conversationContext.addMessage(toolResultMessage(failedAnswer(call, EXTERNAL_TOOL_NOT_RUN_CODE, why(call)), personaId));
   }
 }
 
 /**
- * The calls of `pendingRequest` that no tool message answers after the assistant message the pause recorded for them,
- * or none when the conversation holds no such message (a conversation the runtime does not record, or one whose
- * history no longer reaches the pause).
+ * Finds the last open round. An append-only store has the snapshot on the message alone.
+ * A newer round can reuse a call id, so only answers after its own message count.
  */
-function unansweredPauseCalls(
-  conversationContext: ConversationContext,
-  pendingRequest: AgentOSPendingExternalToolRequest,
-): ToolCallRequest[] {
-  const pauseCalls = Array.isArray(pendingRequest.toolCalls) ? pendingRequest.toolCalls : [];
-  if (pauseCalls.length === 0) {
-    return [];
+export function openPauseOf(context: ConversationContext | null | undefined, includeHeld = false) {
+  if (!context) return undefined;
+  const stored = pauseIn(context);
+  const messages = context?.getAllMessages?.() ?? [];
+  const answered = new Set<string>();
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i];
+    if (message.role === MessageRole.TOOL && message.tool_call_id) answered.add(message.tool_call_id);
+    // A request held for the guards counts while nothing follows it. Its round comes next, and a short history can drop
+    // that round and keep this message.
+    if (message.role === MessageRole.THOUGHT && i < messages.length - 1) continue;
+    const snapshot = pauseIn(context, message);
+    // A store that can update the conversation's row keeps the pause there alone.
+    const saved = snapshot ?? (message.role === MessageRole.ASSISTANT && stored?.toolCalls?.every(
+      call => message.tool_calls?.some(declared => declared.id === call.id),
+    ) ? stored : undefined);
+    if (!saved) continue;
+    const open = saved.toolCalls.filter(call => !answered.has(call.id));
+    if (!open.length || (saved.awaitingClearance && !includeHeld)) return undefined;
+    return open.length === saved.toolCalls.length ? saved : { ...saved, toolCalls: open };
   }
-  const messages = conversationContext.getAllMessages();
-  let pauseAt = -1;
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    const message = messages[index]!;
-    const declared = Array.isArray(message.tool_calls) ? message.tool_calls.map((call) => call?.id) : [];
-    if (message.role === MessageRole.ASSISTANT && pauseCalls.every((call) => declared.includes(call.id))) {
-      pauseAt = index;
-      break;
-    }
-  }
-  if (pauseAt < 0) {
-    return [];
-  }
-  const answered = new Set(
-    messages
-      .slice(pauseAt + 1)
-      .filter((message) => message.role === MessageRole.TOOL && typeof message.tool_call_id === 'string')
-      .map((message) => message.tool_call_id as string),
-  );
-  return pauseCalls.filter((call) => !answered.has(call.id));
+  if (stored?.awaitingClearance && !includeHeld) return undefined;
+  return stored?.toolCalls?.every(call => answered.has(call.id)) ? undefined : stored;
 }
 
 /**
@@ -366,14 +316,6 @@ export class ExternalToolResultHandler {
   private readonly blockedStreams = new Map<string, number>();
 
   /**
-   * The conversation each GMI's own history holds, as far as this runtime ran turns on the GMI: the one conversation
-   * whose turns it recorded since this runtime last set its history, or SEVERAL_CONVERSATIONS. A session's GMI serves
-   * every conversation of the session and records each turn in its own history, so a continuation reads that history
-   * only while it holds the continuation's conversation alone.
-   */
-  private readonly gmiHistoryOwners = new WeakMap<IGMI, string | typeof SEVERAL_CONVERSATIONS>();
-
-  /**
    * Creates an ExternalToolResultHandler.
    *
    * @param activeStreamContexts - Shared mutable map of active stream contexts
@@ -395,6 +337,8 @@ export class ExternalToolResultHandler {
     private readonly enableConversationalPersistence: boolean,
     private processGMIOutputCallback: ProcessGMIOutputCallback,
     private readonly resolveOrganizationContext: (inputOrganizationId: unknown) => string | undefined,
+    private readonly pipeline: () => TurnExecutionPipeline,
+    private readonly timeoutMs?: number,
   ) {}
 
   /**
@@ -406,22 +350,6 @@ export class ExternalToolResultHandler {
    */
   setProcessGMIOutputCallback(cb: ProcessGMIOutputCallback): void {
     this.processGMIOutputCallback = cb;
-  }
-
-  /**
-   * Notes that a turn of `conversationId` runs on `gmi`, which records the turn in its own history. The orchestrator
-   * calls it before each user turn reaches the GMI, and a continuation once the GMI it runs on holds the paused turn.
-   *
-   * @param gmi - The GMI the turn runs on.
-   * @param conversationId - The turn's conversation.
-   */
-  noteTurnOnGmi(gmi: IGMI, conversationId: string): void {
-    const owner = this.gmiHistoryOwners.get(gmi);
-    if (owner === undefined) {
-      this.gmiHistoryOwners.set(gmi, conversationId);
-    } else if (owner !== conversationId) {
-      this.gmiHistoryOwners.set(gmi, SEVERAL_CONVERSATIONS);
-    }
   }
 
   // ---------------------------------------------------------------------------
@@ -461,10 +389,7 @@ export class ExternalToolResultHandler {
    * processes the resulting output. Manages persistence, error recovery, and
    * further tool-call chaining. The results continue the stream only while the
    * conversation holds the pause the stream saved and each result answers one
-   * of its calls; the pause is taken once, so a result delivered twice, or after
-   * the pause was resumed, ended by a newer turn or replaced, is refused. The
-   * GMI the results reach holds the paused turn, whatever the session's GMI ran
-   * since the pause ({@link gmiForContinuation}).
+   * of its calls. Another delivery cannot take the same pause.
    *
    * @param agentOSStreamId - The orchestrator stream ID.
    * @param toolResults - Array of tool results to process.
@@ -481,6 +406,7 @@ export class ExternalToolResultHandler {
     onContinuationTaken?: (conversationId: string) => void,
     emitGuardrailMemory?: boolean,
     premiseCoordinator?: PremiseTurnCoordinator,
+    releaseHostClaim?: () => void,
   ): Promise<void> {
     if (!Array.isArray(toolResults) || toolResults.length === 0) {
       throw new GMIError(
@@ -492,7 +418,7 @@ export class ExternalToolResultHandler {
 
     const streamContext = this.activeStreamContexts.get(agentOSStreamId);
     if (!streamContext) {
-      const errMsg = `Orchestrator: Received tool result for unknown or inactive streamId: ${agentOSStreamId}.`;
+      const errMsg = 'Received a tool result for an inactive stream.';
       console.error(errMsg);
       throw new GMIError(errMsg, GMIErrorCode.RESOURCE_NOT_FOUND, {
         agentOSStreamId,
@@ -501,9 +427,6 @@ export class ExternalToolResultHandler {
           toolName: tr.toolName,
         })),
       });
-    }
-    if (emitGuardrailMemory || premiseCoordinator) {
-      streamContext.emitGuardrailMemory = true;
     }
     if (this.isBlockedStream(agentOSStreamId)) {
       // the stream's turn runs on after the block, and the pause it saves is dropped when the turn ends
@@ -518,16 +441,23 @@ export class ExternalToolResultHandler {
         })),
       });
     }
+    // Deleted while the host ran the calls: saving their results would write the conversation back.
+    const { conversationContext } = streamContext;
+    if (this.enableConversationalPersistence && conversationContext &&
+        (await this.dependencies.conversationManager.getConversation?.(conversationContext.sessionId)) === null) {
+      throw new GMIError(staleResumeMessage, GMIErrorCode.INVALID_STATE);
+    }
+    releaseHostClaim?.();
     const takenPause = this.takeStreamPause(agentOSStreamId, streamContext, toolResults, onContinuationTaken);
+    streamContext.emitGuardrailMemory = Boolean(emitGuardrailMemory || premiseCoordinator);
 
-    await this.continueWithToolResults(
-      agentOSStreamId,
-      streamContext,
-      takenPause,
-      toolResults,
-      toolCallGate,
-      premiseCoordinator,
-    );
+    try {
+      await this.continueWithToolResults(
+        agentOSStreamId, streamContext, takenPause, toolResults, toolCallGate, premiseCoordinator,
+      );
+    } finally {
+      this.resumingPauses.delete(pauseKeyOf(takenPause));
+    }
   }
 
   /**
@@ -546,11 +476,9 @@ export class ExternalToolResultHandler {
     streamContext: ActiveStreamContext,
     toolResults: AgentOSToolResultInput[],
     onContinuationTaken?: (conversationId: string) => void,
-  ): AgentOSPendingExternalToolRequest {
+  ): HeldPause {
     const { conversationContext } = streamContext;
-    const held = conversationContext?.getMetadata(AGENTOS_PENDING_EXTERNAL_TOOL_REQUEST_METADATA_KEY) as
-      | AgentOSPendingExternalToolRequest
-      | undefined;
+    const held = openPauseOf(conversationContext);
     const streamPause = held !== undefined && held.streamId === agentOSStreamId ? held : undefined;
     if (
       !streamPause ||
@@ -573,26 +501,15 @@ export class ExternalToolResultHandler {
       });
     }
     onContinuationTaken?.(streamContext.conversationId);
-    conversationContext.setMetadata(AGENTOS_PENDING_EXTERNAL_TOOL_REQUEST_METADATA_KEY, undefined);
+    this.resumingPauses.add(pauseKeyOf(streamPause));
     return streamPause;
   }
 
-  /**
-   * Feeds `toolResults` to the stream's GMI and ends the continuation by the turn's rule: a pause for the calls of a
-   * non-final output, one `FINAL_RESPONSE` otherwise. The GMI holds the paused turn when the results reach it
-   * ({@link gmiForContinuation}). The caller has taken `takenPause`, the pause the results answer:
-   * the store keeps that it was taken before the results reach the GMI, and a call of it the results leave out is
-   * answered as not run, in the conversation and, for a GMI that takes results together (`handleToolResults()`), in the
-   * results the GMI reads, so both histories answer every call of the pause before the GMI writes again. A
-   * continuation that fails before the conversation records the results (the store refuses that save, a result has
-   * no JSON form, or no GMI holds the paused turn) puts the pause back, as the store holds it; one that fails later ends
-   * a pause it saved for its next calls, whose request the host never read, as a new turn ends a pause
-   * ({@link endPauseOfFailedStream}).
-   */
+  /** Save all answers together before continuing. A failed save leaves the pause available for a retry. */
   private async continueWithToolResults(
     agentOSStreamId: StreamId,
     streamContext: ActiveStreamContext,
-    takenPause: AgentOSPendingExternalToolRequest,
+    takenPause: HeldPause,
     toolResults: AgentOSToolResultInput[],
     toolCallGate?: GuardrailToolCallGate,
     premiseCoordinator?: PremiseTurnCoordinator,
@@ -606,11 +523,7 @@ export class ExternalToolResultHandler {
       toolResults.length === 1 ? toolResults[0].toolName : '__batch_external_tools__';
     const metricToolSuccess = toolResults.every((tr) => tr.isSuccess);
 
-    console.log(
-      `AgentOSOrchestrator: Feeding ${toolResults.length} tool result(s) for stream ${agentOSStreamId}, GMI ${gmiInstanceIdForChunks} back to GMI.`,
-    );
-    // set once nothing can refuse the results any more: the conversation records them next, when persistence is on,
-    // and the GMI takes them; a failure before it leaves the pause as it was, and one after it keeps them
+    const timer = startTurnTimer(this.timeoutMs);
     let resultsRecorded = false;
 
     try {
@@ -631,13 +544,12 @@ export class ExternalToolResultHandler {
         try {
           // The results' messages are built before anything is stored, so a result the conversation cannot record
           // fails the continuation with the pause as it was.
+          const answers = orderedAnswers(takenPause, toolResults);
           const resultMessages =
             this.enableConversationalPersistence && conversationContext
-              ? toolResults.map((toolResult) => toolResultMessage(toolResult, personaId))
+              ? answers.map(answer => toolResultMessage(answer, personaId))
               : [];
-          // The GMI the results reach, holding the paused turn, before the conversation records the results: a GMI
-          // given the conversation's history then reads them once, when it takes them.
-          gmi = await this.gmiForContinuation(streamContext);
+          gmi = await this.gmiForContinuation(streamContext, takenPause);
           gmiInstanceIdForChunks = gmi.getGMIId();
           span?.setAttribute('agentos.gmi_id', gmiInstanceIdForChunks);
           // the gate the continuation was given, else the one the stream's turn ran with: the GMI may hold no gate of
@@ -648,73 +560,59 @@ export class ExternalToolResultHandler {
             gmiInstanceIdForChunks,
             streamContext,
           );
-          // the model and the provider the stream's turn named go with the results: a GMI built again for the
-          // continuation holds neither
-          const { preferredModelId, preferredProviderId } = streamContext.processingOptions ?? {};
-          // the host's note of the stream's turn goes with the results too: the GMI keeps no note between calls
-          const { applicationNote } = streamContext;
-          const continuationOptions: GMIToolResultOptions | undefined =
-            continuationGate || preferredModelId || preferredProviderId || applicationNote || premiseCoordinator
+          const { applicationNote, processingOptions } = streamContext;
+          const continuation = await this.prepareContinuation(agentOSStreamId, streamContext, takenPause, timer.signal);
+          const continuationOptions: GMIToolResultOptions = {
+            ...(continuation ? { continuation } : {}),
+            hostRunsTools: true,
+            options: processingOptions,
+            ...(continuationGate ? { toolCallGate: continuationGate } : {}),
+            ...(applicationNote ? { applicationNote } : {}),
+            ...(premiseCoordinator
               ? {
-                  ...(continuationGate ? { toolCallGate: continuationGate } : {}),
-                  ...(preferredModelId ? { preferredModelId } : {}),
-                  ...(preferredProviderId ? { preferredProviderId } : {}),
-                  ...(applicationNote ? { applicationNote } : {}),
-                  ...(premiseCoordinator
-                    ? {
-                        onMemoryContextReady: (info) => {
-                          premiseCoordinator.onMemoryContextReady(info);
-                          void this.chunks
-                            .pushChunk(
-                              agentOSStreamId,
-                              AgentOSResponseChunkType.METADATA_UPDATE,
-                              gmiInstanceIdForChunks,
-                              personaId,
-                              false,
-                              {
-                                updates: {
-                                  __guardrailMemoryContext: info.memoryContext ?? '',
-                                },
-                              },
-                            )
-                            .catch(() => undefined);
-                          if (info.ragSources && info.ragSources.length > 0) {
-                            void this.chunks
-                              .pushChunk(
-                                agentOSStreamId,
-                                AgentOSResponseChunkType.METADATA_UPDATE,
-                                gmiInstanceIdForChunks,
-                                personaId,
-                                false,
-                                {
-                                  updates: {
-                                    ragSources: info.ragSources,
-                                  },
-                                },
-                              )
-                              .catch(() => undefined);
-                          }
+                  onMemoryContextReady: (info) => {
+                    premiseCoordinator.onMemoryContextReady(info);
+                    void this.chunks
+                      .pushChunk(
+                        agentOSStreamId,
+                        AgentOSResponseChunkType.METADATA_UPDATE,
+                        gmiInstanceIdForChunks,
+                        personaId,
+                        false,
+                        {
+                          updates: {
+                            __guardrailMemoryContext: info.memoryContext ?? '',
+                          },
                         },
-                        onTurnReply: (_canRepair, draftText) => premiseCoordinator.onTurnReply(draftText ?? ''),
-                      }
-                    : {}),
+                      )
+                      .catch(() => undefined);
+                    if (info.ragSources && info.ragSources.length > 0) {
+                      void this.chunks
+                        .pushChunk(
+                          agentOSStreamId,
+                          AgentOSResponseChunkType.METADATA_UPDATE,
+                          gmiInstanceIdForChunks,
+                          personaId,
+                          false,
+                          {
+                            updates: {
+                              ragSources: info.ragSources,
+                            },
+                          },
+                        )
+                        .catch(() => undefined);
+                    }
+                  },
+                  onTurnReply: (_canRepair, draftText) => premiseCoordinator.onTurnReply(draftText ?? ''),
                 }
-              : undefined;
-          // The caller took the pause; the store keeps that before the results reach the GMI, since the GMI takes
-          // them once. A store that refuses the save fails the continuation here, with the pause put back as the store
-          // holds it.
-          if (this.enableConversationalPersistence && conversationContext) {
-            await withAgentOSSpan('agentos.conversation.save', async (child) => {
-              child?.setAttribute('agentos.stage', 'take_pending_external_tool_request');
-              child?.setAttribute('agentos.stream_id', agentOSStreamId);
-              await this.dependencies.conversationManager.saveConversation(conversationContext);
-            });
-          }
-
+              : {}),
+          };
+          await this.saveChange(conversationContext, () => {
+            setPause(conversationContext, undefined);
+            for (const message of resultMessages) conversationContext.addMessage(message);
+          });
           resultsRecorded = true;
-
-          // Emit TOOL_RESULT_EMISSION chunk and persist each result.
-          for (const [index, toolResult] of toolResults.entries()) {
+          for (const toolResult of toolResults) {
             await this.chunks.pushChunk(
               agentOSStreamId,
               AgentOSResponseChunkType.TOOL_RESULT_EMISSION,
@@ -722,52 +620,10 @@ export class ExternalToolResultHandler {
               personaId,
               false,
               {
-                toolCallId: toolResult.toolCallId,
-                toolName: toolResult.toolName,
-                toolResult: toolResult.toolOutput,
-                isSuccess: toolResult.isSuccess,
-                errorMessage: toolResult.errorMessage,
+                toolCallId: toolResult.toolCallId, toolName: toolResult.toolName, toolResult: toolResult.toolOutput,
+                isSuccess: toolResult.isSuccess, errorMessage: toolResult.errorMessage,
               },
             );
-
-            const resultMessage = resultMessages[index];
-            if (resultMessage && conversationContext) {
-              conversationContext.addMessage(resultMessage);
-            }
-          }
-
-          // The calls of the pause the results leave out never get a result: the next message the GMI writes ends the
-          // pause's tool round, which a provider accepts only when every call of it is answered. The conversation
-          // records them as not run here; the GMI reads them as not run when it takes the results below.
-          const leftOutCalls = (Array.isArray(takenPause.toolCalls) ? takenPause.toolCalls : []).filter(
-            (call) => !toolResults.some((tr) => tr.toolCallId === call.id),
-          );
-          const leftOutReason = (call: ToolCallRequest) =>
-            `The host passed back results for this pause without one for '${call.name}', so the call has none.`;
-          if (this.enableConversationalPersistence && conversationContext) {
-            answerAsNotRun(
-              conversationContext,
-              unansweredPauseCalls(conversationContext, takenPause),
-              personaId,
-              leftOutReason,
-            );
-          }
-
-          // Persist tool result messages.
-          if (this.enableConversationalPersistence && conversationContext) {
-            try {
-              await withAgentOSSpan('agentos.conversation.save', async (child) => {
-                child?.setAttribute('agentos.stage', 'tool_result');
-                child?.setAttribute('agentos.stream_id', agentOSStreamId);
-                child?.setAttribute('agentos.tool_result_count', toolResults.length);
-                await this.dependencies.conversationManager.saveConversation(conversationContext);
-              });
-            } catch (persistError: any) {
-              console.warn(
-                `AgentOSOrchestrator: Failed to persist tool results to ConversationContext for stream ${agentOSStreamId}.`,
-                persistError,
-              );
-            }
           }
 
           // Feed tool results into the GMI.
@@ -786,19 +642,8 @@ export class ExternalToolResultHandler {
               );
               child?.setAttribute('agentos.tool_success', metricToolSuccess);
 
-              // The GMI continues on its own history, so it reads the calls the results leave out as not run beside
-              // the host's results; an IGMI that takes one result at a time reads the host's result alone.
-              const notRunResults = leftOutCalls.map((call) => {
-                const notRun = { code: EXTERNAL_TOOL_NOT_RUN_CODE, message: leftOutReason(call) };
-                return {
-                  toolCallId: call.id,
-                  toolName: call.name,
-                  output: notRun,
-                  isError: true,
-                  errorDetails: notRun,
-                };
-              });
-              if (toolResults.length > 1 || (notRunResults.length > 0 && gmi.handleToolResults)) {
+              // A batch answers every call, including those the host left out.
+              if (toolResults.length > 1 || (answers.length > 1 && gmi.handleToolResults)) {
                 if (!gmi.handleToolResults) {
                   throw new GMIError(
                     `GMI ${gmiInstanceIdForChunks} does not support batched external tool continuation.`,
@@ -815,30 +660,7 @@ export class ExternalToolResultHandler {
                 }
 
                 return gmi.handleToolResults(
-                  [
-                    ...toolResults.map((tr) => ({
-                      toolCallId: tr.toolCallId,
-                      toolName: tr.toolName,
-                      output: tr.isSuccess
-                        ? tr.toolOutput
-                        : {
-                            code: 'EXTERNAL_TOOL_ERROR',
-                            message:
-                              tr.errorMessage ||
-                              `External tool '${tr.toolName}' execution failed.`,
-                          },
-                      isError: !tr.isSuccess,
-                      errorDetails: tr.isSuccess
-                        ? undefined
-                        : {
-                            code: 'EXTERNAL_TOOL_ERROR',
-                            message:
-                              tr.errorMessage ||
-                              `External tool '${tr.toolName}' execution failed.`,
-                          },
-                    })),
-                    ...notRunResults,
-                  ],
+                  answers,
                   userId,
                   userApiKeys || {},
                   continuationOptions,
@@ -847,17 +669,10 @@ export class ExternalToolResultHandler {
 
               // Single tool result path.
               const [toolResult] = toolResults;
-              const toolResultPayload: ToolResultPayload = toolResult.isSuccess
-                ? { type: 'success', result: toolResult.toolOutput }
-                : {
-                    type: 'error',
-                    error: {
-                      code: 'EXTERNAL_TOOL_ERROR',
-                      message:
-                        toolResult.errorMessage ||
-                        `External tool '${toolResult.toolName}' execution failed.`,
-                    },
-                  };
+              const answer = answers.find(item => item.toolCallId === toolResult.toolCallId)!;
+              const toolResultPayload: ToolResultPayload = answer.isError
+                ? { type: 'error', error: answer.errorDetails }
+                : { type: 'success', result: answer.output };
 
               return gmi.handleToolResult(
                 toolResult.toolCallId,
@@ -870,21 +685,22 @@ export class ExternalToolResultHandler {
             },
           );
 
+          await this.recordContinuationUsage(takenPause, gmiOutputAfterTool);
           // Process the GMI output (sources, text, ui commands, errors). The continuation's own end follows here.
           await this.processGMIOutputCallback(agentOSStreamId, streamContext, gmiOutputAfterTool, true);
+
+          if (gmiOutputAfterTool.error) return;
 
           // Handle further tool calls or finalization. The continuation stops for the host by the turn's rule, so the
           // calls a final output lists, which the GMI ran or refused itself, end the turn with the final response.
           const pauseCalls = externalToolPauseCalls(gmiOutputAfterTool);
           if (pauseCalls) {
             keepPausedMemoryRecall(gmiOutputAfterTool, streamContext);
-            await this.persistPendingExternalToolRequest(
-              agentOSStreamId,
-              streamContext,
-              gmiInstanceIdForChunks,
-              pauseCalls,
-              gmiOutputAfterTool.responseText || 'Agent requires further tool execution.',
+            const pending = await this.persistPendingExternalToolRequest(
+              agentOSStreamId, streamContext, gmiInstanceIdForChunks, pauseCalls, gmiOutputAfterTool,
+              'Agent requires further tool execution.',
             );
+            if (!pending.awaitingClearance) pauseCurrentTurn(streamContext.conversationId);
             await this.chunks.pushChunk(
               agentOSStreamId,
               AgentOSResponseChunkType.TOOL_CALL_REQUEST,
@@ -892,15 +708,15 @@ export class ExternalToolResultHandler {
               personaId,
               false,
               {
-                toolCalls: pauseCalls,
-                rationale:
-                  gmiOutputAfterTool.responseText || 'Agent requires further tool execution.',
+                toolCalls: structuredClone(pending.toolCalls),
+                rationale: pending.rationale,
                 executionMode: 'external',
                 requiresExternalToolResult: true,
                 metadata: buildToolCallChunkMetadata(streamContext),
               },
             );
           } else {
+            await this.pipeline().recordRetrievalFeedback(streamContext, gmiOutputAfterTool.responseText);
             // An output that does not stop for the host ends the continuation as it ends a turn, marked final or not:
             // the conversation keeps the reply, and one FINAL_RESPONSE carries what the turn's would.
             if (this.enableConversationalPersistence && conversationContext) {
@@ -911,11 +727,8 @@ export class ExternalToolResultHandler {
                   child?.setAttribute('agentos.stream_id', agentOSStreamId);
                   await this.dependencies.conversationManager.saveConversation(conversationContext);
                 });
-              } catch (persistError: any) {
-                console.warn(
-                  `AgentOSOrchestrator: Failed to persist assistant output after tool result for stream ${agentOSStreamId}.`,
-                  persistError,
-                );
+              } catch (persistError) {
+                console.warn('The reply after the tool result could not be saved.', persistError);
               }
             }
 
@@ -944,11 +757,6 @@ export class ExternalToolResultHandler {
             );
           }
         } catch (error: any) {
-          if (!resultsRecorded) {
-            // neither the conversation nor the GMI took the results: the conversation holds the pause again, as the
-            // store does, at once, so the host can resume it and a new turn ends it
-            this.restoreTakenPause(conversationContext, takenPause);
-          }
           const gmiErr =
             GMIError.wrap?.(
               error,
@@ -960,10 +768,7 @@ export class ExternalToolResultHandler {
               GMIErrorCode.TOOL_ERROR,
               error,
             );
-          console.error(
-            `AgentOSOrchestrator: Critical error processing tool result for stream ${agentOSStreamId}:`,
-            gmiErr,
-          );
+          console.error('The turn could not continue with the tool results.', gmiErr);
           if (resultsRecorded) {
             await this.endPauseOfFailedStream(agentOSStreamId, conversationContext, personaId);
           }
@@ -998,32 +803,43 @@ export class ExternalToolResultHandler {
         toolSuccess: metricToolSuccess,
       });
       throw error;
+    } finally {
+      timer.clear();
     }
   }
 
-  /**
-   * The GMI a continuation gives the results to, holding the paused turn. It is the stream's GMI unless that GMI was
-   * shut down, as the session's GMI is when a turn on the session asks for another persona or the manager's idle
-   * cleanup ends it: then it is the session's GMI for the stream's persona, acquired under the stream's organization as
-   * the turn acquired its own (the manager waits for a GMI it is shutting down before it gives the session another),
-   * and the stream goes on on it.
-   * Such a GMI, and one whose own history holds a turn of another conversation, is given the paused turn first
-   * ({@link setPausedTurnOn}). The stream's GMI keeps its own history while it holds this conversation alone, since
-   * that history also holds the calls the GMI ran itself in the turn, which the conversation does not.
-   *
-   * @param streamContext - The continuation's stream, which goes on on the GMI returned.
-   * @returns The GMI the continuation runs on.
-   * @throws {GMIError} `INVALID_STATE` when the stream's GMI was shut down and the conversation holds no history of the
-   *   paused turn (conversational persistence is off), or the session's GMI the manager gives is shut down too; the
-   *   manager's error when it gives the session no GMI.
-   */
-  private async gmiForContinuation(streamContext: ActiveStreamContext): Promise<IGMI> {
+  private async recordContinuationUsage(pause: HeldPause, output: GMIOutput): Promise<void> {
+    const before = pause.turn?.usage;
+    const total = output.usage;
+    if (!total || !before) return;
+    const usage = {
+      totalTokens: total.totalTokens - before.totalTokens,
+      promptTokens: total.promptTokens - before.promptTokens,
+      completionTokens: total.completionTokens - before.completionTokens,
+      ...(total.totalCostUSD !== undefined ? { totalCostUSD: total.totalCostUSD - (before.totalCostUSD ?? 0) } : {}),
+      ...(total.cacheReadTokens !== undefined ? { cacheReadTokens: total.cacheReadTokens - (before.cacheReadTokens ?? 0) } : {}),
+      ...(total.cacheCreationTokens !== undefined ? { cacheCreationTokens: total.cacheCreationTokens - (before.cacheCreationTokens ?? 0) } : {}),
+    };
+    if (!usage.totalTokens && !usage.totalCostUSD && !usage.cacheReadTokens && !usage.cacheCreationTokens) return;
+    recordAgentOSUsageMetrics({ usage, status: output.error ? 'error' : 'ok', personaId: pause.personaId });
+    if (!pause.spend || !this.dependencies.spendMeter) return;
+    try {
+      await this.dependencies.spendMeter.settle({
+        ...pause.spend, outcome: 'consumed', usage, continuationTotal: total,
+      });
+    } catch (settleError) {
+      console.warn('The spend meter could not record continuation usage.', settleError);
+    }
+  }
+
+  /** Reacquire the persona if its GMI retired while the host ran the tool. */
+  private async gmiForContinuation(streamContext: ActiveStreamContext, pause: HeldPause): Promise<IGMI> {
     const { conversationId } = streamContext;
     let gmi = streamContext.gmi;
     if (isShutDown(gmi)) {
-      if (storedHistoryOf(streamContext.conversationContext).length === 0) {
+      if (!pause.turn && storedHistoryOf(streamContext.conversationContext).length === 0) {
         const message =
-          `The GMI the turn of conversation '${conversationId}' paused on was shut down, and the conversation holds no ` +
+          'The GMI shut down and the conversation holds no ' +
           'history of the paused turn to continue it on another GMI, so the results do not continue it.';
         console.warn('AgentOSOrchestrator: refused results of a paused turn: its GMI was shut down and its conversation holds no history.');
         throw new GMIError(message, GMIErrorCode.INVALID_STATE, { conversationId, gmiInstanceId: gmi.getGMIId() });
@@ -1046,116 +862,65 @@ export class ExternalToolResultHandler {
         // the manager waits for a GMI it deactivates before it gives the session another; one shut down without it
         // continues nothing either
         const message =
-          `The session's GMI for persona '${streamContext.personaId}' is shut down too, so the results do not ` +
-          `continue the paused turn of conversation '${conversationId}'.`;
-        console.warn("AgentOSOrchestrator: refused results of a paused turn: the session's GMI is shut down too.");
+          'The replacement GMI has shut down and cannot continue the turn.';
+        console.warn(`AgentOSOrchestrator: ${message}`);
         throw new GMIError(message, GMIErrorCode.INVALID_STATE, { conversationId, gmiInstanceId: gmi.getGMIId() });
       }
       streamContext.gmi = gmi;
-      this.setPausedTurnOn(gmi, streamContext);
-    } else {
-      const owner = this.gmiHistoryOwners.get(gmi);
-      if (owner !== undefined && owner !== conversationId) {
-        this.setPausedTurnOn(gmi, streamContext);
-      }
     }
-    this.noteTurnOnGmi(gmi, conversationId);
+    if (!pause.turn) {
+      // Legacy snapshots have only the stored conversation.
+      let history = storedHistoryOf(streamContext.conversationContext) as ConversationMessage[];
+      const rounds = streamContext.preparedInput?.metadata?.runtimeRounds;
+      if (history.length && rounds?.length) history = [...history.slice(0, -1), ...rounds, history[history.length - 1]];
+      if (history.length) gmi.hydrateConversationHistory?.(history);
+      gmi.hydrateTurnContext?.({
+        sessionId: streamContext.sessionId, conversationId, organizationId: streamContext.organizationId,
+        ...(streamContext.ragSources ? { ragSources: streamContext.ragSources } : {}),
+      });
+    }
     return gmi;
   }
 
-  /**
-   * Gives `gmi` the paused turn of `streamContext`'s stream before the results reach it: the GMI's own history of the
-   * paused turn when the stream kept it at the pause ({@link pausedTurnHistoryOf}), which holds the calls the GMI ran
-   * itself in the turn, and otherwise the conversation's history, as a turn's prompt reads it, when the conversation
-   * holds one (a conversation the runtime does not record holds none, and the GMI's own history goes on, with a
-   * warning when it holds a turn of another conversation); then the stream's session, conversation and organization,
-   * and the sources its turn retrieved. A GMI that ran a turn of another conversation keeps neither that turn's
-   * organization nor its sources: a stream with no organization clears the GMI's, and a stream with no sources of its
-   * turn, such as a resume in a process that does not hold the paused stream, clears the GMI's sources. A GMI that ran
-   * no turn here keeps what the stream does not set.
-   */
-  private setPausedTurnOn(gmi: IGMI, streamContext: ActiveStreamContext): void {
-    const { conversationId } = streamContext;
-    const owner = this.gmiHistoryOwners.get(gmi);
-    const servedAnother = owner !== undefined && owner !== conversationId;
-    // the GMI's own history of the paused turn when the stream holds it, which keeps the calls the GMI ran itself in
-    // the turn; the conversation's stored history otherwise
-    const history =
-      this.enableConversationalPersistence && streamContext.pausedTurnHistory
-        ? streamContext.pausedTurnHistory
-        : storedHistoryOf(streamContext.conversationContext);
-    if (gmi.hydrateConversationHistory && history.length > 0) {
-      gmi.hydrateConversationHistory(history as any);
-      this.gmiHistoryOwners.set(gmi, conversationId);
-    } else if (servedAnother) {
-      // with conversational persistence off the GMI's own history is the only record of the session's conversations,
-      // and setting another one would erase the other conversation's: the continuation reads it, as every turn of the
-      // session does
-      console.warn(
-        `AgentOSOrchestrator: GMI ${gmi.getGMIId()} continues the paused turn of a conversation on ` +
-          'its own history, which also holds a turn of another conversation of the session: ' +
-          (history.length === 0 ? 'the conversation holds no history to set in its place.' : 'the GMI takes no history.'),
-      );
-    }
-    if (gmi.hydrateTurnContext) {
-      const sources = streamContext.ragSources;
-      gmi.hydrateTurnContext({
-        sessionId: streamContext.sessionId,
-        conversationId,
-        organizationId: streamContext.organizationId ?? (servedAnother ? '' : undefined),
-        ...(servedAnother || (owner !== conversationId && sources !== undefined) ? { ragSources: sources ?? [] } : {}),
-      });
-    }
+  private async prepareContinuation(
+    streamId: string, stream: ActiveStreamContext, pause: HeldPause, signal?: AbortSignal,
+  ): Promise<GMITurnInput | undefined> {
+    const turn = pause.turn;
+    if (!turn) return undefined;
+    const previous = stream.preparedInput?.metadata;
+    const options = stream.processingOptions ?? turn.options;
+    const input: GMITurnInput = {
+      interactionId: turn.interactionId, sessionId: stream.sessionId, userId: stream.userId,
+      type: turn.inputType, content: turn.messages[0].content ?? '',
+      userContextOverride: turn.userContextOverride, taskContextOverride: turn.taskContextOverride,
+      metadata: {
+        conversationId: stream.conversationId, organizationId: stream.organizationId,
+        pausedTurn: turn, turnTime: turn.turnTime, inputMessageId: turn.inputMessageId,
+        mode: turn.mode, skillPromptContext: turn.skillPromptContext,
+        capabilityDiscovery: turn.capabilityDiscovery, executionPolicy: turn.executionPolicy,
+        options: { ...options, abortSignal: signal },
+        ...(previous ? {
+          prepared: previous.prepared, conversationHistoryForPrompt: previous.conversationHistoryForPrompt,
+          longTermMemoryPolicy: previous.longTermMemoryPolicy,
+          rollingSummary: previous.rollingSummary, promptProfile: previous.promptProfile,
+          longTermMemoryContext: previous.longTermMemoryContext, recalled: previous.recalled,
+        } : {}),
+      },
+    };
+    if (!previous) await this.pipeline().preparePrompt(streamId, stream, input, undefined, signal);
+    stream.preparedInput = input;
+    return input;
   }
 
-  /**
-   * What the GMI of `streamContext` holds of the turn that stops for `pauseCalls`, with the pause's calls
-   * ({@link withPauseCalls}), kept with the stream while the runtime records the conversation, for a continuation on a
-   * GMI that no longer holds the turn. While the GMI's history holds the stream's conversation alone it is that whole
-   * history (`getConversationHistory()`). When the history also holds a turn of another conversation of the session,
-   * it is the conversation's stored history before the paused turn followed by the turn's own messages as the GMI holds
-   * them (`getLastTurnHistory()`), while the conversation's last message is the input those messages start with, as the
-   * turn pipeline records it. Undefined otherwise, and for a GMI that does not give that history; a continuation then
-   * starts from the conversation's stored history.
-   */
-  private pausedTurnHistoryOf(
-    streamContext: ActiveStreamContext,
-    pauseCalls: ToolCallRequest[],
-  ): ConversationMessage[] | undefined {
-    const { gmi, conversationId } = streamContext;
-    const owner = this.gmiHistoryOwners.get(gmi);
-    if (!this.enableConversationalPersistence || owner === undefined) {
-      return undefined;
-    }
+  /** Messages and metadata move together, including when the store refuses the write. */
+  private async saveChange(context: ConversationContext, change: () => void): Promise<void> {
+    const undo = context.checkpoint?.();
     try {
-      if (owner === conversationId) {
-        return typeof gmi.getConversationHistory === 'function'
-          ? withPauseCalls(gmi.getConversationHistory(), pauseCalls)
-          : undefined;
-      }
-      if (typeof gmi.getLastTurnHistory !== 'function') {
-        return undefined;
-      }
-      // the GMI's history holds a turn of another conversation too: the paused turn's own messages, after what the
-      // conversation held before the turn
-      const turnMessages = gmi.getLastTurnHistory();
-      const stored = storedHistoryOf(streamContext.conversationContext);
-      if (!recordsTurnInput(stored[stored.length - 1], turnMessages[0])) {
-        console.warn(
-          `AgentOSOrchestrator: a conversation does not end with the input of the turn that ` +
-            `paused on GMI ${gmi.getGMIId()}, whose history also holds a turn of another conversation, so a ` +
-            "continuation that sets the paused turn on a GMI starts from the conversation's stored history.",
-        );
-        return undefined;
-      }
-      return withPauseCalls([...stored.slice(0, -1), ...turnMessages], pauseCalls);
-    } catch (error: any) {
-      console.warn(
-        `AgentOSOrchestrator: GMI ${gmi.getGMIId()} gave no history for the pause of a conversation, ` +
-          "so a continuation that sets the paused turn on a GMI starts from the conversation's stored history.",
-        error,
-      );
-      return undefined;
+      change();
+      if (this.enableConversationalPersistence) await this.dependencies.conversationManager.saveConversation(context);
+    } catch (error) {
+      undo?.();
+      throw error;
     }
   }
 
@@ -1163,63 +928,58 @@ export class ExternalToolResultHandler {
   // Resume from persisted state
   // ---------------------------------------------------------------------------
 
-  /**
-   * Takes the pause `pendingRequest` names for one resume, before the resume
-   * makes a stream or acquires the session's GMI, so a refused resume changes
-   * nothing: acquiring the GMI records the resume's model and provider on the
-   * conversation and can replace the session's GMI. The pause is taken when the
-   * conversation holds it (saved by the same stream, for the same calls), no
-   * output guardrail blocked that stream, and no other resume holds it. The
-   * check and the take happen together, so of two resumes of one pause in this
-   * handler one takes it.
-   *
-   * @param pendingRequest - The snapshot the host resumes.
-   * @param toolResults - The results the resume passes: each must answer a call of the pause, as on the pause's stream.
-   * @param onContinuationTaken - Lets the caller claim the conversation before the resume claims its pause.
-   * @returns The release, called when the resume ends.
-   * @throws {GMIError} `INVALID_STATE` when the pause is not taken: answered on
-   *   its stream, dropped after an output guardrail blocked its stream (or being
-   *   dropped), replaced by a newer pause, or held by another resume; or when a
-   *   result answers a call the pause does not hold.
-   */
+  /** Reserve this pause before calling the host. Only the stored request supplies the calls and arguments. */
   async claimPendingExternalToolRequest(
-    pendingRequest: AgentOSPendingExternalToolRequest,
-    toolResults?: readonly AgentOSToolResultInput[],
+    given: AgentOSPendingExternalToolRequest | StreamId,
+    results: AgentOSToolResultInput[] | RunPendingCalls,
+    options: AgentOSResumeExternalToolRequestOptions,
     onContinuationTaken?: (conversationId: string) => void,
-  ): Promise<() => void> {
-    const conversation = await this.dependencies.conversationManager.getConversation(pendingRequest.conversationId);
-    const heldRequest = conversation?.getMetadata(AGENTOS_PENDING_EXTERNAL_TOOL_REQUEST_METADATA_KEY) as
-      | AgentOSPendingExternalToolRequest
-      | undefined;
-    const pauseKey = pauseKeyOf(pendingRequest);
+    releaseHostClaim?: () => void,
+  ) {
+    const conversation = typeof given === 'string'
+      ? this.activeStreamContexts.get(given)?.conversationContext
+      : await this.dependencies.conversationManager.getConversation(given.conversationId);
+    const heldRequest = openPauseOf(conversation);
+    const pendingRequest = typeof given === 'string' ? heldRequest : given;
+    if (!pendingRequest || (typeof given === 'string' && pendingRequest.streamId !== given)) {
+      throw new GMIError(staleResumeMessage, GMIErrorCode.INVALID_STATE);
+    }
+    const key = pauseKeyOf(pendingRequest);
+    releaseHostClaim?.();
     if (
       !isHeldPendingRequest(heldRequest, pendingRequest) ||
       this.isBlockedStream(pendingRequest.streamId) ||
-      this.resumingPauses.has(pauseKey)
+      this.resumingPauses.has(key)
     ) {
-      const message = staleResumeMessage(pendingRequest);
-      console.warn(STALE_RESUME_LINE);
+      const message = staleResumeMessage;
+      console.warn(`AgentOSOrchestrator: ${message}`);
       throw new GMIError(message, GMIErrorCode.INVALID_STATE, staleResumeDetails(pendingRequest));
     }
-    if (toolResults !== undefined && !answersCallsOf(pendingRequest, toolResults)) {
-      const message =
-        `The pending tool request of stream '${pendingRequest.streamId}' does not hold every call these tool results ` +
-        'answer, so it is not resumed with them.';
-      console.warn(`AgentOSOrchestrator: ${message}`);
-      throw new GMIError(message, GMIErrorCode.INVALID_STATE, {
-        ...staleResumeDetails(pendingRequest),
-        resultToolCallIds: toolResults.map((tr) => tr.toolCallId),
-      });
-    }
-    onContinuationTaken?.(pendingRequest.conversationId);
-    this.resumingPauses.add(pauseKey);
-    let released = false;
-    return () => {
-      if (!released) {
-        released = true;
-        this.resumingPauses.delete(pauseKey);
+    const validate = (answers: AgentOSToolResultInput[]) => {
+      if (!answersCallsOf(heldRequest, answers)) {
+        throw new GMIError('Each result must answer a different pending call by id and name.',
+          GMIErrorCode.INVALID_STATE, staleResumeDetails(pendingRequest));
       }
+      return answers;
     };
+    if (typeof results !== 'function') validate(results);
+    else if (typeof given !== 'string') {
+      this.resolveOrganizationContext(options.organizationId ?? conversation?.getMetadata(ORGANIZATION_ID_METADATA_KEY));
+    }
+    onContinuationTaken?.(heldRequest.conversationId);
+    this.resumingPauses.add(key);
+    let released = false;
+    const release = () => {
+      if (!released) this.resumingPauses.delete(key);
+      released = true;
+    };
+    try {
+      const toolResults = typeof results === 'function' ? validate(await results(requestOf(heldRequest))) : results;
+      return { request: heldRequest, toolResults, release };
+    } catch (error) {
+      release();
+      throw error;
+    }
   }
 
   /**
@@ -1254,17 +1014,8 @@ export class ExternalToolResultHandler {
   }
 
   /**
-   * Resumes an external tool request from persisted conversation metadata,
-   * once the caller has taken its pause with
-   * {@link claimPendingExternalToolRequest}. The pause is checked again once
-   * the session's GMI is acquired: when it was answered on its own stream or an
-   * output guardrail blocked that stream meanwhile, the stream ends with one
-   * error chunk (`SYS_INVALID_STATE`) before the GMI's history is replaced or
-   * the results reach the GMI. In the same step the stream's context is made,
-   * which throws for an organization the runtime refuses, the GMI's history is
-   * set from the conversation, and the pause is taken from the conversation;
-   * then the stream the pause was saved on ends and the results continue the
-   * GMI on the new stream. A refused organization leaves the pause as it was.
+   * Check the claimed request again after acquiring the GMI. A refused organization
+   * leaves the pause open. The continuation saves the answers before giving them to the GMI.
    *
    * @param agentOSStreamId - Fresh stream ID allocated by the orchestrator.
    * @param pendingRequest - The persisted pending request snapshot.
@@ -1299,8 +1050,8 @@ export class ExternalToolResultHandler {
         pendingRequest.sessionId,
         pendingRequest.personaId,
         pendingRequest.conversationId,
-        options.preferredModelId,
-        options.preferredProviderId,
+        options.preferredModelId ?? (options.preferredProviderId ? undefined : pendingRequest.preferredModelId),
+        options.preferredProviderId ?? (options.preferredModelId ? undefined : pendingRequest.preferredProviderId),
         options.userApiKeys,
       );
     });
@@ -1308,15 +1059,11 @@ export class ExternalToolResultHandler {
     const gmi = gmiResult.gmi;
     const conversationContext = gmiResult.conversationContext;
 
-    // the pause can be answered on its own stream, or its stream blocked, while the GMI is acquired; it is checked
-    // again before the GMI's history is replaced, since a stale snapshot can arrive while the conversation's next
-    // turn runs on the same GMI
-    const heldRequest = conversationContext.getMetadata(AGENTOS_PENDING_EXTERNAL_TOOL_REQUEST_METADATA_KEY) as
-      | AgentOSPendingExternalToolRequest
-      | undefined;
+    // The conversation may have moved on while the GMI was being acquired.
+    const heldRequest = openPauseOf(conversationContext);
     if (!isHeldPendingRequest(heldRequest, pendingRequest) || this.isBlockedStream(pendingRequest.streamId)) {
-      const message = staleResumeMessage(pendingRequest);
-      console.warn(STALE_RESUME_LINE);
+      const message = staleResumeMessage;
+      console.warn(`AgentOSOrchestrator: ${message}`);
       await this.chunks.pushError(
         agentOSStreamId,
         pendingRequest.personaId,
@@ -1332,15 +1079,13 @@ export class ExternalToolResultHandler {
     // before the take, so a refused resume leaves the pause as it was
     const streamContext = this.openResumedStream(
       agentOSStreamId,
-      pendingRequest,
+      heldRequest,
       options,
       gmi,
       conversationContext,
       toolCallGate,
       emitGuardrailMemory || Boolean(premiseCoordinator),
     );
-    // Remove the claimed pause before closing the old stream, which can wait on its clients.
-    conversationContext.setMetadata(AGENTOS_PENDING_EXTERNAL_TOOL_REQUEST_METADATA_KEY, undefined);
     // the pause goes on on this stream, so the stream that stopped for it ends and no result on it continues it again
     await this.endPausedStream(
       pendingRequest.streamId,
@@ -1355,7 +1100,7 @@ export class ExternalToolResultHandler {
       streamContext.personaId,
       false,
       {
-        message: `Resuming external tool request for conversation ${conversationContext.sessionId}...`,
+        message: 'Resuming the turn with the tool results.',
         progressPercentage: 10,
       },
     );
@@ -1363,24 +1108,11 @@ export class ExternalToolResultHandler {
     await this.continueWithToolResults(
       agentOSStreamId,
       streamContext,
-      heldRequest!,
+      heldRequest,
       toolResults,
       toolCallGate,
       premiseCoordinator,
     );
-  }
-
-  /** Puts `takenPause` back as the conversation's pending request, unless the conversation holds another one. */
-  private restoreTakenPause(
-    conversationContext: ConversationContext | undefined,
-    takenPause: AgentOSPendingExternalToolRequest,
-  ): void {
-    if (!conversationContext) {
-      return;
-    }
-    if (conversationContext.getMetadata(AGENTOS_PENDING_EXTERNAL_TOOL_REQUEST_METADATA_KEY) === undefined) {
-      conversationContext.setMetadata(AGENTOS_PENDING_EXTERNAL_TOOL_REQUEST_METADATA_KEY, takenPause);
-    }
   }
 
   /**
@@ -1399,21 +1131,20 @@ export class ExternalToolResultHandler {
     conversationContext: ConversationContext | undefined,
     personaId: string | undefined,
   ): Promise<void> {
-    const pause = conversationContext?.getMetadata(AGENTOS_PENDING_EXTERNAL_TOOL_REQUEST_METADATA_KEY) as
-      | AgentOSPendingExternalToolRequest
-      | undefined;
+    const pause = openPauseOf(conversationContext, true);
     if (!conversationContext || !pause || pause.streamId !== agentOSStreamId) {
       return;
     }
     if (this.enableConversationalPersistence) {
+      this.materializeHeldMessage(conversationContext, pause);
       answerAsNotRun(
         conversationContext,
-        unansweredPauseCalls(conversationContext, pause),
+        pause.toolCalls,
         personaId,
         (call) => `The runtime failed before it asked the host to run '${call.name}', so the call has no result.`,
       );
     }
-    conversationContext.setMetadata(AGENTOS_PENDING_EXTERNAL_TOOL_REQUEST_METADATA_KEY, undefined);
+    setPause(conversationContext, undefined);
     if (this.enableConversationalPersistence) {
       try {
         await withAgentOSSpan('agentos.conversation.save', async (span) => {
@@ -1421,11 +1152,8 @@ export class ExternalToolResultHandler {
           span?.setAttribute('agentos.stream_id', agentOSStreamId);
           await this.dependencies.conversationManager.saveConversation(conversationContext);
         });
-      } catch (persistError: unknown) {
-        console.warn(
-          `AgentOSOrchestrator: Failed to persist the end of the pause stream ${agentOSStreamId} saved before it failed.`,
-          persistError,
-        );
+      } catch (persistError) {
+        console.warn('The end of the failed turn could not be saved.', persistError);
       }
     }
   }
@@ -1438,23 +1166,15 @@ export class ExternalToolResultHandler {
     this.activeStreamContexts.delete(pausedStreamId);
     try {
       await this.dependencies.streamingManager.closeStream(pausedStreamId, reason);
-    } catch (closeError: unknown) {
-      console.warn(`AgentOSOrchestrator: Could not close stream ${pausedStreamId} after its pause moved on.`, closeError);
+    } catch (closeError) {
+      console.warn('The previous stream could not be closed.', closeError);
     }
   }
 
-  /**
-   * Opens the stream a resume continues a pause on: its context, with the organization the runtime resolves for the
-   * resume and the tool-call gate and the host's note the resume was given; while this process holds the paused
-   * stream, also the sources the paused turn retrieved, the GMI's own history of the turn and, for a resume given no
-   * gate or no note, the gate the paused turn ran with or its note; and the GMI's history and turn context set from
-   * them, from the conversation and from the new stream ({@link setPausedTurnOn}).
-   *
-   * @throws {GMIError} When the runtime refuses the resume's organization.
-   */
+  /** Apply new runtime options over the saved settings and reuse live preparation when available. */
   private openResumedStream(
     agentOSStreamId: StreamId,
-    pendingRequest: AgentOSPendingExternalToolRequest,
+    pendingRequest: HeldPause,
     options: AgentOSResumeExternalToolRequestOptions,
     gmi: IGMI,
     conversationContext: ConversationContext,
@@ -1473,7 +1193,8 @@ export class ExternalToolResultHandler {
         ? hostApplicationNote(options.applicationNote)
         : this.activeStreamContexts.get(pendingRequest.streamId)?.applicationNote;
 
-    const pausedOptions = this.activeStreamContexts.get(pendingRequest.streamId)?.processingOptions;
+    const live = this.activeStreamContexts.get(pendingRequest.streamId);
+    const pausedOptions = live?.processingOptions;
     const streamContext: ActiveStreamContext = {
       gmi,
       userId: pendingRequest.userId,
@@ -1483,32 +1204,27 @@ export class ExternalToolResultHandler {
       organizationId: resolvedOrganizationId,
       conversationContext,
       userApiKeys: options.userApiKeys,
+      structured: pendingRequest.structured,
       processingOptions: {
-        preferredModelId: options.preferredModelId,
-        preferredProviderId: options.preferredProviderId,
-        ...(pausedOptions?.structuredReply !== undefined
-          ? { structuredReply: pausedOptions.structuredReply }
-          : pendingRequest.structured
-            ? { structuredReply: true }
-            : {}),
-        ...(pausedOptions && 'responseFormat' in pausedOptions
-          ? { responseFormat: pausedOptions.responseFormat }
+        ...savedTurnOptions(pendingRequest),
+        ...pausedOptions,
+        // An explicit model selection replaces the pair, even when the resume names just one of them.
+        ...(options.preferredModelId || options.preferredProviderId
+          ? { preferredModelId: options.preferredModelId, preferredProviderId: options.preferredProviderId }
           : {}),
-        ...(pausedOptions?.customModelParams !== undefined
-          ? { customModelParams: pausedOptions.customModelParams }
-          : {}),
+        ...(options.structuredReply ? { structuredReply: options.structuredReply } : {}),
       },
       ...(emitGuardrailMemory ? { emitGuardrailMemory: true } : {}),
-      // the pause stores the calls and never the documents its turn retrieved, nor the GMI's own tool rounds; the
-      // stream that saved it keeps them
-      ragSources: this.activeStreamContexts.get(pendingRequest.streamId)?.ragSources,
-      pausedTurnHistory: this.activeStreamContexts.get(pendingRequest.streamId)?.pausedTurnHistory,
+      preparedInput: live?.organizationId === resolvedOrganizationId ? live?.preparedInput : undefined,
+      retrievalFeedback: live?.organizationId === resolvedOrganizationId ? live?.retrievalFeedback : undefined,
+      spend: pendingRequest.spend,
+      ragSources: live?.ragSources,
+      streamedMemoryRecall: live?.streamedMemoryRecall,
       toolCallGate: toolCallGate ?? this.activeStreamContexts.get(pendingRequest.streamId)?.toolCallGate,
       ...(applicationNote ? { applicationNote } : {}),
     };
     this.activeStreamContexts.set(agentOSStreamId, streamContext);
 
-    this.setPausedTurnOn(gmi, streamContext);
     return streamContext;
   }
 
@@ -1543,7 +1259,7 @@ export class ExternalToolResultHandler {
     } catch {
       personaDefaults = undefined;
     }
-    const isStructured = isTurnOrPersonaStructured(streamContext.processingOptions, personaDefaults);
+    const isStructured = streamContext.structured || isTurnOrPersonaStructured(streamContext.processingOptions, personaDefaults);
     return {
       streamId: agentOSStreamId,
       sessionId: streamContext.sessionId,
@@ -1554,63 +1270,108 @@ export class ExternalToolResultHandler {
       toolCalls,
       rationale,
       requestedAt: new Date().toISOString(),
+      ...savedTurnOptions(streamContext.processingOptions),
       ...(isStructured ? { structured: true } : {}),
     };
   }
 
-  /**
-   * Persists a pending external tool request into conversation metadata so it
-   * can survive process restarts.
-   *
-   * @param agentOSStreamId - Current stream ID.
-   * @param streamContext - Active stream context.
-   * @param gmiInstanceId - GMI instance identifier.
-   * @param toolCalls - Tool calls that require external execution.
-   * @param rationale - Optional rationale text from the agent.
-   * @returns The persisted pending request object.
-   */
+  /** Write the call message and its recovery record in the same save. */
   async persistPendingExternalToolRequest(
-    agentOSStreamId: string,
-    streamContext: ActiveStreamContext,
+    streamId: string,
+    stream: ActiveStreamContext,
     gmiInstanceId: string,
     toolCalls: ToolCallRequest[],
-    rationale?: string,
-  ): Promise<AgentOSPendingExternalToolRequest> {
-    const { conversationContext, personaId } = streamContext;
-    const pendingRequest = this.buildPendingExternalToolRequest(
-      agentOSStreamId,
-      streamContext,
-      gmiInstanceId,
-      toolCalls,
-      rationale,
-    );
-    // what the GMI holds of the paused turn and the store does not, for a continuation on a GMI that no longer holds it
-    streamContext.pausedTurnHistory = this.pausedTurnHistoryOf(streamContext, toolCalls);
-
-    // recorded only in a conversation the runtime records: its tool results and replies are recorded there too, and
-    // a call recorded alone would reach the next turn's prompt with no result
-    if (toolCalls.length > 0 && this.enableConversationalPersistence) {
-      conversationContext.addMessage({
-        role: MessageRole.ASSISTANT,
-        content: null,
-        tool_calls: toolCalls as any,
-        metadata: { agentPersonaId: personaId, source: 'agentos_output_tool_calls' },
-      });
+    output: GMIOutput,
+    fallback: string,
+  ): Promise<HeldPause> {
+    const { conversationContext: context } = stream;
+    const guarded = stream.emitGuardrailMemory === true;
+    const rationale = guarded ? 'The turn is waiting for a tool result.' : output.responseText || fallback;
+    const pending: HeldPause = this.buildPendingExternalToolRequest(streamId, stream, gmiInstanceId, toolCalls, rationale);
+    if (stream.spend) pending.spend = stream.spend;
+    if (output.pausedTurn) {
+      pending.turn = output.pausedTurn;
+      if (guarded) {
+        // Only the guarded stream can supply the text of this part of the turn.
+        stream.preparedInput?.metadata?.prepared?.setReleasedText?.(null);
+        const start = stream.preparedInput?.metadata?.pausedTurn?.messages.length ?? 0;
+        pending.turn = {
+          ...pending.turn,
+          messages: pending.turn.messages.map((message, index) =>
+            index >= start && message.role === 'assistant' ? { ...message, content: null } : message),
+        };
+      }
     }
-    conversationContext.setMetadata(
-      AGENTOS_PENDING_EXTERNAL_TOOL_REQUEST_METADATA_KEY,
-      pendingRequest,
-    );
+    if (guarded) pending.awaitingClearance = true;
+    // The caller gets a separate snapshot. Changes to it cannot change the checked arguments.
+    const saved: HeldPause = JSON.parse(JSON.stringify(pending));
+    const release = this.holdBlockedStream(streamId);
+    await this.saveChange(context, () => {
+      if (this.enableConversationalPersistence) {
+        if (guarded && this.dependencies.conversationManager.appendOnlyPersistence) {
+          // The store cannot edit a message. Append the visible round only once its text is known.
+          const message = context.addMessage({ role: MessageRole.THOUGHT, content: '', metadata: { [requestKey]: requestOf(saved) } });
+          setPause(context, saved, true, message.id);
+        } else {
+          this.addPauseMessage(context, saved, guarded ? null : output.responseText || null);
+        }
+      }
+      setPause(context, saved, this.enableConversationalPersistence);
+    }).finally(release);
+    return saved;
+  }
 
-    if (this.enableConversationalPersistence) {
-      await withAgentOSSpan('agentos.conversation.save', async (span) => {
-        span?.setAttribute('agentos.stage', 'pending_external_tool_request');
-        span?.setAttribute('agentos.stream_id', agentOSStreamId);
-        await this.dependencies.conversationManager.saveConversation(conversationContext);
-      });
+  private addPauseMessage(context: ConversationContext, pause: HeldPause, text: string | null): void {
+    const appendOnly = this.dependencies.conversationManager.appendOnlyPersistence;
+    const message = context.addMessage({
+      role: MessageRole.ASSISTANT, content: text, tool_calls: pause.toolCalls,
+      metadata: {
+        agentPersonaId: pause.personaId, source: 'agentos_output_tool_calls',
+        // An append-only store writes no row after the first, so there the message keeps the pause.
+        ...(appendOnly ? { [requestKey]: requestOf(pause) } : {}),
+      },
+    });
+    if (appendOnly) setPause(context, pause, true, message.id);
+  }
+
+  /** An append-only store records the verdict by appending the assistant message. */
+  private materializeHeldMessage(context: ConversationContext, pause: HeldPause): void {
+    if (this.enableConversationalPersistence && this.dependencies.conversationManager.appendOnlyPersistence &&
+        context.getLastMessage()?.role === MessageRole.THOUGHT) this.addPauseMessage(context, pause, null);
+  }
+
+  /** The guard wrapper has released the request and the text the host actually read. */
+  async clearForHost(streamId: string, text: string): Promise<void> {
+    const stream = this.activeStreamContexts.get(streamId);
+    const context = stream?.conversationContext;
+    const held = openPauseOf(context, true);
+    if (!context || !held || held.streamId !== streamId || this.isBlockedStream(streamId)) {
+      throw new GMIError(staleResumeMessage, GMIErrorCode.INVALID_STATE);
     }
-
-    return pendingRequest;
+    if (!held.awaitingClearance) return;
+    const cleared = structuredClone(held);
+    delete cleared.awaitingClearance;
+    const setReleasedText = stream?.preparedInput?.metadata?.prepared?.setReleasedText;
+    if (cleared.turn && setReleasedText) setReleasedText(text || null, cleared.turn.messages);
+    else {
+      const assistant = cleared.turn?.messages.slice().reverse().find(message => message.role === 'assistant');
+      if (assistant) assistant.content = text || null;
+    }
+    const release = this.holdBlockedStream(streamId);
+    try {
+      await this.saveChange(context, () => {
+        if (this.enableConversationalPersistence) {
+          const last = context.getLastMessage();
+          if (last?.role === MessageRole.THOUGHT) this.addPauseMessage(context, cleared, text || null);
+          // A short history can have dropped the message already.
+          else if (last?.tool_calls?.some(call => call.id === cleared.toolCalls[0]?.id)) context.replaceMessageContent(last.id, text || null);
+        }
+        setPause(context, cleared, this.enableConversationalPersistence);
+      });
+      setReleasedText?.(text || null);
+    } finally {
+      release();
+    }
   }
 
   /**
@@ -1641,9 +1402,7 @@ export class ExternalToolResultHandler {
     refusal: GMIToolCallRefusal,
   ): Promise<boolean> {
     const { conversationContext, personaId } = streamContext;
-    const pending = conversationContext.getMetadata(AGENTOS_PENDING_EXTERNAL_TOOL_REQUEST_METADATA_KEY) as
-      | AgentOSPendingExternalToolRequest
-      | undefined;
+    const pending = openPauseOf(conversationContext, true);
     if (
       !pending ||
       pending.streamId !== agentOSStreamId ||
@@ -1654,13 +1413,14 @@ export class ExternalToolResultHandler {
       return false;
     }
 
+    this.materializeHeldMessage(conversationContext, pending);
     // a conversation the runtime does not record holds no message of the pause to answer
     for (const call of this.enableConversationalPersistence ? pending.toolCalls : []) {
       const refused = refusedToolCallResult(call, refusal);
       conversationContext.addMessage({
         role: MessageRole.TOOL,
         // worded as the GMI words a refused result in its own history
-        content: `Error from tool '${call.name}': ${JSON.stringify(refused.errorDetails)}`,
+        content: toolResultContent(refused),
         tool_call_id: call.id,
         name: call.name,
         metadata: {
@@ -1670,7 +1430,7 @@ export class ExternalToolResultHandler {
         },
       });
     }
-    conversationContext.setMetadata(AGENTOS_PENDING_EXTERNAL_TOOL_REQUEST_METADATA_KEY, undefined);
+    setPause(conversationContext, undefined);
     // the stream goes before the save, so a store that refuses the save cannot leave the calls open on it
     this.activeStreamContexts.delete(agentOSStreamId);
 
@@ -1712,24 +1472,23 @@ export class ExternalToolResultHandler {
     conversationContext: ConversationContext | undefined,
     newStreamId: string,
   ): Promise<boolean> {
-    const pending = conversationContext?.getMetadata(AGENTOS_PENDING_EXTERNAL_TOOL_REQUEST_METADATA_KEY) as
-      | AgentOSPendingExternalToolRequest
-      | undefined;
+    const pending = openPauseOf(conversationContext, true);
     if (!conversationContext || !pending || pending.streamId === newStreamId) {
       return false;
     }
 
     if (this.enableConversationalPersistence) {
+      this.materializeHeldMessage(conversationContext, pending);
       answerAsNotRun(
         conversationContext,
-        unansweredPauseCalls(conversationContext, pending),
+        pending.toolCalls,
         pending.personaId,
         (call) =>
           `A new turn started on the conversation before the host passed back the result of '${call.name}', so the ` +
           'call has none.',
       );
     }
-    conversationContext.setMetadata(AGENTOS_PENDING_EXTERNAL_TOOL_REQUEST_METADATA_KEY, undefined);
+    setPause(conversationContext, undefined);
     await this.endPausedStream(
       pending.streamId,
       newStreamId,
@@ -1743,11 +1502,8 @@ export class ExternalToolResultHandler {
           span?.setAttribute('agentos.stream_id', newStreamId);
           await this.dependencies.conversationManager.saveConversation(conversationContext);
         });
-      } catch (persistError: unknown) {
-        console.warn(
-          `AgentOSOrchestrator: Failed to persist the end of the pause of stream ${pending.streamId} for the new turn on stream ${newStreamId}.`,
-          persistError,
-        );
+      } catch (persistError) {
+        console.warn('The end of the abandoned pause could not be saved.', persistError);
       }
     }
     return true;
@@ -1766,14 +1522,11 @@ export class ExternalToolResultHandler {
     if (!conversationContext) {
       return;
     }
-    if (
-      conversationContext.getMetadata(AGENTOS_PENDING_EXTERNAL_TOOL_REQUEST_METADATA_KEY) ===
-      undefined
-    ) {
+    if (!openPauseOf(conversationContext, true)) {
       return;
     }
 
-    conversationContext.setMetadata(AGENTOS_PENDING_EXTERNAL_TOOL_REQUEST_METADATA_KEY, undefined);
+    setPause(conversationContext, undefined);
 
     if (this.enableConversationalPersistence) {
       await withAgentOSSpan('agentos.conversation.save', async (span) => {

@@ -611,7 +611,7 @@ export class ConversationManager {
   private async saveConversationToDB(context: ConversationContext): Promise<void> {
     if (!this.storageAdapter || !this.config.persistenceEnabled) return;
     
-    const contextJSON = context.toJSON() as {
+    const contextJSON = context.toStored() as {
         sessionId: string;
         createdAt: number;
         messages: InternalConversationMessage[];

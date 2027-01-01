@@ -105,7 +105,9 @@ export async function executeLongTermMemoryPhase(
       : Number.POSITIVE_INFINITY;
     const dueToCadence = !prevState || turnsSinceReview >= cadenceTurns;
     const dueToCompaction = forceOnCompaction && input.didCompact;
-    const shouldReview = dueToCadence || dueToCompaction;
+    const shouldReview = input.gmiInput.metadata?.pausedTurn
+      ? input.gmiInput.metadata.pausedTurn.recalled === true
+      : dueToCadence || dueToCompaction;
 
     let reviewReason: string | null;
     if (shouldReview) {

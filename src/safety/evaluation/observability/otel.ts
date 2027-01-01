@@ -418,8 +418,20 @@ export function recordAgentOSTurnMetrics(input: AgentOSTurnMetricInput): void {
     // ignore
   }
 
+  recordAgentOSUsageMetrics(input);
+}
+
+/** Count the model calls since the last pause without counting another turn. @internal */
+export function recordAgentOSUsageMetrics(input: Omit<AgentOSTurnMetricInput, 'durationMs'>): void {
   const usage = input.usage;
   if (!usage) return;
+  const inst = getMetricInstruments();
+  if (!inst) return;
+  const baseAttributes = sanitizeAttributes({
+    status: input.status,
+    persona_id: input.personaId ?? '',
+    task_outcome: input.taskOutcomeStatus ?? '',
+  });
 
   const totalTokens = typeof usage.totalTokens === 'number' ? usage.totalTokens : undefined;
   const promptTokens = typeof usage.promptTokens === 'number' ? usage.promptTokens : undefined;

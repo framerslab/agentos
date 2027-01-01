@@ -1,6 +1,5 @@
 /**
- * @fileoverview The gate a GMI asks before each call of its own tool round, on one stream: the output guardrails'
- * tool-call gate over TOOL_CALL_REQUEST chunks of the calls the runtime runs itself.
+ * @fileoverview The output guardrails judge calls before the runtime or the host runs them.
  * @module backend/agentos/api/runtime/toolCallGate
  */
 
@@ -37,14 +36,9 @@ interface StepVerdicts {
 }
 
 /**
- * The GMI's tool-call gate on one stream. Each call is judged as a TOOL_CALL_REQUEST chunk of a call the runtime runs
- * itself holding that one call, with the sources the turn retrieved (`context.ragSources`). When the GMI names the
- * step's calls (`context.stepCalls`), every call of the step is judged alone, and the calls that pass alone, when two
- * or more do, are judged once more together, as the stream's chunk for the step holds them: a guardrail that rules on
- * calls together sees them before any of them runs, and a block there refuses each of them. The step is judged once,
- * however many of its calls the GMI asks about. A blocking evaluation becomes the refusal, with the guardrail's
- * reason, reason code and id; a judgement that throws refuses the calls it was about, as the GMI refuses a call whose
- * gate throws.
+ * The gate judges each call with the sources the turn retrieved. If two or more pass, the gate
+ * judges them together too. A group is external only when every call runs on the host.
+ * A block or a failed evaluation refuses the calls under review.
  *
  * @param gate - The output guardrails' tool-call gate, or undefined when no guardrail evaluates tool calls.
  * @param streamId - The stream the turn runs on.
@@ -61,7 +55,14 @@ export function gmiToolCallGateFor(
   if (!gate) {
     return undefined;
   }
-  const judge = (toolCalls: readonly ToolCallRequest[], ragSources: GateSources): Promise<GuardrailEvaluationResult | null> => {
+  const judge = (
+    toolCalls: readonly ToolCallRequest[], ragSources: GateSources, hostCalls?: ReadonlySet<ToolCallRequest>,
+  ): Promise<GuardrailEvaluationResult | null> => {
+    const external = toolCalls.every(call => hostCalls?.has(call));
+    const mode = {
+      executionMode: external ? 'external' as const : 'internal' as const,
+      requiresExternalToolResult: external,
+    };
     const chunk: AgentOSToolCallRequestChunk = {
       type: AgentOSResponseChunkType.TOOL_CALL_REQUEST,
       streamId,
@@ -71,20 +72,20 @@ export function gmiToolCallGateFor(
       timestamp: new Date().toISOString(),
       toolCalls: [...toolCalls],
       rationale: 'Agent requires tool execution.',
-      executionMode: 'internal',
-      requiresExternalToolResult: false,
+      ...mode,
       metadata: {
         sessionId: stream.sessionId,
         conversationId: stream.conversationId,
-        executionMode: 'internal',
-        requiresExternalToolResult: false,
+        ...mode,
         ...(stream.organizationId ? { organizationId: stream.organizationId } : {}),
       },
     };
     return gate(chunk, ragSources);
   };
-  const judgeStep = async (stepCalls: readonly ToolCallRequest[], ragSources: GateSources): Promise<StepVerdicts> => {
-    const alone = await Promise.allSettled(stepCalls.map((call) => judge([call], ragSources)));
+  const judgeStep = async (
+    stepCalls: readonly ToolCallRequest[], ragSources: GateSources, hostCalls?: ReadonlySet<ToolCallRequest>,
+  ): Promise<StepVerdicts> => {
+    const alone = await Promise.allSettled(stepCalls.map((call) => judge([call], ragSources, hostCalls)));
     const together = new Set<number>();
     alone.forEach((verdict, position) => {
       if (verdict.status === 'fulfilled' && !verdict.value) together.add(position);
@@ -92,7 +93,7 @@ export function gmiToolCallGateFor(
     if (together.size < 2) {
       return { alone, together: new Set() };
     }
-    const [togetherVerdict] = await Promise.allSettled([judge(stepCalls.filter((_call, position) => together.has(position)), ragSources)]);
+    const [togetherVerdict] = await Promise.allSettled([judge(stepCalls.filter((_call, position) => together.has(position)), ragSources, hostCalls)]);
     return { alone, together, togetherVerdict };
   };
   // the verdicts on each step the GMI asked about, by the step's array of calls, so a step is judged once
@@ -106,7 +107,7 @@ export function gmiToolCallGateFor(
     if (stepCalls && position >= 0) {
       let verdicts = steps.get(stepCalls);
       if (!verdicts) {
-        verdicts = judgeStep(stepCalls, ragSources);
+        verdicts = judgeStep(stepCalls, ragSources, context?.hostCalls);
         steps.set(stepCalls, verdicts);
       }
       const step = await verdicts;
@@ -118,7 +119,7 @@ export function gmiToolCallGateFor(
         evaluation = step.togetherVerdict.value;
       }
     } else {
-      evaluation = await judge([call], ragSources);
+      evaluation = await judge([call], ragSources, context?.hostCalls);
     }
     if (!evaluation) {
       return null;

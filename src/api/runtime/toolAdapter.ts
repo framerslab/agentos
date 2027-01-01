@@ -6,6 +6,7 @@
  * This module is used internally by {@link generateText} and {@link streamText} to
  * normalise the `tools` option before handing them to a provider.
  */
+import { isDeepStrictEqual } from 'node:util';
 import { toJSONSchema, type $ZodType } from 'zod/v4/core';
 import { setOwn } from '../../core/utils/propertyPath.js';
 import type {
@@ -22,7 +23,14 @@ import type { ExternalToolRegistry } from './externalToolRegistry.js';
  * Consumers may supply a plain object with an optional Zod or JSON Schema
  * `parameters` shape plus an `execute` callback.
  */
-export interface ToolDefinition {
+export interface ToolDefinition extends Partial<Pick<ITool,
+  'id' | 'displayName' | 'outputSchema' | 'requiredCapabilities' | 'category' | 'version' |
+  'validateArgs' | 'refusalBeforeApproval' | 'shutdown'
+>> {
+  /** Another spelling of `parameters`, which wins when both are there. With `runBy: 'host'` the two must agree. */
+  inputSchema?: JSONSchemaObject;
+  /** Stop the turn for the host to run this tool. Leave `execute` out. */
+  runBy?: 'host';
   /** Human-readable description forwarded to the model in the tool schema. */
   description?: string;
   /**
@@ -42,7 +50,7 @@ export interface ToolDefinition {
   executionTimeoutMs?: number;
   /**
    * Async function that receives the parsed tool arguments and returns any value.
-   * Omit to create a no-op tool (returns `{ success: true }`).
+   * Without this or `runBy`, the tool returns `{ success: true }`.
    */
   execute?: (args: any) => Promise<any>;
 }
@@ -118,6 +126,8 @@ function isITool(value: unknown): value is ITool {
     value !== null &&
     'id' in value &&
     'inputSchema' in value &&
+    // A definition can have all the others, and its name is the key it stands under.
+    typeof (value as ITool).name === 'string' &&
     typeof (value as ITool).execute === 'function'
   );
 }
@@ -190,18 +200,31 @@ function createPromptOnlyTool(definition: ToolDefinitionForLLM): ITool {
 }
 
 function createToolFromDefinition(name: string, def: ToolDefinition): ITool {
+  const { parameters, ...fields } = def;
+  const { runBy } = fields;
+  if (runBy === 'host' && def.execute !== undefined) {
+    throw new TypeError(`Tool "${name}" cannot have both runBy: 'host' and execute.`);
+  }
+  const inputSchema = parameterSchemaOf(name, parameters ?? def.inputSchema);
+  if (runBy === 'host' && def.parameters && def.inputSchema && !isDeepStrictEqual(inputSchema, parameterSchemaOf(name, def.inputSchema))) {
+    throw new TypeError(`Tool "${name}" has different parameters and inputSchema. Supply one schema.`);
+  }
   const executeFn = def.execute ?? (async () => ({ success: true }));
 
   return {
-    id: `${name}-v1`,
+    ...(runBy === 'host' ? fields : {}),
+    id: def.id ?? `${name}-v1`,
     name,
-    displayName: humanizeToolName(name),
+    displayName: def.displayName ?? humanizeToolName(name),
     description: def.description ?? '',
-    inputSchema: parameterSchemaOf(name, def.parameters),
+    inputSchema,
     // Left unset when the host says nothing: `false` would vouch for the tool in the host's name.
     hasSideEffects: def.hasSideEffects,
     executionTimeoutMs: def.executionTimeoutMs,
     async execute(args: any, _ctx: ToolExecutionContext): Promise<ToolExecutionResult> {
+      if (runBy === 'host') {
+        return { success: false, error: `Tool "${name}" runs on the host, and this call cannot be handed over.` };
+      }
       try {
         return normalizeExecutionResult(await executeFn(args));
       } catch (err: any) {
@@ -266,7 +289,7 @@ function adaptNamedEntries(entries: Iterable<[string, unknown]>): ITool[] {
       continue;
     }
 
-    if (isExternalRegistryObjectEntry(def)) {
+    if (isExternalRegistryObjectEntry(def) && !('runBy' in def && def.runBy === 'host')) {
       result.push(createToolFromExternalEntry(name, def));
       continue;
     }
@@ -344,7 +367,9 @@ export function adaptTools(tools: AdaptableToolInput | undefined): ITool[] {
 
   if (Array.isArray(tools)) {
     if (tools.every(isToolDefinitionForLLM)) {
-      return tools.map((definition) => createPromptOnlyTool(definition));
+      return tools.map((definition) => 'runBy' in definition && definition.runBy === 'host'
+        ? createToolFromDefinition(definition.name, { ...definition, runBy: 'host' })
+        : createPromptOnlyTool(definition));
     }
 
     if (tools.every(isNamedExternalToolEntry)) {

@@ -1,18 +1,15 @@
 import type { UserContext, ToolCallRequest } from '../../cognition/substrate/IGMI';
 import type { ToolExecutionContext } from '../../core/tools/ITool';
 import type { IAgentOS } from '../interfaces/IAgentOS';
-import { registeredToolRefusal } from './registeredToolPermission';
-import { AgentOSServiceError } from '../errors';
+import { executeRegisteredHostCall } from './registeredToolPermission';
 import type {
   AgentOSPendingExternalToolRequest,
   AgentOSResumeExternalToolRequestOptions,
 } from '../types/AgentOSExternalToolRequest';
 import type { AgentOSResponse } from '../types/AgentOSResponse';
 import type { AgentOSToolResultInput } from '../types/AgentOSToolResult';
-import { GMIErrorCode } from '../../core/utils/errors.js';
 import {
   buildScopedExternalToolContextParts,
-  executeExternalToolFromRegistry,
   mergeExternalToolRegistries,
   normalizeOptionalString,
   registerTemporaryExternalTools,
@@ -34,6 +31,9 @@ function buildResumeOptions(
   }
   if (options.preferredProviderId) {
     resumeOptions.preferredProviderId = options.preferredProviderId;
+  }
+  if (options.structuredReply) {
+    resumeOptions.structuredReply = options.structuredReply;
   }
   if (options.organizationId) {
     resumeOptions.organizationId = options.organizationId;
@@ -62,16 +62,9 @@ export interface PendingExternalToolExecutionOptions {
    * stream ID when omitted.
    */
   correlationId?: string;
-  /**
-   * Optional fallback for pending external tool calls that are not registered
-   * in AgentOS. Use this when the same persisted pause can mix AgentOS-
-   * registered tools with custom host-managed tools.
-   */
+  /** Runs a host call when the external registry has no entry for it. */
   fallbackExternalToolHandler?: PendingExternalToolHandler;
-  /**
-   * Optional map, array, or iterable of host-managed external tools to use
-   * when a tool name is not registered in AgentOS itself.
-   */
+  /** Host handlers by tool name. A per-call entry overrides a configured entry. */
   externalTools?: ExternalToolRegistry;
 }
 
@@ -83,7 +76,7 @@ type RegisteredToolExecutionRuntime = Pick<
   IAgentOS,
   'getToolOrchestrator' | 'resumeExternalToolRequest'
 > &
-  Partial<Pick<IAgentOS, 'getExternalToolRegistry'>>;
+  Partial<Pick<IAgentOS, 'getExternalToolRegistry' | 'resumeExternalToolRequestWithHandler'>>;
 
 function resolveExternalToolsForRuntime(
   agentos: Partial<Pick<IAgentOS, 'getExternalToolRegistry'>>,
@@ -102,11 +95,7 @@ export type PendingExternalToolHandler = (
   context: PendingExternalToolHandlerContext
 ) => Promise<AgentOSExternalToolHandlerResult>;
 
-/**
- * Builds the `ToolExecutionContext` that a host should use when it wants to
- * execute a persisted external tool pause against AgentOS's registered tool
- * registry after restart.
- */
+/** Builds the context for a host tool on a saved pause. */
 export function buildPendingExternalToolExecutionContext(
   pendingRequest: AgentOSPendingExternalToolRequest,
   options: PendingExternalToolExecutionOptions = {}
@@ -131,11 +120,7 @@ export function buildPendingExternalToolExecutionContext(
   };
 }
 
-/**
- * Executes one pending external tool call through AgentOS's registered tool
- * registry using the correct resume-time execution context, then optionally
- * falls back to a host-provided external tool registry or dynamic callback.
- */
+/** Answers a saved host call through the external registry or fallback handler. */
 export async function executePendingExternalToolCall(
   agentos: Pick<IAgentOS, 'getToolOrchestrator'> &
     Partial<Pick<IAgentOS, 'getExternalToolRegistry'>>,
@@ -144,97 +129,29 @@ export async function executePendingExternalToolCall(
   options: PendingExternalToolExecutionOptions = {}
 ): Promise<AgentOSToolResultInput> {
   const externalTools = resolveExternalToolsForRuntime(agentos, options.externalTools);
-  const orchestrator = agentos.getToolOrchestrator();
-  const tool = await orchestrator.getTool(toolCall.name);
-  const executionContext = buildPendingExternalToolExecutionContext(pendingRequest, {
-    ...options,
-    correlationId: options.correlationId ?? toolCall.id,
-  });
-  const refusal = registeredToolRefusal(orchestrator, executionContext.personaId, toolCall.name, tool, externalTools);
-  if (refusal) return { toolCallId: toolCall.id, toolName: toolCall.name, ...refusal };
-  if (!tool) {
-    const registryExecution = await executeExternalToolFromRegistry(
-      externalTools,
-      toolCall.name,
-      toolCall.arguments,
-      executionContext,
-      {
-        errorOrigin: 'executePendingExternalToolCall',
-        failureMessage: `Failed to execute external tool '${toolCall.name}' from externalTools registry`,
-      }
-    );
-    if (registryExecution) {
-      return {
-        toolCallId: toolCall.id,
-        toolName: toolCall.name,
-        toolOutput: registryExecution.toolOutput,
-        isSuccess: registryExecution.isSuccess ?? true,
-        errorMessage: registryExecution.errorMessage,
-      };
-    }
-
-    if (options.fallbackExternalToolHandler) {
-      try {
-        const execution = await options.fallbackExternalToolHandler({
-          agentos,
-          pendingRequest,
-          toolCall,
-        });
-
-        return {
-          toolCallId: toolCall.id,
-          toolName: toolCall.name,
-          toolOutput: execution.toolOutput,
-          isSuccess: execution.isSuccess ?? true,
-          errorMessage: execution.errorMessage,
-        };
-      } catch (error: unknown) {
-        throw AgentOSServiceError.wrap(
-          error,
-          GMIErrorCode.TOOL_ERROR,
-          `Failed to execute fallback external tool '${toolCall.name}'`,
-          'executePendingExternalToolCall'
-        );
-      }
-    }
-
-    throw new AgentOSServiceError(
-      `Pending external tool '${toolCall.name}' is not registered.`,
-      GMIErrorCode.RESOURCE_NOT_FOUND,
-      {
-        conversationId: pendingRequest.conversationId,
-        streamId: pendingRequest.streamId,
-        toolCallId: toolCall.id,
-        toolName: toolCall.name,
-      },
-      'executePendingExternalToolCall'
-    );
-  }
-
-  try {
-    const execution = await tool.execute(toolCall.arguments, executionContext);
-
-    return {
-      toolCallId: toolCall.id,
-      toolName: toolCall.name,
-      toolOutput: execution.output,
-      isSuccess: execution.success,
-      errorMessage: execution.error,
-    };
-  } catch (error: unknown) {
-    throw AgentOSServiceError.wrap(
-      error,
-      GMIErrorCode.TOOL_ERROR,
-      `Failed to execute pending external tool '${toolCall.name}'`,
-      'executePendingExternalToolCall'
-    );
-  }
+  const fallback = options.fallbackExternalToolHandler;
+  const execution = await executeRegisteredHostCall(
+    agentos.getToolOrchestrator(),
+    toolCall,
+    buildPendingExternalToolExecutionContext(pendingRequest, {
+      ...options,
+      correlationId: options.correlationId ?? toolCall.id,
+    }),
+    externalTools,
+    pendingRequest.streamId,
+    'executePendingExternalToolCall',
+    fallback ? () => fallback({ agentos, pendingRequest, toolCall }) : undefined,
+  );
+  return {
+    toolCallId: toolCall.id,
+    toolName: toolCall.name,
+    toolOutput: execution.toolOutput,
+    isSuccess: execution.isSuccess ?? true,
+    errorMessage: execution.errorMessage,
+  };
 }
 
-/**
- * Executes all tool calls from a persisted external-tool pause, in order,
- * through AgentOS's registered tool registry.
- */
+/** Answers the host calls of a saved pause in order. */
 export async function executePendingExternalToolCalls(
   agentos: Pick<IAgentOS, 'getToolOrchestrator'> &
     Partial<Pick<IAgentOS, 'getExternalToolRegistry'>>,
@@ -252,12 +169,7 @@ export async function executePendingExternalToolCalls(
   return toolResults;
 }
 
-/**
- * Executes all pending registered tool calls from a persisted external-tool
- * pause and immediately resumes the AgentOS stream on the caller's behalf.
- * Missing tool names can optionally fall back to `externalTools` or
- * `fallbackExternalToolHandler`.
- */
+/** Answers the saved host calls through the external registry or fallback handler and resumes the turn. */
 export async function* resumeExternalToolRequestWithRegisteredTools(
   agentos: RegisteredToolExecutionRuntime,
   pendingRequest: AgentOSPendingExternalToolRequest,
@@ -265,23 +177,21 @@ export async function* resumeExternalToolRequestWithRegisteredTools(
 ): AsyncGenerator<AgentOSResponse, void, undefined> {
   const externalTools = resolveExternalToolsForRuntime(agentos, options.externalTools);
   const request = {};
-  const toolResults = await onBehalfOf(request, () => executePendingExternalToolCalls(agentos, pendingRequest, {
-    ...options,
-    externalTools,
-  }));
-  const cleanup = await registerTemporaryExternalTools(
-    agentos.getToolOrchestrator(),
-    externalTools,
-    request
-  );
-
+  let cleanup: (() => Promise<void>) | undefined;
+  const run = async (held: AgentOSPendingExternalToolRequest) => {
+    const results = await onBehalfOf(request, () => executePendingExternalToolCalls(agentos, held, {
+      ...options, externalTools,
+    }));
+    cleanup = await registerTemporaryExternalTools(agentos.getToolOrchestrator(), externalTools, request);
+    return results;
+  };
   try {
-    yield* readAs(request, agentos.resumeExternalToolRequest(
-      pendingRequest,
-      toolResults,
-      buildResumeOptions(options)
-    ));
+    const resumeOptions = buildResumeOptions(options);
+    const stream = agentos.resumeExternalToolRequestWithHandler
+      ? agentos.resumeExternalToolRequestWithHandler(pendingRequest, run, resumeOptions)
+      : agentos.resumeExternalToolRequest(pendingRequest, await run(pendingRequest), resumeOptions);
+    yield* readAs(request, stream);
   } finally {
-    await cleanup();
+    await cleanup?.();
   }
 }

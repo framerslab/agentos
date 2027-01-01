@@ -1,4 +1,5 @@
 import type { AgentOSInput } from '../types/AgentOSInput';
+import type { AgentOSPendingExternalToolRequest } from '../types/AgentOSExternalToolRequest';
 import type { AgentOSToolResultInput } from '../types/AgentOSToolResult';
 import {
   isActionableToolCallRequestChunk,
@@ -28,68 +29,70 @@ export type AgentOSExternalToolHandler = (
   context: AgentOSExternalToolHandlerContext,
 ) => Promise<AgentOSExternalToolHandlerResult>;
 
+type ToolRuntime = Pick<IAgentOS, 'handleToolResult'> &
+  Partial<Pick<IAgentOS, 'handleToolResults' | 'handleToolResultsWithHandler'>>;
+
 async function* continueStreamWithExternalTools(
-  agentos: Pick<IAgentOS, 'handleToolResult'> &
-    Partial<Pick<IAgentOS, 'handleToolResults'>>,
+  agentos: ToolRuntime,
   stream: AsyncIterable<AgentOSResponse>,
   executeToolCall: AgentOSExternalToolHandler,
 ): AsyncGenerator<AgentOSResponse, void, undefined> {
-  for await (const chunk of stream) {
-    yield chunk;
-
-    if (!isActionableToolCallRequestChunk(chunk)) {
-      continue;
+  for (let next = stream; ;) {
+    let request: AgentOSActionableToolCallRequestChunk | undefined;
+    for await (const chunk of next) {
+      // A copy, so what the caller does with the chunk changes no call.
+      if (isActionableToolCallRequestChunk(chunk)) request = { ...chunk, toolCalls: structuredClone(chunk.toolCalls) };
+      yield chunk;
+      // The stream that stopped is closed before its continuation is read.
+      if (request) break;
     }
+    if (!request) return;
+    next = await continuationOf(agentos, request, executeToolCall);
+  }
+}
 
+/** Runs the calls of a request and continues the turn with their results. */
+async function continuationOf(
+  agentos: ToolRuntime,
+  request: AgentOSActionableToolCallRequestChunk,
+  executeToolCall: AgentOSExternalToolHandler,
+): Promise<AsyncIterable<AgentOSResponse>> {
+  const { streamId } = request;
+  // The runtime names the calls it waits for now. The caller can have answered this request already.
+  const run = async ({ toolCalls }: Pick<AgentOSPendingExternalToolRequest, 'toolCalls'>) => {
     const toolResults: AgentOSToolResultInput[] = [];
-    for (const toolCall of chunk.toolCalls) {
-      const execution = await executeToolCall({
-        agentos,
-        streamId: chunk.streamId,
-        requestChunk: chunk,
-        toolCall,
-      });
-
+    for (const toolCall of toolCalls) {
+      const { id, name } = toolCall;
+      const execution = await executeToolCall({ agentos, streamId, requestChunk: { ...request, toolCalls }, toolCall });
       toolResults.push({
-        toolCallId: toolCall.id,
-        toolName: toolCall.name,
+        toolCallId: id,
+        toolName: name,
         toolOutput: execution.toolOutput,
         isSuccess: execution.isSuccess ?? true,
         errorMessage: execution.errorMessage,
       });
     }
+    return toolResults;
+  };
+  if (agentos.handleToolResultsWithHandler) return agentos.handleToolResultsWithHandler(streamId, run);
 
-    if (toolResults.length > 1 && !agentos.handleToolResults) {
-      throw new AgentOSServiceError(
-        `processRequestWithExternalTools received ${toolResults.length} actionable external tool calls, but the provided AgentOS runtime does not support batched continuation.`,
-        GMIErrorCode.INVALID_STATE,
-        {
-          streamId: chunk.streamId,
-          toolCallCount: chunk.toolCalls.length,
-          toolCalls: chunk.toolCalls.map((toolCall) => ({
-            id: toolCall.id,
-            name: toolCall.name,
-          })),
-        },
-        'processRequestWithExternalTools',
-      );
-    }
-
-    yield* continueStreamWithExternalTools(
-      agentos,
-      toolResults.length === 1 || !agentos.handleToolResults
-        ? agentos.handleToolResult(
-            chunk.streamId,
-            toolResults[0]!.toolCallId,
-            toolResults[0]!.toolName,
-            toolResults[0]!.toolOutput,
-            toolResults[0]!.isSuccess,
-            toolResults[0]!.errorMessage,
-          )
-        : agentos.handleToolResults(chunk.streamId, toolResults),
-      executeToolCall,
+  const toolResults = await run(request);
+  const [first] = toolResults;
+  if (toolResults.length > 1 && !agentos.handleToolResults) {
+    throw new AgentOSServiceError(
+      `processRequestWithExternalTools received ${toolResults.length} actionable external tool calls, but the provided AgentOS runtime does not support batched continuation.`,
+      GMIErrorCode.INVALID_STATE,
+      {
+        streamId,
+        toolCallCount: request.toolCalls.length,
+        toolCalls: request.toolCalls.map(({ id, name }) => ({ id, name })),
+      },
+      'processRequestWithExternalTools',
     );
   }
+  return toolResults.length === 1 || !agentos.handleToolResults
+    ? agentos.handleToolResult(streamId, first!.toolCallId, first!.toolName, first!.toolOutput, first!.isSuccess, first!.errorMessage)
+    : agentos.handleToolResults(streamId, toolResults);
 }
 
 /**
@@ -101,8 +104,7 @@ async function* continueStreamWithExternalTools(
  * resumes the stream once through `handleToolResults(...)` when available.
  */
 export async function* processRequestWithExternalTools(
-  agentos: Pick<IAgentOS, 'processRequest' | 'handleToolResult'> &
-    Partial<Pick<IAgentOS, 'handleToolResults'>>,
+  agentos: ToolRuntime & Pick<IAgentOS, 'processRequest'>,
   input: AgentOSInput,
   executeToolCall: AgentOSExternalToolHandler,
 ): AsyncGenerator<AgentOSResponse, void, undefined> {

@@ -86,17 +86,14 @@ describe('processRequestWithRegisteredTools', () => {
     } satisfies ToolExecutionContext);
   });
 
-  it('executes registered tools and resumes the stream automatically', async () => {
-    let observedContext: ToolExecutionContext | undefined;
-
+  it('refuses a runtime tool sent to the host helper', async () => {
     const tool = {
       id: 'memory-add-v1',
       name: 'memory_add',
       displayName: 'Memory Add',
       description: 'Add memory.',
       inputSchema: { type: 'object' },
-      execute: vi.fn(async (_args, context) => {
-        observedContext = context;
+      execute: vi.fn(async () => {
         return {
           success: true,
           output: { traceId: 'mt_123' },
@@ -156,13 +153,10 @@ describe('processRequestWithRegisteredTools', () => {
       )
     );
 
-    expect(tool.execute).toHaveBeenCalledTimes(1);
-    expect(observedContext?.sessionData).toEqual({
-      sessionId: 'session-live',
-      conversationId: 'conv-live',
-      organizationId: 'org-live',
-    });
-    expect(agentos.handleToolResult).toHaveBeenCalledTimes(1);
+    expect(tool.execute).not.toHaveBeenCalled();
+    expect(agentos.handleToolResult).toHaveBeenCalledWith(
+      'stream-1', 'tool-1', 'memory_add', null, false, expect.stringContaining('runs inside the turn')
+    );
     expect(chunks.map((chunk) => chunk.type)).toEqual([
       AgentOSResponseChunkType.TOOL_CALL_REQUEST,
       AgentOSResponseChunkType.FINAL_RESPONSE,
@@ -268,18 +262,18 @@ describe('processRequestWithRegisteredTools', () => {
           secondTurnStarted.resolve();
         }
         await releaseTurns.promise;
+        const tool = registeredTools.get('open_profile')!;
+        const answer = await tool.execute({ profileId: userId }, {
+          gmiId: 'gmi-1', personaId: 'persona-1', userContext: { userId },
+        });
         yield createChunk({
-          type: AgentOSResponseChunkType.TOOL_CALL_REQUEST,
+          type: AgentOSResponseChunkType.FINAL_RESPONSE,
           streamId: userId,
-          gmiInstanceId: 'gmi-1',
-          personaId: 'persona-1',
-          isFinal: false,
-          executionMode: 'external',
-          requiresExternalToolResult: true,
-          toolCalls: [{ id: userId, name: 'open_profile', arguments: { profileId: userId } }],
+          isFinal: true,
+          finalResponseText: answer.output.profile.id,
         });
       },
-      handleToolResult: vi.fn(async function* () {}),
+      handleToolResult: vi.fn(),
       getToolOrchestrator: () => orchestrator,
     };
 
@@ -332,13 +326,10 @@ describe('processRequestWithRegisteredTools', () => {
     expect([...registeredTools.keys()]).toEqual(['open_profile']);
 
     releaseTurns.resolve();
-    await Promise.all([firstStream, secondStream]);
-
-    for (const id of ['user-1', 'user-2']) {
-      expect(agentos.handleToolResult).toHaveBeenCalledWith(
-        id, id, 'open_profile', { profile: { id } }, true, undefined
-      );
-    }
+    expect(await Promise.all([firstStream, secondStream])).toMatchObject([
+      [{ finalResponseText: 'user-1' }], [{ finalResponseText: 'user-2' }],
+    ]);
+    expect(agentos.handleToolResult).not.toHaveBeenCalled();
     expect(unregisterTool).toHaveBeenCalledTimes(1);
     expect(unregisterTool).toHaveBeenCalledWith('open_profile');
     expect(registeredTools.size).toBe(0);
@@ -462,7 +453,10 @@ describe('processRequestWithRegisteredTools', () => {
 
   it('defaults to agentos.getExternalToolRegistry() when per-call externalTools are omitted', async () => {
     let observedContext: ToolExecutionContext | undefined;
-    const registeredTools = new Map<string, ITool>();
+    const registeredTools = new Map<string, ITool>([['open_profile', {
+      id: 'profile', name: 'open_profile', runBy: 'host', displayName: 'Profile',
+      description: 'Open the profile.', inputSchema: { type: 'object' }, execute: vi.fn(),
+    }]]);
 
     const getTool = vi.fn(async (toolName: string) => registeredTools.get(toolName));
     const registerTool = vi.fn(async (tool: ITool) => {
@@ -541,12 +535,12 @@ describe('processRequestWithRegisteredTools', () => {
       })
     );
 
-    expect(registerTool).toHaveBeenCalledTimes(1);
+    expect(registerTool).not.toHaveBeenCalled();
     expect(observedContext?.sessionData).toEqual({
       sessionId: 'session-live',
       conversationId: 'conv-live',
     });
-    expect(unregisterTool).toHaveBeenCalledWith('open_profile');
+    expect(unregisterTool).not.toHaveBeenCalled();
     expect(chunks.map((chunk) => chunk.type)).toEqual([
       AgentOSResponseChunkType.TOOL_CALL_REQUEST,
       AgentOSResponseChunkType.FINAL_RESPONSE,
@@ -709,7 +703,7 @@ describe('processRequestWithRegisteredTools', () => {
     );
 
     expect(getTool).toHaveBeenCalledTimes(2);
-    expect(registeredTool.execute).toHaveBeenCalledTimes(1);
+    expect(registeredTool.execute).not.toHaveBeenCalled();
     expect(fallbackExternalToolHandler).toHaveBeenCalledTimes(1);
     expect(fallbackExternalToolHandler).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -725,9 +719,9 @@ describe('processRequestWithRegisteredTools', () => {
       {
         toolCallId: 'tool-1',
         toolName: 'memory_search',
-        toolOutput: { results: [{ content: 'User prefers shortcuts.' }] },
-        isSuccess: true,
-        errorMessage: undefined,
+        toolOutput: null,
+        isSuccess: false,
+        errorMessage: expect.stringContaining('runs inside the turn'),
       },
       {
         toolCallId: 'tool-2',

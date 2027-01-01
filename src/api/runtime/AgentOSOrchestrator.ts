@@ -26,6 +26,7 @@ import {
   AgentOSResponseChunkType,
   type AgentOSAgencyUpdateChunk,
 } from '../types/AgentOSResponse';
+import type { RunPendingCalls } from './externalToolPause';
 import type {
   AgentOSPendingExternalToolRequest,
   AgentOSResumeExternalToolRequestOptions,
@@ -45,7 +46,6 @@ import { conversationFor, namedUser } from '../../core/conversation/conversation
 // IToolOrchestrator — referenced via AgentOSOrchestratorDependencies
 // uuidv4 — now used by GMIChunkTransformer
 import { GMIError, GMIErrorCode } from '../../core/utils/errors.js';
-import { optionalTimeLimitMs } from '../../core/utils/timeLimit.js';
 import { asAbortSignal, untilAborted } from '../../core/utils/untilAborted.js';
 import { listedErrorFields } from '../../core/logging/events.js';
 import { stepLimitOrUnset, turnStepLimit } from '../../cognition/substrate/stepLimit.js';
@@ -69,15 +69,16 @@ import {
 } from '../../safety/evaluation/observability/otel';
 // ITurnPlanner, TurnPlan — now used by TurnExecutionPipeline
 // CapabilityContextAssembler, filterCapabilityDiscoveryResultByDisabledSkills — now used by GMIChunkTransformer
-import { ExternalToolResultHandler } from './ExternalToolResultHandler';
+import { ExternalToolResultHandler, openPauseOf, type ActiveStreamContext } from './ExternalToolResultHandler';
 import { GMIChunkTransformer } from './GMIChunkTransformer';
 import {
   isTurnOrPersonaStructured,
   type PremiseTurnCoordinator,
 } from './premiseTurnCoordinator';
-import { TurnExecutionPipeline } from './TurnExecutionPipeline';
+import { TurnExecutionPipeline, startTurnTimer } from './TurnExecutionPipeline';
 import { resolveOrganizationContext } from './organizationContext';
 import { gmiToolCallGateFor } from './toolCallGate';
+import { pauseCurrentTurn } from './sessionTurns';
 import { externalToolPauseCalls, streamedRequestForPause, streamsActionableToolCalls } from './externalToolPause';
 import { addReplyToConversation, finalResponseFieldsOf, keepPausedMemoryRecall, memoryRecallFieldOf } from './turnFinalResponse';
 
@@ -216,33 +217,6 @@ function resolveTenantRoutingConfig(
 
 // AgentOSOrchestratorConfig and AgentOSOrchestratorDependencies imported from types/OrchestratorConfig.ts
 
-/**
- * Internal state for managing an active stream of GMI interaction.
- * @interface ActiveStreamContext
- * @private
- */
-interface ActiveStreamContext {
-  gmi: IGMI;
-  userId: string;
-  sessionId: string; // AgentOS session ID
-  personaId: string;
-  conversationId: string; // Can be same as sessionId or a more specific conversation thread ID
-  organizationId?: string;
-  conversationContext: ConversationContext;
-  userApiKeys?: Record<string, string>;
-  processingOptions?: ProcessingOptions;
-  languageNegotiation?: any; // multilingual negotiation metadata
-  /** The sources the stream's turn retrieved, as the stream announced them; a continuation of the turn reads them. */
-  ragSources?: import('../../cognition/rag/IRetrievalAugmentor.js').RagRetrievedChunk[];
-  /** The recall capture the stream announced for its turn; the turn's FINAL_RESPONSE (or its continuation's) carries it. */
-  streamedMemoryRecall?: import('../../cognition/memory/retrieval/recall/capture.js').MemoryRecallCapture;
-  /** The host's note for the stream's turn, trimmed; a continuation of the turn sends it. Unset when the turn has none. */
-  applicationNote?: string;
-  /** Emit internal-only `__guardrailMemoryContext` updates when output guardrails are active on this stream. */
-  emitGuardrailMemory?: boolean;
-  // Iterator is managed within the orchestrateTurn method directly
-}
-
 function buildToolCallChunkMetadata(
   streamContext: ActiveStreamContext,
   extra?: Record<string, unknown>
@@ -263,9 +237,8 @@ function buildToolCallChunkMetadata(
 /** Guardrail and lifecycle options for turns and continuations. */
 export interface AgentOSOrchestratorGuards {
   /**
-   * Judges the calls the GMI runs itself before any call of their model step runs: each call alone as a
-   * TOOL_CALL_REQUEST chunk holding it, then the step's calls that pass alone together, as the stream's chunk for the
-   * step holds them, each time with the sources the turn retrieved; a blocking evaluation refuses the calls it judged.
+   * Judges each call before execution, then the calls that passed individually as a group.
+   * A block refuses the calls under review. Each evaluation sees the turn's sources.
    * Unset when no output guardrail sets `config.evaluateToolCalls`.
    */
   toolCallGate?: GuardrailToolCallGate;
@@ -277,6 +250,8 @@ export interface AgentOSOrchestratorGuards {
   spendAttempt?: number;
   /** Called synchronously immediately before a continuation or resume takes its pause. */
   onContinuationTaken?: (conversationId: string) => void;
+  /** Transfer the host's claim to the continuation when it takes the results. @internal */
+  releaseHostClaim?: () => void;
   /** Emit internal-only `__guardrailMemoryContext` updates for output guardrails on this stream. */
   emitGuardrailMemory?: boolean;
   /** Per-turn premise preflight and pre-commit `onTurnReply` coordinator. */
@@ -414,6 +389,8 @@ export class AgentOSOrchestrator {
       this.config.enableConversationalPersistence,
       this.chunkTransformer.processGMIOutput.bind(this.chunkTransformer),
       this.resolveOrganizationContext.bind(this),
+      () => this.turnPipeline,
+      this.config.defaultAgentTurnTimeoutMs,
     );
     // Wire the chunkTransformer's clearPendingRequest to the toolResultHandler
     this.chunkTransformer.setClearPendingRequestCallback(
@@ -501,6 +478,7 @@ export class AgentOSOrchestrator {
     personaId: string;
     conversationId: string;
     structured: boolean;
+    structuredReply?: ProcessingOptions['structuredReply'];
   } | null {
     const ctx = this.activeStreamContexts.get(streamId);
     if (!ctx) return null;
@@ -519,7 +497,8 @@ export class AgentOSOrchestrator {
       sessionId: ctx.sessionId,
       personaId: ctx.personaId,
       conversationId: ctx.conversationId,
-      structured: isTurnOrPersonaStructured(
+      ...(ctx.processingOptions?.structuredReply ? { structuredReply: ctx.processingOptions.structuredReply } : {}),
+      structured: ctx.structured || isTurnOrPersonaStructured(
         ctx.processingOptions as
           | { structuredReply?: unknown; responseFormat?: unknown; customModelParams?: Record<string, unknown> }
           | undefined,
@@ -619,6 +598,17 @@ export class AgentOSOrchestrator {
     return agentOSStreamId;
   }
 
+  /** Reserve the calls while the host runs them outside the session's turn. @internal */
+  public async runHostCalls(
+    request: AgentOSPendingExternalToolRequest | StreamId,
+    run: RunPendingCalls,
+    options: AgentOSResumeExternalToolRequestOptions = {},
+  ) {
+    this.ensureInitialized();
+    const { toolResults, release } = await this.toolResultHandler.claimPendingExternalToolRequest(request, run, options);
+    return { toolResults, release };
+  }
+
   /**
    * Resumes a pause from its snapshot on a new stream. The pause is taken before the stream is made or the session's
    * GMI acquired, so a resume of a pause the conversation no longer holds, whose stream an output guardrail blocked, or
@@ -629,16 +619,19 @@ export class AgentOSOrchestrator {
    */
   public async orchestrateResumedToolResults(
     pendingRequest: AgentOSPendingExternalToolRequest,
-    toolResults: AgentOSToolResultInput[],
+    results: AgentOSToolResultInput[],
     options: AgentOSResumeExternalToolRequestOptions = {},
     guards: AgentOSOrchestratorGuards = {}
   ): Promise<StreamId> {
     this.ensureInitialized();
-    const releasePause = await this.toolResultHandler.claimPendingExternalToolRequest(
+    const { request, toolResults, release: releasePause } = await this.toolResultHandler.claimPendingExternalToolRequest(
       pendingRequest,
-      toolResults,
-      guards.onContinuationTaken
+      results,
+      options,
+      guards.onContinuationTaken,
+      guards.releaseHostClaim
     );
+    pendingRequest = request;
     let agentOSStreamId: StreamId;
     try {
       agentOSStreamId = await this.dependencies.streamingManager.createStream();
@@ -688,10 +681,7 @@ export class AgentOSOrchestrator {
           }
         }
 
-        console.error(
-          `AgentOSOrchestrator: Critical unhandled error in _resumeToolResultsInternal for stream ${agentOSStreamId}:`,
-          criticalError
-        );
+        console.error(`AgentOSOrchestrator: could not resume the turn on stream ${agentOSStreamId}:`, criticalError);
         await this.endStreamOnCriticalError(
           agentOSStreamId,
           pendingRequest.personaId || 'unknown_persona',
@@ -818,13 +808,16 @@ export class AgentOSOrchestrator {
     }
   }
 
-  /**
-   * Whether an output guardrail blocked the stream and the pause it saves is being dropped: until the drop ends, that
-   * pause is not offered by `getPendingExternalToolRequest()`, a resume of it is refused, and tool results do not
-   * continue the stream. Before `initialize()` no stream has run, so none is blocked.
-   */
+  /** Refuse answers while the guard decides or the runtime saves or drops the pause. */
   public isStreamBlocked(agentOSStreamId: StreamId): boolean {
-    return this.toolResultHandler?.isBlockedStream(agentOSStreamId) ?? false;
+    if (this.toolResultHandler?.isBlockedStream(agentOSStreamId)) return true;
+    const pause = openPauseOf(this.activeStreamContexts.get(agentOSStreamId)?.conversationContext, true);
+    return pause?.streamId === agentOSStreamId && pause.awaitingClearance === true;
+  }
+
+  /** Release the saved pause after the output guards pass its request. @internal */
+  async clearForHost(streamId: string, text: string): Promise<void> {
+    await this.toolResultHandler.clearForHost(streamId, text);
   }
 
   /**
@@ -857,14 +850,7 @@ export class AgentOSOrchestrator {
     let turnMetricsStatus: 'ok' | 'error' = 'ok';
     let turnMetricsPersonaId: string | undefined = input.selectedPersonaId;
     let turnMetricsTaskOutcome: TaskOutcomeAssessment | undefined;
-    let turnMetricsUsage:
-      | {
-          totalTokens?: number;
-          promptTokens?: number;
-          completionTokens?: number;
-          totalCostUSD?: number;
-        }
-      | undefined;
+    let turnMetricsUsage: ReturnType<typeof normalizeUsage>;
 
     let gmi: IGMI | undefined;
     let conversationContext: ConversationContext | undefined;
@@ -882,7 +868,8 @@ export class AgentOSOrchestrator {
     // set while the turn's error handling still owes the stream its error chunk: handling that fails before the chunk
     // leaves the stream open for orchestrateTurn's fallback, which reports the failure and closes the stream
     let errorReportOwed = false;
-    let turnTimer: ReturnType<typeof setTimeout> | undefined;
+    const timer = startTurnTimer(this.config.defaultAgentTurnTimeoutMs, asAbortSignal(input.options?.abortSignal));
+    const { signal: turnSignal, expiry } = timer;
     // Kept for as long as the turn runs, its preparation and a slow tool included: a lease that lapses gives the
     // reservation back, and the turn is then charged nothing.
     const leaseTimer = spendMeter && meteredOperationId ? setInterval(() => {
@@ -893,17 +880,6 @@ export class AgentOSOrchestrator {
     leaseTimer?.unref?.();
 
     try {
-      const timeoutMs = this.config.defaultAgentTurnTimeoutMs;
-      const delay = optionalTimeLimitMs(timeoutMs);
-      let turnSignal = asAbortSignal(input.options?.abortSignal);
-      const expiry = new AbortController();
-      if (delay !== undefined) {
-        turnSignal = turnSignal ? AbortSignal.any([turnSignal, expiry.signal]) : expiry.signal;
-        turnTimer = setTimeout(() => {
-          expiry.abort(new GMIError(`The turn did not finish within ${timeoutMs} ms.`, GMIErrorCode.TIMEOUT, { timeoutMs }));
-        }, delay);
-      }
-
       // --- Pre-LLM pipeline (phases 1-12) delegated to TurnExecutionPipeline ---
       let releasePersonaRefresh: (() => void) | undefined;
       const prepared = await this.turnPipeline.prepareTurn(agentOSStreamId, input, () => {
@@ -921,13 +897,13 @@ export class AgentOSOrchestrator {
       if (input.userFeedback !== undefined) await this.recordFeedback(input, currentPersonaId, turnSignal);
 
       const { gmiInput, streamContext } = prepared;
-      if (turnTimer !== undefined) {
+      (gmiInput.metadata ??= {}).hostRunsTools = true;
+      if (turnSignal) {
         gmiInput.metadata = {
           ...gmiInput.metadata,
           options: { ...gmiInput.metadata?.options, abortSignal: turnSignal },
         };
       }
-      const longTermMemoryFeedbackPayload = prepared.longTermMemoryFeedbackPayload;
 
       // The output guardrails' tool-call gate, which the GMI asks before each call it runs itself. The stream keeps it
       // for a continuation given none of its own, whatever GMI that continuation runs on.
@@ -997,10 +973,6 @@ export class AgentOSOrchestrator {
         throw new Error('AgentOSOrchestrator: GMI not initialized (unexpected).');
       }
       const gmiForTurn = gmi;
-      // The GMI records the turn in its own history, which a continuation of another conversation on the session
-      // must not read.
-      this.toolResultHandler.noteTurnOnGmi(gmiForTurn, streamContext.conversationId);
-
       await withAgentOSSpan('agentos.gmi.process_turn_stream', async (span) => {
         span?.setAttribute('agentos.stream_id', agentOSStreamId);
         span?.setAttribute('agentos.gmi_id', gmiInstanceIdForChunks);
@@ -1050,6 +1022,9 @@ export class AgentOSOrchestrator {
         responseText: gmi ? 'Processing complete.' : 'Processing ended.',
       };
 
+      const normalizedUsage = normalizeUsage(finalGMIStateForResponse.usage);
+      turnMetricsUsage = normalizedUsage;
+
       // The turn stops for the host by the rule its continuations share; the calls a final output lists ran, or were
       // refused, in the GMI's own tool rounds.
       const pauseCalls = externalToolPauseCalls(finalGMIStateForResponse);
@@ -1058,24 +1033,20 @@ export class AgentOSOrchestrator {
         // The continuation's FINAL_RESPONSE carries the record of the hop that served this output.
         keepPausedMemoryRecall(finalGMIStateForResponse, streamContext);
 
-        if (conversationContext) {
-          await this.toolResultHandler.persistPendingExternalToolRequest(
-            agentOSStreamId,
-            streamContext,
-            gmiInstanceIdForChunks,
-            pauseCalls,
-            finalGMIStateForResponse.responseText ||
-              'Agent requires tool execution before it can complete the turn.'
-          );
-        }
-
+        if (meteredOperationId) streamContext.spend = { operationId: meteredOperationId, attempt: spendAttempt };
+        const pending = await this.toolResultHandler.persistPendingExternalToolRequest(
+          agentOSStreamId, streamContext, gmiInstanceIdForChunks, pauseCalls, finalGMIStateForResponse,
+          'Agent requires tool execution before it can complete the turn.',
+        );
+        if (!pending.awaitingClearance) pauseCurrentTurn(streamContext.conversationId);
         // One request reaches the host, after the pause is saved, naming the calls as the turn saved them: the GMI's
         // own when it streamed one request for exactly these calls, and the turn's otherwise.
         const streamedRequest = streamedRequestForPause(streamedHostToolCallRequests, pauseCalls);
         if (streamedRequest) {
           await this.chunkTransformer.transformAndPushGMIChunk(agentOSStreamId, streamContext, {
             ...streamedRequest,
-            content: pauseCalls,
+            content: structuredClone(pending.toolCalls),
+            ...(pending.awaitingClearance ? { metadata: { ...streamedRequest.metadata, rationale: pending.rationale } } : {}),
           });
         } else {
           await this.chunks.pushChunk(
@@ -1085,10 +1056,8 @@ export class AgentOSOrchestrator {
             currentPersonaId,
             false,
             {
-              toolCalls: pauseCalls,
-              rationale:
-                finalGMIStateForResponse.responseText ||
-                'Agent requires tool execution before it can complete the turn.',
+              toolCalls: structuredClone(pending.toolCalls),
+              rationale: pending.rationale,
               executionMode: 'external',
               requiresExternalToolResult: true,
               metadata: buildToolCallChunkMetadata(streamContext),
@@ -1106,18 +1075,6 @@ export class AgentOSOrchestrator {
         );
       }
 
-      const normalizedUsage = normalizeUsage(finalGMIStateForResponse.usage);
-      if (normalizedUsage) {
-        turnMetricsUsage = {
-          totalTokens: normalizedUsage.totalTokens,
-          promptTokens: normalizedUsage.promptTokens,
-          completionTokens: normalizedUsage.completionTokens,
-          totalCostUSD:
-            typeof normalizedUsage.totalCostUSD === 'number'
-              ? normalizedUsage.totalCostUSD
-              : undefined,
-        };
-      }
       if (finalGMIStateForResponse.error) {
         turnMetricsStatus = 'error';
       }
@@ -1195,27 +1152,7 @@ export class AgentOSOrchestrator {
         await this.toolResultHandler.clearPendingExternalToolRequest(conversationContext);
       }
 
-      if (
-        typeof finalGMIStateForResponse.responseText === 'string' &&
-        finalGMIStateForResponse.responseText.trim() &&
-        longTermMemoryFeedbackPayload !== undefined &&
-        typeof this.dependencies.longTermMemoryRetriever?.recordRetrievalFeedback === 'function'
-      ) {
-        const feedbackQueryText = prepared.longTermMemoryQueryText ?? '';
-
-        try {
-          await this.dependencies.longTermMemoryRetriever.recordRetrievalFeedback({
-            queryText: feedbackQueryText,
-            responseText: finalGMIStateForResponse.responseText,
-            feedbackPayload: longTermMemoryFeedbackPayload,
-          });
-        } catch (feedbackError: any) {
-          console.warn(
-            `AgentOSOrchestrator: Failed to record long-term memory feedback for stream ${agentOSStreamId}.`,
-            feedbackError
-          );
-        }
-      }
+      await this.turnPipeline.recordRetrievalFeedback(streamContext, finalGMIStateForResponse.responseText);
 
       // Persist assistant output into ConversationContext for durable memory / prompt reconstruction: the reply, as a
       // continuation stores it, and never the calls of the GMI's own tool rounds, whose results only the GMI holds.
@@ -1312,10 +1249,7 @@ export class AgentOSOrchestrator {
         personaId: currentPersonaId,
       });
       const taskOutcomeAlert = this.telemetry.maybeBuildAlert(taskOutcomeKpi);
-      console.error(
-        `AgentOSOrchestrator: Error during _processTurnInternal for stream ${agentOSStreamId}:`,
-        gmiErr
-      );
+      console.error(`AgentOSOrchestrator: the turn of stream ${agentOSStreamId} failed:`, gmiErr);
       await this.chunks.pushChunk(
         agentOSStreamId,
         AgentOSResponseChunkType.METADATA_UPDATE,
@@ -1356,7 +1290,7 @@ export class AgentOSOrchestrator {
       // next turn sends the model no call without its result
       await this.toolResultHandler.endPauseOfFailedStream(agentOSStreamId, conversationContext, currentPersonaId);
     } finally {
-      if (turnTimer !== undefined) clearTimeout(turnTimer);
+      timer.clear();
       clearInterval(leaseTimer);
       // The turn counts when it finished, when it stopped for a tool the host runs (its continuation reserves nothing)
       // or when any of its text reached the stream before an error; a turn that failed before any output is released,
@@ -1442,6 +1376,7 @@ export class AgentOSOrchestrator {
       guards.onContinuationTaken,
       guards.emitGuardrailMemory,
       guards.premiseCoordinator,
+      guards.releaseHostClaim,
     );
   }
 

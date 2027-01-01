@@ -1562,153 +1562,149 @@ In the package source:
 
 ## Full runtime: [`AgentOS`](https://github.com/framerslab/agentos/blob/master/src/api/AgentOS.ts)
 
-```ts
-import { AgentOS, AgentOSResponseChunkType } from '@framers/agentos';
-import { createTestAgentOSConfig } from '@framers/agentos';
+Mark a tool with `runBy: 'host'` when your application needs to run it. Here the
+application keeps the booking calendar. The model requests a room, the runtime
+checks the call, and the callback looks up the room and returns the result.
 
-const agent = new AgentOS();
-await agent.initialize(
-  await createTestAgentOSConfig({
-    tools: {
-      open_profile: {
-        description: 'Load a saved profile record by ID.',
-        inputSchema: {
-          type: 'object',
-          properties: { profileId: { type: 'string' } },
-          required: ['profileId'],
-        },
-        execute: async ({ profileId }) => ({
-          success: true,
-          output: { profile: { id: profileId, preferredTheme: 'solarized' } },
-        }),
-      },
+```ts
+import {
+  AgentOS,
+  AgentOSResponseChunkType,
+  processRequestWithExternalTools,
+} from '@framers/agentos';
+
+const tools = {
+  booking: {
+    runBy: 'host' as const,
+    description: 'Look up the booking for a room.',
+    parameters: {
+      type: 'object',
+      properties: { room: { type: 'string' } },
+      required: ['room'],
     },
-  })
-);
-
-for await (const chunk of agent.processRequest({
+  },
+};
+const agent = await AgentOS.create({ tools });
+const bookings = new Map([['Oak', 'Booked until noon']]);
+const input = {
   userId: 'user-1',
   sessionId: 'session-1',
-  textInput: 'Explain how TCP handshakes work',
+  textInput: 'Is the Oak room booked?',
+};
+
+for await (const chunk of processRequestWithExternalTools(agent, input, async ({ toolCall }) => {
+  const room = toolCall.arguments.room;
+  return { toolOutput: bookings.get(room) ?? 'Available' };
 })) {
-  if (chunk.type === AgentOSResponseChunkType.TEXT_DELTA) {
-    process.stdout.write(chunk.textDelta);
+  if (chunk.type === AgentOSResponseChunkType.FINAL_RESPONSE) {
+    console.log(chunk.finalResponseText);
   }
 }
 ```
 
-`AgentOSConfig.tools` accepts the same three forms as the high-level
-helpers: named tool maps, [`ExternalToolRegistry`](https://github.com/framerslab/agentos/blob/master/src/api/runtime/externalToolRegistry.ts) (`Record`, `Map`, or
-iterable), and prompt-only `ToolDefinitionForLLM[]`. AgentOS normalizes those
-inputs during `initialize(...)` and registers them into the shared
-[`ToolOrchestrator`](https://github.com/framerslab/agentos/blob/master/src/core/tools/ToolOrchestrator.ts), so direct `processRequest()` turns can plan against and
-execute them without helper wrappers. If a config-registered tool collides with
-an extension or pack tool name, the config tool wins at registration time.
+A tool with `execute` runs inside the turn. Giving a definition both `execute`
+and `runBy: 'host'` raises a `TypeError`. A plain definition with neither still
+returns success. The runtime checks permissions, any required approval and
+arguments before handing a call to the host. A refusal goes back to the model.
+When a step asks for both kinds of tool, the callback gets only the host calls.
+The next model request carries the results of both kinds together.
+Use `parameters` or `inputSchema` for the input schema. If you supply both,
+they must describe the same schema. The handler receives the checked arguments.
+A null argument list means no arguments.
 
-If those external tool calls are AgentOS-registered tools, prefer
-`processRequestWithRegisteredTools(...)`. It executes the registered tools with
-the correct live-turn [`ToolExecutionContext`](https://github.com/framerslab/agentos/blob/master/src/core/tools/ITool.ts) and resumes the stream for you:
+`AgentOSConfig.tools` accepts named tool maps, an
+[`ExternalToolRegistry`](https://github.com/framerslab/agentos/blob/master/src/api/runtime/externalToolRegistry.ts)
+(record, map or iterable), or prompt-only `ToolDefinitionForLLM[]`. The runtime
+registers them in the shared
+[`ToolOrchestrator`](https://github.com/framerslab/agentos/blob/master/src/core/tools/ToolOrchestrator.ts).
+A configured tool takes precedence over an extension or pack with the same name.
+
+### Choosing a handler
+
+- `processRequestWithExternalTools()` calls your callback once per host call,
+  in order, and returns all the results of a pause together.
+- `processRequestWithRegisteredTools()` looks up each host call in
+  `externalTools`, then tries `fallbackExternalToolHandler`. A per-call entry
+  overrides the configured entry of the same name. A registered runtime tool
+  sent to the helper gets an error. Only the turn can run it.
+- With `processRequest()` alone, act only on chunks for which
+  `isActionableToolCallRequestChunk(chunk)` is true. Send the results back with
+  `handleToolResult()` or `handleToolResults()`.
+
+The registered helper gives each handler a
+[`ToolExecutionContext`](https://github.com/framerslab/agentos/blob/master/src/core/tools/ITool.ts).
+For the booking definition above, the registry can supply just a function.
 
 ```ts
-import {
-  AgentOS,
-  AgentOSResponseChunkType,
-  processRequestWithRegisteredTools,
-} from '@framers/agentos';
+import { processRequestWithRegisteredTools } from '@framers/agentos';
 
-const agent = await AgentOS.create();
-
-for await (const chunk of processRequestWithRegisteredTools(agent, {
-  userId: 'user-1',
-  sessionId: 'session-1',
-  textInput: 'Search memory for my preferences',
-})) {
-  if (chunk.type === AgentOSResponseChunkType.TEXT_DELTA) {
-    process.stdout.write(chunk.textDelta);
-  }
+const externalTools = {
+  booking: async ({ room }: Record<string, string>) => ({
+    success: true,
+    output: bookings.get(room) ?? 'Available',
+  }),
+};
+for await (const chunk of processRequestWithRegisteredTools(agent, input, { externalTools })) {
+  if (chunk.type === AgentOSResponseChunkType.FINAL_RESPONSE) console.log(chunk.finalResponseText);
 }
 ```
 
-If a live turn can mix AgentOS-registered tools with a stable host-managed tool
-map, either configure `externalTools` once on `AgentOS.initialize(...)` or pass
-`externalTools` to `processRequestWithRegisteredTools(...)`. It can be a
-record, `Map`, or iterable of tool-like executors, and only missing tool names
-will run through that host registry. Per-call `externalTools` override the
-configured registry by tool name. Use `externalTools` for helper-level fallback
-execution; use `AgentOSConfig.tools` when the tool should be permanently
-registered and prompt-visible on direct runtime turns too.
-If an `externalTools` entry also provides `description` and `inputSchema`, the
-helper offers it to the model for that request's turn alone. Requests that
-overlap can use the same name with different descriptions, schemas and
-functions. Execution-only entries without prompt metadata still work for
-fallback execution, but they are not visible to the model up front.
+An `externalTools` entry with a function, `description` and `inputSchema` whose
+name is free is offered to the model for that request's turn alone and runs
+inside the turn. A function alone supplies no schema to the model. Use `tools`
+to declare the host call. Requests that overlap can use the same name with
+different descriptions, schemas and functions. A team launched from the turn
+runs in separate sessions and does not inherit the tool.
+`agent.listExternalToolsForLLM()` lists configured entries with prompt metadata.
+`formatToolDefinitionsForOpenAI()` and `formatExternalToolsForOpenAI()` convert
+definitions or a registry to function schemas.
 
-If you need fully dynamic routing instead of a fixed tool map, keep using
-`fallbackExternalToolHandler`.
+### Continuing after a restart
 
-For custom host-managed tools, keep using `processRequestWithExternalTools(...)`
-and provide your own execution callback.
-
-If you are building a lower-level/custom GMI path and only need prompt-visible
-host tool schemas, configure `AgentOSConfig.externalTools` and call
-`agent.listExternalToolsForLLM()`. That returns only the prompt-aware host
-tools. You can turn those into raw OpenAI-style function schemas with
-`formatToolDefinitionsForOpenAI(...)` or directly from the registry with
-`formatExternalToolsForOpenAI(...)`.
-
-`processRequestWithExternalTools(...)` is the simplest path while the same
-AgentOS runtime stays alive. For restart-safe external tool execution, AgentOS
-also persists actionable external pauses into the conversation metadata. A fresh
-runtime can recover the pending request with
-`getPendingExternalToolRequest(conversationId, userId)` and continue on a new
-stream with `resumeExternalToolRequest(...)`:
-
-If the pending tool calls are AgentOS-registered tools, prefer
-`resumeExternalToolRequestWithRegisteredTools(...)`. It executes the registered
-tools with the correct resume-time [`ToolExecutionContext`](https://github.com/framerslab/agentos/blob/master/src/core/tools/ITool.ts) and then resumes the
-stream for you.
+With conversational persistence enabled, open the same conversation store in
+the new runtime. Read the pending request and supply the results yourself with
+`resumeExternalToolRequest()`, or use `resumeExternalToolRequestWithRegisteredTools()`
+to run the saved calls through the same registry and fallback rules.
 
 ```ts
-import {
-  AgentOS,
-  AgentOSResponseChunkType,
-  resumeExternalToolRequestWithRegisteredTools,
-} from '@framers/agentos';
+import { resumeExternalToolRequestWithRegisteredTools } from '@framers/agentos';
 
-const agent = await AgentOS.create();
-const pending = await agent.getPendingExternalToolRequest('conv-1', 'user-1');
-
+const pending = await agent.getPendingExternalToolRequest('session-1', 'user-1');
 if (pending) {
-  for await (const chunk of resumeExternalToolRequestWithRegisteredTools(agent, pending, {
-    organizationId: 'org-123',
-  })) {
-    if (chunk.type === AgentOSResponseChunkType.TEXT_DELTA) {
-      process.stdout.write(chunk.textDelta);
-    }
+  for await (const chunk of resumeExternalToolRequestWithRegisteredTools(agent, pending, { externalTools })) {
+    if (chunk.type === AgentOSResponseChunkType.FINAL_RESPONSE) console.log(chunk.finalResponseText);
   }
 }
 ```
 
-If a persisted pause can mix AgentOS-registered tools with a stable
-host-managed tool map, either configure `externalTools` once on
-`AgentOS.initialize(...)` or pass `externalTools` to
-`resumeExternalToolRequestWithRegisteredTools(...)`. The helper will execute
-the registered tool calls itself and only delegate missing tool names to that
-host registry before resuming the stream. Per-call `externalTools` override the
-configured registry by tool name.
-Entries with `description` and `inputSchema` are offered to the model for the
-resumed turn alone, its follow-up calls included. Requests that overlap can use
-the same name. A tool that the runtime itself has under the name takes
-precedence.
+The step limit and usage cover the whole turn, including any pauses. Each
+continuation gets a fresh time limit. A live stream keeps the prepared prompt
+and the turn's options except its abort signal. A restart recovers the
+conversation, the turn's messages and tool results, context overrides, execution policy,
+`temperature`, `topP`, `maxTokens`, the full `responseFormat` and the step count.
+The resume uses the original model and provider unless you choose another.
+Pass `structuredReply` and `applicationNote` again after a restart. They stay
+in memory only.
 
-If you need fully dynamic routing instead of a fixed tool map, keep using
-`fallbackExternalToolHandler`.
+The pending request holds the calls to run, whose they are and the completion
+settings. Only the runtime reads the turn record. With conversation persistence
+off it stays in this process. With persistence on, the stored record keeps
+message parts as text, with `[image]` for each picture. A live continuation
+still sees the pictures. After a restart the model sees the text alone.
 
-For custom host-managed tools that are not registered in AgentOS, keep using
-`resumeExternalToolRequest(...)` directly and supply your own tool results.
+An `externalTools` entry with a `description` and an `inputSchema` is offered to
+the model for the resumed turn alone, its follow-up calls included.
+Both the live helper and `resumeExternalToolRequestWithRegisteredTools()`
+claim the calls before running a function. A handler that throws leaves the pause available to retry.
 
-This recovery path assumes the conversation store is still available after the
-original process exits.
+With output guards, read the model's text from the guarded stream. The request
+has a fixed `rationale`. Until the guards release the request, the pending
+lookup returns `null` and a resume fails. A blocked request stays unavailable.
+If the process stops before clearance, the next turn closes the unfinished pause.
+
+When a pause reaches the host, requests already waiting for that conversation
+receive `SYS_INVALID_STATE`. Other conversations in the session keep their
+places. A new request sent after the pause can still end it.
 
 A pause is resumed once. When the conversation no longer holds the pause the
 snapshot names (its results were passed on its stream, an output guardrail
@@ -1728,7 +1724,9 @@ GMI, so it changes neither the conversation nor that GMI: the `preferredModelId`
 `preferredProviderId` a refused resume names are not recorded. Read the pending
 request again with `getPendingExternalToolRequest(...)` before a retry.
 
-Pass every result of a pause together: a call the results leave out is answered
+Send each result once, with the id and name of its call. A duplicate id or
+a wrong name yields `SYS_INVALID_STATE` and leaves the pause open.
+Pass the results together. The runtime records them in call order. A call the results leave out is answered
 with a tool result that says it has none (code `EXTERNAL_TOOL_NOT_RUN`), in the
 conversation and in the results the GMI reads when it takes results together
 (`IGMI.handleToolResults()`, as the shipped `GMI` does), and so is each call of
@@ -1744,17 +1742,14 @@ it. A resume whose `organizationId` the runtime refuses (a single-tenant
 runtime with `strictOrganizationIsolation` and another organization) leaves the
 pause as it was too, and so does a new turn the runtime refuses before it
 records its input, for such an organization or because its turn plan fails.
-A continuation that fails after the conversation recorded
-its results keeps them, and a pause that a turn or a continuation saved before
-it failed (the store refuses that save) ends the way a new turn ends one, since
-the host never read its request.
+The conversation saves the assistant message and its pending request together.
+A refused write leaves neither. Taking the pause saves all the results and
+clears the request together. A later failure leaves those results in place.
+Append-only stores recover the pause from a message whose calls have no answers.
 
-The once-only rule holds within one AgentOS instance. Each instance keeps a
-conversation in memory and saves it whole, so two instances that resume one
-pause at the same time both resume it, and the later save overwrites the
-earlier one. A deployment that runs several instances over one conversation
-store sends each conversation's turns, tool results and resumes to one
-instance at a time. Within one instance, iterating `processRequest()` for a
+Resume each conversation from one process at a time. The store has no lock
+between processes. Route its turns, results and resumes to one instance.
+Within one instance, iterating `processRequest()` for a
 conversation while its continuation or resume is producing output rejects with
 `AgentOSServiceError` and code `SYS_INVALID_STATE`. The runtime also checks during
 turn setup. A refusal during GMI acquisition or later setup arrives as an
@@ -1764,7 +1759,11 @@ untouched.
 Retry when the continuation finishes producing output. This includes a
 continuation that saves another pause for the host. The host can start a new
 turn while a tool from that pause runs, and the new turn ends the pause.
-Reader lifetime does not affect this rule.
+The continuation joins the session queue before taking the results. With
+output guards, later requests wait for the guarded reply as they do on an
+ordinary turn. A continuation that cannot enter the queue returns
+`SYS_INVALID_STATE` and leaves the pause open. A helper does not keep the
+results of its functions then, so a retry runs them again.
 
 A turn claims the conversation just before it starts a persona refresh. If a
 continuation has already claimed the pause, the turn is refused before

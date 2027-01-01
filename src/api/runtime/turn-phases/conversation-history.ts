@@ -45,9 +45,16 @@ export function assembleConversationHistory(input: ConversationHistoryPhaseInput
 
   let historyForPrompt = rawHistory.filter((m) => m && !excludeRoles.has(m.role));
 
+  const paused = input.gmiInput.metadata?.pausedTurn;
+  if (paused) {
+    // All messages from this input onwards come from the turn record, including earlier pauses.
+    const start = historyForPrompt.findIndex(message => message.id === paused.inputMessageId);
+    historyForPrompt = start < 0 ? [] : historyForPrompt.slice(0, start);
+  }
+
   // Deduplicate: remove the last user message if it matches the current inbound
   const last = historyForPrompt[historyForPrompt.length - 1];
-  if (last?.role === MessageRole.USER) {
+  if (!paused && last?.role === MessageRole.USER) {
     const content = typeof last.content === 'string' ? last.content.trim() : '';
     const inbound =
       input.gmiInput.type === GMIInteractionType.TEXT && typeof input.gmiInput.content === 'string'

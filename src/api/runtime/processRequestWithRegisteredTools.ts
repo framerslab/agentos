@@ -2,12 +2,9 @@ import type { UserContext } from '../../cognition/substrate/IGMI';
 import type { ToolExecutionContext } from '../../core/tools/ITool';
 import type { IAgentOS } from '../interfaces/IAgentOS';
 import type { AgentOSInput } from '../types/AgentOSInput';
-import { registeredToolRefusal } from './registeredToolPermission';
-import { AgentOSServiceError } from '../errors';
-import { GMIErrorCode } from '../../core/utils/errors.js';
+import { executeRegisteredHostCall } from './registeredToolPermission';
 import {
   buildScopedExternalToolContextParts,
-  executeExternalToolFromRegistry,
   mergeExternalToolRegistries,
   normalizeOptionalString,
   registerTemporaryExternalTools,
@@ -36,16 +33,9 @@ export interface RegisteredExternalToolExecutionOptions {
    * Optional correlation ID override. Defaults to the tool call ID.
    */
   correlationId?: string;
-  /**
-   * Optional fallback for actionable external tool calls that are not
-   * registered in AgentOS. Use this when the same turn can mix
-   * AgentOS-registered tools with custom host-managed tools.
-   */
+  /** Runs a host call when the external registry has no entry for it. */
   fallbackExternalToolHandler?: AgentOSExternalToolHandler;
-  /**
-   * Optional map, array, or iterable of host-managed external tools to use
-   * when a tool name is not registered in AgentOS itself.
-   */
+  /** Host handlers by tool name. A per-call entry overrides a configured entry. */
   externalTools?: ExternalToolRegistry;
 }
 
@@ -62,11 +52,7 @@ function resolveExternalToolsForRuntime(
   return mergeExternalToolRegistries(agentos.getExternalToolRegistry?.(), registry);
 }
 
-/**
- * Builds the `ToolExecutionContext` for a host-managed external tool call that
- * should execute against AgentOS's registered tool registry during a live
- * `processRequest(...)` stream.
- */
+/** Builds the context for a host tool on a live stream. */
 export function buildRegisteredExternalToolExecutionContext(
   input: AgentOSInput,
   context: Pick<AgentOSExternalToolHandlerContext, 'requestChunk' | 'toolCall'>,
@@ -105,11 +91,7 @@ export function buildRegisteredExternalToolExecutionContext(
   };
 }
 
-/**
- * Creates an external-tool handler that executes AgentOS-registered tools with
- * the correct live-turn execution context, then optionally falls back to a
- * host-provided external tool registry or dynamic callback.
- */
+/** Routes host calls to the external registry, then to the fallback handler. */
 export function createRegisteredExternalToolHandler(
   agentos: Pick<IAgentOS, 'getToolOrchestrator'> &
     Partial<Pick<IAgentOS, 'getExternalToolRegistry'>>,
@@ -118,82 +100,19 @@ export function createRegisteredExternalToolHandler(
 ): AgentOSExternalToolHandler {
   const externalTools = resolveExternalToolsForRuntime(agentos, options.externalTools);
 
-  return async ({ agentos: runtime, streamId, requestChunk, toolCall }) => {
-    const orchestrator = agentos.getToolOrchestrator();
-    const tool = await orchestrator.getTool(toolCall.name);
-    const executionContext = buildRegisteredExternalToolExecutionContext(input, { requestChunk, toolCall }, options);
-    const refusal = registeredToolRefusal(orchestrator, executionContext.personaId, toolCall.name, tool, externalTools);
-    if (refusal) return refusal;
-    if (!tool) {
-      const registryExecution = await executeExternalToolFromRegistry(
-        externalTools,
-        toolCall.name,
-        toolCall.arguments,
-        executionContext,
-        {
-          errorOrigin: 'createRegisteredExternalToolHandler',
-          failureMessage: `Failed to execute external tool '${toolCall.name}' from externalTools registry`,
-        }
-      );
-      if (registryExecution) {
-        return registryExecution;
-      }
-
-      if (options.fallbackExternalToolHandler) {
-        try {
-          return await options.fallbackExternalToolHandler({
-            agentos: runtime,
-            streamId,
-            requestChunk,
-            toolCall,
-          });
-        } catch (error: unknown) {
-          throw AgentOSServiceError.wrap(
-            error,
-            GMIErrorCode.TOOL_ERROR,
-            `Failed to execute fallback external tool '${toolCall.name}'`,
-            'createRegisteredExternalToolHandler'
-          );
-        }
-      }
-
-      throw new AgentOSServiceError(
-        `Registered external tool '${toolCall.name}' is not available.`,
-        GMIErrorCode.RESOURCE_NOT_FOUND,
-        {
-          streamId: requestChunk.streamId,
-          toolCallId: toolCall.id,
-          toolName: toolCall.name,
-        },
-        'createRegisteredExternalToolHandler'
-      );
-    }
-
-    try {
-      const execution = await tool.execute(toolCall.arguments, executionContext);
-
-      return {
-        toolOutput: execution.output,
-        isSuccess: execution.success,
-        errorMessage: execution.error,
-      };
-    } catch (error: unknown) {
-      throw AgentOSServiceError.wrap(
-        error,
-        GMIErrorCode.TOOL_ERROR,
-        `Failed to execute registered external tool '${toolCall.name}'`,
-        'createRegisteredExternalToolHandler'
-      );
-    }
-  };
+  const fallback = options.fallbackExternalToolHandler;
+  return (context) => executeRegisteredHostCall(
+    agentos.getToolOrchestrator(),
+    context.toolCall,
+    buildRegisteredExternalToolExecutionContext(input, context, options),
+    externalTools,
+    context.streamId,
+    'createRegisteredExternalToolHandler',
+    fallback ? () => fallback(context) : undefined,
+  );
 }
 
-/**
- * Runs a full `AgentOS.processRequest(...)` turn and executes any actionable
- * external tool pauses against AgentOS's registered tools automatically.
- * Missing tool names can optionally fall back to `externalTools` or
- * `fallbackExternalToolHandler`.
- */
+/** Runs a turn and answers each host pause through the external registry or fallback handler. */
 export async function* processRequestWithRegisteredTools(
   agentos: RegisteredToolRuntime,
   input: AgentOSInput,

@@ -136,6 +136,11 @@ export interface SpendSettleRequest {
    */
   attempt?: number;
   usage?: SpendUsage;
+  /**
+   * A continuation reports only its new usage in `usage`. Replace the recorded total for the
+   * consumed attempt with this cumulative value, without changing the reservation or its units.
+   */
+  continuationTotal?: SpendUsage;
   now?: number;
 }
 

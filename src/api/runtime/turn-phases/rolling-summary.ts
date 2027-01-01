@@ -4,6 +4,7 @@
  */
 
 import type { ConversationContext } from '../../../core/conversation/ConversationContext';
+import type { GMIPausedTurn } from '../../../cognition/substrate/IGMI';
 import type { AIModelProviderManager } from '../../../core/llm/providers/AIModelProviderManager';
 import {
   maybeCompactConversationMessages,
@@ -41,6 +42,8 @@ export interface RollingSummaryPhaseInput {
   modelProviderManager: AIModelProviderManager;
   /** The turn's stop: it aborts the summary's model call, and the turn goes on without one. */
   signal?: AbortSignal;
+  /** Read the state with no new messages to compact. */
+  resume?: GMIPausedTurn;
 }
 
 export interface RollingSummaryPhaseResult {
@@ -123,8 +126,10 @@ export async function executeRollingSummaryPhase(
 
       const stateKey = input.rollingSummaryStateKey;
       const compaction = await maybeCompactConversationMessages({
-        messages: input.conversationContext.getAllMessages() as any,
-        sessionMetadata: input.conversationContext.getAllMetadata() as any,
+        messages: input.resume ? [] : input.conversationContext.getAllMessages() as any,
+        sessionMetadata: input.resume?.appendOnlyPrompt
+          ? { [stateKey]: input.resume.appendOnlyPrompt.summaryState }
+          : input.conversationContext.getAllMetadata() as any,
         config: configForTurn,
         llmCaller: ({ providerId, modelId, messages, options }) =>
           llmCaller({ providerId, modelId, messages, options }),

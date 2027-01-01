@@ -67,7 +67,7 @@ describe('resumeExternalToolRequestWithRegisteredTools', () => {
     } satisfies ToolExecutionContext);
   });
 
-  it('executes pending registered tools in order', async () => {
+  it('answers pending host tools in order with the saved context', async () => {
     const observedContexts: ToolExecutionContext[] = [];
     const tools = new Map<string, ITool>([
       [
@@ -108,11 +108,12 @@ describe('resumeExternalToolRequestWithRegisteredTools', () => {
 
     const agentos = {
       getToolOrchestrator: () => ({
-        getTool: vi.fn(async (toolName: string) => tools.get(toolName)),
+        getTool: vi.fn(async () => undefined),
       }),
     };
 
     const results = await executePendingExternalToolCalls(agentos as any, pendingRequest, {
+      externalTools: tools,
       organizationId: 'org-alpha',
       userContext: {
         skillLevel: 'expert',
@@ -157,7 +158,7 @@ describe('resumeExternalToolRequestWithRegisteredTools', () => {
     ).rejects.toBeInstanceOf(AgentOSServiceError);
   });
 
-  it('executes pending registered tools and resumes the stream', async () => {
+  it('refuses a pending runtime tool and resumes with the error', async () => {
     const tool = {
       id: 'memory-search-v1',
       name: 'memory_search',
@@ -205,6 +206,7 @@ describe('resumeExternalToolRequestWithRegisteredTools', () => {
       )
     );
 
+    expect(tool.execute).not.toHaveBeenCalled();
     expect(agentos.resumeExternalToolRequest).toHaveBeenCalledWith(
       expect.objectContaining({
         conversationId: 'conv-pending',
@@ -213,9 +215,9 @@ describe('resumeExternalToolRequestWithRegisteredTools', () => {
         {
           toolCallId: 'tool-1',
           toolName: 'memory_search',
-          toolOutput: { results: [{ content: 'Org prefers shortcuts.' }] },
-          isSuccess: true,
-          errorMessage: undefined,
+          toolOutput: null,
+          isSuccess: false,
+          errorMessage: expect.stringContaining('runs inside the turn'),
         },
       ],
       {
@@ -547,9 +549,9 @@ describe('resumeExternalToolRequestWithRegisteredTools', () => {
         {
           toolCallId: 'tool-1',
           toolName: 'memory_search',
-          toolOutput: { results: [{ content: 'Org prefers shortcuts.' }] },
-          isSuccess: true,
-          errorMessage: undefined,
+          toolOutput: null,
+          isSuccess: false,
+          errorMessage: expect.stringContaining('runs inside the turn'),
         },
         {
           toolCallId: 'tool-3',
