@@ -150,7 +150,7 @@ interface Checkpoint {
 }
 ```
 
-`state` holds the `input`, `scratch`, `artifacts` and `diagnostics` partitions; the `memory` partition is not saved. The runtime never sets `memorySnapshot`, and a resumed run starts with an empty memory view and fresh diagnostics. `pendingEdges` lists the edges a node chose when its checkpoint was taken after it ran, and is empty otherwise.
+`state` holds the `input`, `scratch`, `artifacts` and `diagnostics` partitions. The runtime never sets `memorySnapshot`, so a resumed run starts with an empty memory view. Diagnostics start fresh unless you pass a patch, which starts from the saved diagnostics. `pendingEdges` lists the edges a node chose when its checkpoint was taken after it ran, and is empty otherwise.
 
 `nodeResults` holds the results recorded when the checkpoint was saved: those of the nodes in `visitedNodes` and, in the checkpoint of a run that a node interrupted, that node's, as in the checkpoint saved before an expansion that came after a `write`, `external` or `human` node (see [The Checkpoint Before an Expansion](#the-checkpoint-before-an-expansion)). A result recorded later reaches only the checkpoints saved after it, so a resume or a fork from an earlier checkpoint runs the nodes after it again, and a human node among them asks again.
 
@@ -275,11 +275,19 @@ for await (const event of graph.stream(input)) {
 const result = await graph.resume(runId!);
 ```
 
-The same API applies to compiled `workflow()` and `mission()` graphs. The `resume()` of `AgentGraph` and `mission()` accepts a second `patch` argument and does not apply it; patch state with `fork()` instead. A mission refuses a run that visited a step it does not have. One with `style: 'llm'` takes only the runs it started itself, so after a restart give the mission the saved plan with `.planner({ plan })` ([Resuming a run](./MISSION_API.md#resuming-a-run)):
+On a compiled `AgentGraph` or `mission()`, pass a patch to continue the same run with a reviewer's answer. The runtime marks the suspended human step complete. A refusal stops the run only if [the graph routes on the answer](../architecture/AGENT_GRAPH.md#humannode).
 
 ```typescript
-const result = await workflow.resume(checkpointId);
-const result = await missionCompiled.resume(checkpointId);
+await graph.resume(runId!, { artifacts: { review: { approved: false } } });
+```
+
+`resume(id, patch)` merges the top-level fields of `input`, `scratch`, `artifacts` and `diagnostics` into a copy of the saved state before routing. As in `fork()`, a non-object value such as a text input replaces the partition. Other state fields are ignored. The original checkpoint stays intact. The next checkpoint saves the change under the same run id. If the process stops before then, pass the patch again. To keep the original run separate, use [`fork(checkpointId, patch)`](#time-travel-with-fork) and resume the new run id.
+
+A compiled `workflow()` takes only the id. A mission refuses a run that visited a step it does not have. One with `style: 'llm'` takes only the runs it started itself, so after a restart give the mission the saved plan with `.planner({ plan })` ([Resuming a run](./MISSION_API.md#resuming-a-run)).
+
+```typescript
+const workflowResult = await workflow.resume(checkpointId);
+const missionResult = await missionCompiled.resume(checkpointId);
 ```
 
 ## When a Save or an Edge Throws

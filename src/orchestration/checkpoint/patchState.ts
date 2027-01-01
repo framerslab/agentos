@@ -5,7 +5,7 @@ import type { Checkpoint } from './ICheckpointStore.js';
 const isObject = (value: unknown): value is Record<PropertyKey, unknown> => typeof value === 'object' && value !== null;
 
 /**
- * Lay a fork's fields over the copy of each saved partition. Where one side is no object (a text input, a run started
+ * Lay a patch over the copy of each saved partition. Where one side is no object (a text input, a run started
  * with none), there is nothing to merge, and the patch is the new value.
  */
 export function patchCheckpointState(state: Checkpoint['state'], patch: Partial<GraphState>): void {

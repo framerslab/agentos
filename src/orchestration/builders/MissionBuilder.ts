@@ -486,13 +486,13 @@ export class CompiledMission {
   }
 
   /**
-   * Resume a previously interrupted run from its latest checkpoint.
+   * Resume the same run on its original steps. The next checkpoint saves the patched state.
    *
    * @param checkpointId - Either the original run id or an exact checkpoint id.
-   * @param _patch       - Optional partial `GraphState` to merge before resuming (reserved).
+   * @param patch        - Fields to merge into the saved input, scratch, artifacts and diagnostics.
    * @returns The final `GraphState.artifacts` value once execution completes.
    */
-  async resume(checkpointId: string, _patch?: Partial<GraphState>): Promise<unknown> {
+  async resume(checkpointId: string, patch?: Partial<GraphState>): Promise<unknown> {
     const savedPlan = `pass the plan the run was made with as planner({ plan })`;
     if (this.planLimit !== undefined && !this.planned) {
       throw new Error(`To resume mission "${this.config.name}", ${savedPlan}.`);
@@ -510,7 +510,7 @@ export class CompiledMission {
         throw new Error(`Run "${checkpoint.runId}" was not made with this mission's steps. To resume it, ${savedPlan}.`);
       }
     }
-    return this.createRuntime().resume(ir, checkpointId);
+    return this.createRuntime().resume(ir, checkpointId, patch);
   }
 
   /**

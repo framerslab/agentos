@@ -37,6 +37,28 @@ const defaultPlanner = {
 // ---------------------------------------------------------------------------
 
 describe('mission() API', () => {
+  it('a step after a suspended review reads the patch passed to resume()', async () => {
+    const compiled = mission('review')
+      .input(inputSchema)
+      .goal('Summarise the review of {{topic}}')
+      .returns(outputSchema)
+      .planner({ plan: { steps: [
+        { id: 'review', action: 'human_input', description: 'What needs changing?', phase: 'validate' },
+        { id: 'summary', action: 'reasoning', description: 'Report the review.', phase: 'deliver' },
+      ] } })
+      .compile({ deps: {
+        gmiExecutor: async (_config, state) => ({ success: true, output: (state.input as { topic: string }).topic }),
+      } });
+
+    let runId = '';
+    for await (const event of compiled.stream({ topic: 'release notes' })) {
+      if (event.type === 'run_start') runId = event.runId;
+      if (event.type === 'interrupt') break;
+    }
+    const input = { topic: 'release dates' };
+    expect(await compiled.resume(runId, { input })).toEqual({ summary: input.topic });
+  });
+
   // -------------------------------------------------------------------------
   // Test 1: basic compile
   // -------------------------------------------------------------------------

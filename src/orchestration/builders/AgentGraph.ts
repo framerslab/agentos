@@ -410,20 +410,16 @@ export class CompiledAgentGraph<TState extends GraphState = GraphState> {
   }
 
   /**
-   * Resume a previously interrupted run from its latest persisted checkpoint.
-   *
-   * The `patch` argument is accepted for API compatibility with future resume-with-patch
-   * support; it is not forwarded to the runtime in the current implementation.
+   * Resume the same run without rewriting its checkpoint. A suspended human node
+   * counts as complete. Route on the patched answer to stop on a refusal.
    *
    * @param checkpointId - Either the original run id or an exact checkpoint id.
-   * @param patch        - Reserved for future use: optional partial state override.
+   * @param patch        - Fields to merge into the saved input, scratch, artifacts and diagnostics.
    * @returns The final `GraphState.artifacts` value after resumption completes.
    * @throws {Error} When no checkpoint exists for the given identifier.
    */
   async resume(checkpointId: string, patch?: Partial<TState>): Promise<unknown> {
-    // `patch` is not yet forwarded — tracked for implementation in a future PR.
-    void patch;
-    return this.runtime.resume(this.ir, checkpointId);
+    return this.runtime.resume(this.ir, checkpointId, patch);
   }
 
   /**
