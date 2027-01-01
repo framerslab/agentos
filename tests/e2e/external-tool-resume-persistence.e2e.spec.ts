@@ -122,6 +122,10 @@ describe('External tool resume persistence e2e', () => {
     vi.spyOn(PromptEngine.prototype, 'initialize').mockResolvedValue(undefined);
     vi.spyOn(PromptEngine.prototype, 'clearCache').mockResolvedValue(undefined);
     vi.spyOn(GMIManager.prototype, 'initialize').mockResolvedValue(undefined);
+    vi.spyOn(GMIManager.prototype, 'getPersonaDefinition').mockReturnValue({
+      id: 'test-persona', name: 'Test Persona', version: '1.0.0', description: 'Searches memory.',
+      baseSystemPrompt: 'You are a memory-aware assistant.',
+    });
     vi.spyOn(GMIManager.prototype, 'shutdown').mockResolvedValue(undefined);
   });
 

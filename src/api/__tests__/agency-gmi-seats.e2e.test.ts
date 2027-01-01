@@ -48,7 +48,7 @@ afterEach(() => {
 });
 
 describe('agency() seats served by GMIs', () => {
-  it.each(['agent', 'sessionSeat'])('reads a %s stream failure after text only when saving runs', async kind => {
+  it.each(['agent', 'sessionSeat'])('reads a %s stream failure after text', async kind => {
     // Use the real Anthropic transport beside this file's scripted OpenAI provider.
     const model = 'claude-sonnet-5-5';
     const config = { provider: 'anthropic', model, apiKey: key(), fallbackProviders: [] };
@@ -88,7 +88,11 @@ describe('agency() seats served by GMIs', () => {
       await expect(stream.result).rejects.toBe(failure);
       expect(calls).toBe(1);
       expect(await checkpointStore.list('checks')).toEqual([]);
-      const result = await agency(options).stream('Check.').result;
+      const unsaved = agency(options).stream('Check.');
+      const live: unknown[] = [];
+      for await (const part of unsaved.fullStream) live.push(part);
+      expect(live).toContainEqual(expect.objectContaining({ type: 'error', agent: 'reviewer' }));
+      const result = await unsaved.result;
       expect(result.agentCalls.map(call => call.output)).toEqual(['Half', 'Done']);
       expect(calls).toBe(3);
     } finally {

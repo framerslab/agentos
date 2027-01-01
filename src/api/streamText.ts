@@ -10,6 +10,7 @@
 import { randomUUID } from 'node:crypto';
 import { interruptibleStream, streamStop } from '../utils/interruptibleStream.js';
 import { createProviderManager } from './model.js';
+import { markStream } from './streamBuffer.js';
 import { assertCircuitClosed, routeCall } from './runtime/callRoute.js';
 import { holdsAnswer, noAnswerError } from './runtime/noAnswer.js';
 import { stepProviderOptions } from './runtime/stepRequest.js';
@@ -370,7 +371,7 @@ function formatPlanForPrompt(plan: Plan): string {
  */
 export function streamText(opts: GenerateTextOptions): StreamTextResult {
   // A call with guards runs its input and output stages once, around every leg (runtime/textGuardrails).
-  if (opts.guards && !opts.__guardRun) return guardedStreamText(opts, streamText);
+  if (opts.guards && !opts.__guardRun) return markStream(guardedStreamText(opts, streamText));
   // Planning, prompt mode, native steps and recursive fallback legs all
   // inherit the same stop through the request options.
   const stop = streamStop(opts.abortSignal);
@@ -1809,7 +1810,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
     },
   };
 
-  return {
+  return markStream({
     textStream: textStreamIterable,
     fullStream: fullStreamIterable,
     text: textPromise,
@@ -1824,5 +1825,5 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
     refusal: refusalPromise,
     cacheDiagnostics: cacheDiagnosticsPromise,
     providerMessageId: providerMessageIdPromise,
-  };
+  });
 }

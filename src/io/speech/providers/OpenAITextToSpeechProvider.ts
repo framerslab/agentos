@@ -4,8 +4,8 @@ import type {
   SpeechVoice,
   TextToSpeechProvider,
 } from '../types.js';
-import { OpenAIKeyPool, type OpenAIKeyPoolOptions } from '../../../core/providers/OpenAIKeyPool.js';
-import { isQuotaError } from '../../../core/providers/quotaErrors.js';
+import type { OpenAIKeyPoolOptions } from '../../../core/providers/OpenAIKeyPool.js';
+import { OpenAIBatchTTS } from '../../voice-pipeline/providers/OpenAIBatchTTS.js';
 
 /** The refusal `synthesize()` throws when neither the call nor the provider names a model. */
 const NO_MODEL_MESSAGE =
@@ -28,6 +28,8 @@ export interface OpenAITextToSpeechProviderConfig {
   apiKey: string;
   /** Selection strategy for a comma-separated key list. */
   keyPool?: OpenAIKeyPoolOptions;
+  /** Time in milliseconds for each key attempt, including the upload. @default 60000 */
+  timeoutMs?: number;
 
   /**
    * Base URL for the OpenAI API. Override for proxies, Azure OpenAI, or
@@ -163,11 +165,7 @@ export class OpenAITextToSpeechProvider implements TextToSpeechProvider {
    */
   public readonly supportsStreaming = true;
 
-  /** Fetch implementation — injected for testability, defaults to global fetch. */
-  private readonly fetchImpl: typeof fetch;
-
-  /** API key pool for round-robin rotation and quota failover. */
-  private readonly keyPool: OpenAIKeyPool;
+  private readonly batch: OpenAIBatchTTS;
 
   /**
    * Creates a new OpenAITextToSpeechProvider.
@@ -184,8 +182,13 @@ export class OpenAITextToSpeechProvider implements TextToSpeechProvider {
    * ```
    */
   constructor(private readonly config: OpenAITextToSpeechProviderConfig) {
-    this.fetchImpl = config.fetchImpl ?? fetch;
-    this.keyPool = new OpenAIKeyPool(config.apiKey, this.id, config.keyPool);
+    this.batch = new OpenAIBatchTTS({
+      apiKey: config.apiKey,
+      providerId: this.id,
+      ...(config.keyPool ? { keyPool: config.keyPool } : {}),
+      ...(config.fetchImpl ? { fetchImpl: config.fetchImpl } : {}),
+      ...(config.timeoutMs !== undefined ? { timeoutMs: config.timeoutMs } : {}),
+    });
   }
 
   /**
@@ -235,30 +238,18 @@ export class OpenAITextToSpeechProvider implements TextToSpeechProvider {
     const outputFormat = options.outputFormat ?? 'mp3';
 
     const url = `${this.config.baseUrl ?? 'https://api.openai.com/v1'}/audio/speech`;
-    const body = JSON.stringify({
-      model,
-      voice,
-      input: text,
-      response_format: outputFormat,
-      speed: options.speed,
-    });
-    const { response, readErrorText } = await this.keyPool.fetch((key) =>
-      this.fetchImpl(url, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${key}`,
-          'Content-Type': 'application/json',
-        },
-        body,
-      })
+    const audioBuffer = await this.batch.request(
+      {
+        model,
+        voice,
+        input: text,
+        response_format: outputFormat,
+        ...(options.speed !== undefined ? { speed: options.speed } : {}),
+      },
+      (status, detail) => `OpenAI TTS synthesis failed (${status}): ${detail}`,
+      url,
     );
 
-    if (!response.ok) {
-      const message = await readErrorText();
-      throw new Error(`OpenAI TTS synthesis failed (${response.status}): ${message}`);
-    }
-
-    const audioBuffer = Buffer.from(await response.arrayBuffer());
     return {
       audioBuffer,
       mimeType: mimeTypeForOutput(outputFormat),

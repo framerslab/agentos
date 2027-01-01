@@ -208,6 +208,8 @@ export interface AgentOSAgencyUpdateChunk extends AgentOSResponseChunk {
     workflowId: string;
     conversationId?: string;
     seats: Array<{
+      /** The workflow step that owns this seat, even when several steps share a role. */
+      taskId: string;
       roleId: string;
       gmiInstanceId: string;
       personaId: string;

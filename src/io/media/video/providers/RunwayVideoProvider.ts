@@ -36,6 +36,7 @@
 
 import type { IVideoGenerator } from '../IVideoGenerator.js';
 import { ApiKeyPool } from '../../../../core/providers/ApiKeyPool.js';
+import { pollOnSameKey } from '../../../../core/providers/jobPoll.js';
 import { hasVideoImage, videoImageToUrl } from '../videoInputs.js';
 import type {
   VideoGenerateRequest,
@@ -247,11 +248,12 @@ export class RunwayVideoProvider implements IVideoGenerator {
     if (request.durationSec !== undefined) body.duration = request.durationSec;
     if (request.aspectRatio) body.ratio = request.aspectRatio;
 
-    // Step 1: Submit
-    const taskId = await this._submitTask('text_to_video', body);
+    // One key for the whole job: the vendor ties a job to the account that started it.
+    const apiKey = this.keyPool.next();
+    const taskId = await this._submitTask('text_to_video', body, apiKey);
 
     // Step 2: Poll until done
-    const task = await this._pollTask(taskId);
+    const task = await this._pollTask(taskId, apiKey);
 
     // Step 3: Extract result
     return this._buildResult(task, model);
@@ -312,11 +314,12 @@ export class RunwayVideoProvider implements IVideoGenerator {
     if (request.durationSec !== undefined) body.duration = request.durationSec;
     if (request.aspectRatio) body.ratio = request.aspectRatio;
 
-    // Step 1: Submit
-    const taskId = await this._submitTask('image_to_video', body);
+    // One key for the whole job: the vendor ties a job to the account that started it.
+    const apiKey = this.keyPool.next();
+    const taskId = await this._submitTask('image_to_video', body, apiKey);
 
     // Step 2: Poll until done
-    const task = await this._pollTask(taskId);
+    const task = await this._pollTask(taskId, apiKey);
 
     // Step 3: Extract result
     return this._buildResult(task, model);
@@ -357,13 +360,13 @@ export class RunwayVideoProvider implements IVideoGenerator {
    * @throws {Error} If the submission request fails.
    * @internal
    */
-  private async _submitTask(endpoint: string, body: Record<string, unknown>): Promise<string> {
+  private async _submitTask(endpoint: string, body: Record<string, unknown>, apiKey: string): Promise<string> {
     const url = `${this._config.baseURL}/${endpoint}`;
 
     const response = await fetch(url, {
       method: 'POST',
       headers: {
-        Authorization: `Bearer ${this.keyPool.next()}`,
+        Authorization: `Bearer ${apiKey}`,
         'Content-Type': 'application/json',
       },
       body: JSON.stringify(body),
@@ -391,17 +394,16 @@ export class RunwayVideoProvider implements IVideoGenerator {
    * @throws {Error} If the task fails or polling times out.
    * @internal
    */
-  private async _pollTask(taskId: string): Promise<RunwayTaskStatus> {
+  private async _pollTask(taskId: string, apiKey: string): Promise<RunwayTaskStatus> {
     const startedAt = Date.now();
 
     while (Date.now() - startedAt < this._config.timeoutMs) {
       const url = `${this._config.baseURL}/tasks/${taskId}`;
 
-      const response = await fetch(url, {
-        headers: {
-          Authorization: `Bearer ${this.keyPool.next()}`,
-        },
-      });
+      const response = await pollOnSameKey(
+        () => fetch(url, { headers: { Authorization: `Bearer ${apiKey}` } }),
+        { deadline: startedAt + this._config.timeoutMs, pauseMs: this._config.pollIntervalMs },
+      );
 
       if (!response.ok) {
         const errorText = await response.text();

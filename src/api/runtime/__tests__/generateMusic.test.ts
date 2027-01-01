@@ -155,17 +155,6 @@ describe('generateMusic', () => {
     expect(result.audio[0].url).toContain('stable-audio.example.com');
   });
 
-  it('auto-detects provider from SUNO_API_KEY env var', async () => {
-    process.env.SUNO_API_KEY = 'env-suno-key';
-
-    const result = await generateMusic({
-      prompt: 'Electronic dance music',
-    });
-
-    expect(result.provider).toBe('suno');
-    expect(result.audio).toHaveLength(1);
-  });
-
   it('throws when no provider is configured', async () => {
     delete process.env.SUNO_API_KEY;
     delete process.env.UDIO_API_KEY;

@@ -766,7 +766,7 @@ The agency system enables multi-agent coordination across seven strategies (defi
 
 ### Workflow DAG
 
-The orchestration engine compiles workflow definitions into directed acyclic graphs for parallel execution:
+`startWorkflow()` starts the steps with no dependencies and returns the initial snapshot. Independent steps can run together. In this example, analysis waits for both research and data collection. The engine rejects definitions with cycles.
 
 ```mermaid
 graph TD
@@ -775,10 +775,39 @@ graph TD
     A --> C[Task C: Analysis]
     B --> C
     C --> D[Task D: Report]
-    D --> Review{HITL Review}
+    D --> Review{Human review}
     Review -->|Approved| End[End]
-    Review -->|Rejected| C
 ```
+
+Before calling `startWorkflow()`, the host must authenticate the caller and verify that they may act for `createdByUserId` in the specified `conversationId` and `organizationId`.
+
+Pass `organizationId` in the start options or on the input. The options take precedence. Direct starts and chat turns use the same `tenantRouting` defaults and isolation checks. The store must keep that ID with the workflow. If a read after creation loses or changes it, the engine cancels the workflow and rejects the start with `WORKFLOW_STORE_LOST_ORGANIZATION` before announcing any steps. GMI turns carry the ID in their metadata and tools receive it in `sessionData.organizationId`.
+
+The engine marks steps `ready` automatically. A human step stays `blocked` until the host answers with `applyWorkflowTaskUpdates()`. The host supplies the task ID, the status (`completed`, `failed` or `skipped`) and any output or error. An unknown task ID rejects the entire batch with `SYS_INVALID_ARGUMENT`. If the host ends a running step, the runtime ignores its result and keeps the host's decision. A `tool` step holds its slot until the tool returns, including any time spent waiting for approval. For a running GMI seat, the owner's open conversation receives the new status in an `AGENCY_UPDATE`.
+
+While the workflow is open, a host can send `ready` to start a `pending` step even before its dependencies finish, schedule a `ready` step again or retry a `failed` step. Only one call runs for that step at a time. A retry leaves previously skipped steps alone. The engine ignores `ready` for `in_progress`, `completed`, `skipped` or `blocked` steps and for any step in a completed, errored or cancelled workflow.
+
+An extension returns `WorkflowTaskStatus.READY` to say "not yet". The runtime frees the slot and calls the extension again one second later. An extension that polls more slowly should wait inside its own call. Returning `IN_PROGRESS` hands the step to the host, which ends it with `applyWorkflowTaskUpdates()`.
+
+When the host ends an extension step, the runtime frees the slot immediately. A retry can start only once the previous call returns, so the extension must stop when its `signal` aborts. An extension that ignores the signal can still cause side effects.
+
+Session IDs starting with `workflow:` are reserved for workflow steps. Each GMI step gets a temporary session. It neither reads nor writes the conversation's history or memory. It can search shared documents, and the output guards see those sources. The workflow records the reply only after the guards accept it. In `agencyState.seats` and `listAgencies()`, workflow seats are keyed by task ID. Each seat in an `AGENCY_UPDATE` names both `taskId` and `roleId`, so two steps can share a role and keep separate previews.
+
+The runtime starts a waiting step when all its dependencies have completed or the host has skipped them. A GMI step receives the workflow's `context` and its direct dependencies' outputs after its instructions. If a step fails, the engine skips its pending dependents and passes the failure along to their pending dependents. Each skipped step names the failed step in `metadata.skippedBecause`. Independent steps continue.
+
+If a guard refuses any tool call requested by a GMI step, the step fails with `GUARDRAIL_BLOCKED` even if the model then gives an acceptable answer. Pending dependents are skipped.
+
+If approval is denied, the approval request fails or the caller lacks permission, the model receives the refusal as the tool result. It can ask again with a different amount or take another approach. The step completes with the answer the model gives. Use a `tool` step when a refusal must stop dependent steps. A refusal inside a team launched by the step reaches the step as part of the team's result.
+
+When only blocked steps and their dependents remain, the workflow is `awaiting_input`. Once all steps have ended, the workflow is `errored` if any step failed and `completed` otherwise. A workflow with no steps completes immediately.
+
+A request's `workflowRequest` starts once the chat turn passes validation and its stream is registered. Only open streams for the workflow's named user and conversation receive `WORKFLOW_UPDATE` and `AGENCY_UPDATE` chunks. A workflow started without a user or with a placeholder ID (`anonymous_user`, `anonymous`, `guest` or a blank ID) sends no progress to any stream, so use `getWorkflowProgress(workflowId)` to read its state. Each batch of changes sends one workflow snapshot. Read progress after the chat reply with `getWorkflow(workflowId)` or `getWorkflowProgress(workflowId)`.
+
+A custom store must create a workflow atomically and reject a duplicate ID with `GMIErrorCode.ALREADY_EXISTS`. If the store saves a task but fails to save its seat, the engine retries the seat once and logs a second failure. If the engine cannot append its own events, it logs the failure and still notifies local listeners, so the stored event history may have gaps. A host call to `recordEvents()` rejects a failed append and notifies listeners only after the store accepts the events.
+
+If the store rejects the initial step read, the claim, a GMI step's seat or the result write, the runtime retries that operation for about half a minute. Retrying a result write never repeats the call. After a longer outage the runtime logs the failure and leaves the step as stored. Once the store recovers, the host can send `ready` again for a step that is still `ready`. A step that is still `in_progress` no longer has a call behind it: the host ends it with `completed`, `failed` or `skipped`, or sends `failed` and then `ready` to run it again.
+
+Shutdown returns interrupted steps to `ready` alongside queued steps. A persistent workflow store keeps the workflow `running`. After a restart, register the same definition and use the same store. The runtime does not resume steps automatically. Find the workflow with `listWorkflows()` and call `applyWorkflowTaskUpdates(workflowId, [{ taskId, status: 'ready' }])` for each `ready` step. Do this from one process: a store has no conditional write, so two processes that both send `ready` for a step can both run it. The resumed workflow counts toward `maxConcurrentWorkflows` and keeps that definition even if the host later registers another under the same ID. An interrupted tool runs again from the start and can repeat a side effect.
 
 Workflow definitions live in `orchestration/workflows/` with these key types:
 - [`WorkflowDefinition`](https://github.com/framerslab/agentos/blob/master/src/orchestration/workflows/WorkflowTypes.ts) -- The declarative task graph
@@ -908,7 +937,7 @@ const weatherTool: ITool = {
 
 1. LLM emits a `tool_call` chunk with name and arguments
 2. `ToolOrchestrator` resolves the tool by name from its registry
-3. [`ToolPermissionManager`](https://github.com/framerslab/agentos/blob/master/src/core/tools/permissions/ToolPermissionManager.ts) checks persona capabilities and user subscription. With `toolPermissionManagerConfig.strictCapabilityChecking: false` it skips the capability check, for the list of tools a persona is offered and for the call; a tool that names a capability then runs for every persona
+3. [`ToolPermissionManager`](https://github.com/framerslab/agentos/blob/master/src/core/tools/permissions/ToolPermissionManager.ts) checks the persona's `toolIds` and capabilities and the user's subscription. For a persona with a nonempty list, the orchestrator checks every step of a composed tool before starting the first one. With `toolPermissionManagerConfig.strictCapabilityChecking: false`, a tool that names a capability is available to every persona whose `toolIds`, if any, allow it. Subscription checks still apply.
 4. If `hasSideEffects` and the orchestrator's `hitl.enabled` is set, [`HumanInteractionManager`](https://github.com/framerslab/agentos/blob/master/src/orchestration/hitl/HumanInteractionManager.ts) gates the execution
 5. [`ToolExecutor`](https://github.com/framerslab/agentos/blob/master/src/core/tools/ToolExecutor.ts) validates arguments against `inputSchema` and calls `execute()`
 6. Result is formatted as [`ToolCallResult`](https://github.com/framerslab/agentos/blob/master/src/cognition/substrate/IGMI.ts) and fed back to the LLM

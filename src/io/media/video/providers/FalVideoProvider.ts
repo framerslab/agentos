@@ -69,7 +69,6 @@
  * @see {@link FalImageProvider} for the image counterpart.
  */
 
-import { trimEnd } from '../../../../core/utils/trimCharacters.js';
 import type { IVideoGenerator } from '../IVideoGenerator.js';
 import type {
   VideoGenerateRequest,
@@ -77,6 +76,7 @@ import type {
   VideoResult,
 } from '../types.js';
 import { ApiKeyPool } from '../../../../core/providers/ApiKeyPool.js';
+import { runFalQueueJob } from '../../falQueue.js';
 import {
   addProviderInputs,
   getVideoProviderOptions,
@@ -144,42 +144,6 @@ export interface FalVideoProviderConfig {
 // ---------------------------------------------------------------------------
 
 /**
- * Response from the Fal.ai queue submission endpoint.
- * @internal
- */
-interface FalSubmitResponse {
-  /** Unique request ID for polling. */
-  request_id: string;
-  /** URL to poll for the request's status. */
-  status_url?: string | null;
-  /** URL of the request's result. */
-  response_url?: string | null;
-}
-
-/**
- * The queue URLs for one submitted request.
- * @internal
- */
-interface FalRequestUrls {
-  requestId: string;
-  statusUrl: string;
-  responseUrl: string;
-}
-
-/**
- * Response from the Fal.ai status polling endpoint.
- * @internal
- */
-interface FalStatusResponse {
-  /** Current status: 'IN_QUEUE', 'IN_PROGRESS' or 'COMPLETED'. */
-  status: string;
-  /** Error message; present only when the request failed. */
-  error?: string;
-  /** Error category; present only when the request failed. */
-  error_type?: string;
-}
-
-/**
  * Response from the Fal.ai result endpoint (fetched after COMPLETED).
  * @internal
  */
@@ -200,16 +164,6 @@ interface FalVideoResultResponse {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-/**
- * Sleep for the specified number of milliseconds.
- * Used between poll requests to avoid rate-limiting.
- * @param ms - Duration in milliseconds.
- * @internal
- */
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
 
 /**
  * Whether a model takes `duration` as a string enum. fal's Kling and MiniMax
@@ -480,142 +434,18 @@ export class FalVideoProvider implements IVideoGenerator {
       }
     }
 
-    // Three-step flow: submit -> poll -> fetch
-    const urls = await this._submitTask(model, body);
-    await this._pollStatus(urls);
-    const result = await this._fetchResult(urls);
-
-    return this._buildResult(result, model, urls.requestId);
-  }
-
-  /**
-   * Submit a generation task to the Fal.ai queue.
-   *
-   * @param model - Full model path.
-   * @param body - Model input.
-   * @returns The request id and the status and result URLs.
-   *
-   * @throws {Error} If the submission request fails.
-   * @internal
-   */
-  private async _submitTask(model: string, body: Record<string, unknown>): Promise<FalRequestUrls> {
-    const url = `${this._config.baseURL}/${model}`;
-
-    const response = await fetch(url, {
-      method: 'POST',
-      headers: {
-        Authorization: `Key ${this.keyPool.next()}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(body),
+    const { requestId, result } = await runFalQueueJob<FalVideoResultResponse>({
+      baseURL: this._config.baseURL,
+      model,
+      body,
+      apiKey: this.keyPool.next(),
+      kind: 'video',
+      pollIntervalMs: this._config.pollIntervalMs,
+      timeoutMs: this._config.timeoutMs,
+      failureMessage: ({ requestId, error, errorType }) =>
+        `Fal.ai video generation failed for request ${requestId}${errorType ? ` [${errorType}]` : ''}${error ? `: ${error}` : '.'}`,
     });
-
-    if (!response.ok) {
-      const errorText = await response.text();
-      throw new Error(`Fal.ai video generation submission failed (${response.status}): ${errorText}`);
-    }
-
-    const data = (await response.json()) as FalSubmitResponse;
-    if (!data.request_id) {
-      throw new Error('Fal.ai submission response missing request_id.');
-    }
-
-    // Status and result live on the app path, without any endpoint sub-path.
-    const appPath = model.split('/').slice(0, 2).join('/');
-    const requestBase = `${this._config.baseURL}/${appPath}/requests/${data.request_id}`;
-
-    return {
-      requestId: data.request_id,
-      statusUrl: this._onBaseURL(data.status_url) ?? `${requestBase}/status`,
-      responseUrl: this._onBaseURL(data.response_url) ?? requestBase,
-    };
-  }
-
-  /**
-   * Keep a queue URL on the configured base URL. fal answers with its own
-   * host; when `baseURL` points at a gateway on another origin, the URL's path
-   * is moved onto `baseURL` so the polls and the result fetch go through it.
-   *
-   * @param url - A URL from the submit response.
-   * @returns The URL to request, or `undefined` when none was given.
-   * @internal
-   */
-  private _onBaseURL(url: string | null | undefined): string | undefined {
-    if (!url) return undefined;
-    try {
-      const target = new URL(url);
-      if (target.origin === new URL(this._config.baseURL).origin) return url;
-      return `${trimEnd(this._config.baseURL, '/')}${target.pathname}${target.search}`;
-    } catch {
-      return undefined;
-    }
-  }
-
-  /**
-   * Poll the Fal.ai status endpoint until the task completes or times out.
-   *
-   * @param urls - The request's queue URLs.
-   *
-   * @throws {Error} If the generation fails or times out.
-   * @internal
-   */
-  private async _pollStatus(urls: FalRequestUrls): Promise<void> {
-    const startedAt = Date.now();
-
-    while (Date.now() - startedAt < this._config.timeoutMs) {
-      const response = await fetch(urls.statusUrl, {
-        headers: {
-          Authorization: `Key ${this.keyPool.next()}`,
-        },
-      });
-
-      if (!response.ok) {
-        const errorText = await response.text();
-        throw new Error(`Fal.ai status polling failed (${response.status}): ${errorText}`);
-      }
-
-      const data = (await response.json()) as FalStatusResponse;
-
-      if (data.status === 'COMPLETED' || data.status === 'FAILED') {
-        if (data.error || data.status === 'FAILED') {
-          const reason = data.error ? `: ${data.error}` : '.';
-          const kind = data.error_type ? ` [${data.error_type}]` : '';
-          throw new Error(`Fal.ai video generation failed for request ${urls.requestId}${kind}${reason}`);
-        }
-        return;
-      }
-
-      // 'IN_QUEUE' or 'IN_PROGRESS' — wait before next poll
-      await sleep(this._config.pollIntervalMs);
-    }
-
-    throw new Error(
-      `Fal.ai video generation timed out after ${this._config.timeoutMs}ms for request ${urls.requestId}.`,
-    );
-  }
-
-  /**
-   * Fetch the completed generation result from the request's result URL.
-   *
-   * @param urls - The request's queue URLs.
-   * @returns The generation result with video URL.
-   *
-   * @throws {Error} If the result fetch fails.
-   * @internal
-   */
-  private async _fetchResult(urls: FalRequestUrls): Promise<FalVideoResultResponse> {
-    const response = await fetch(urls.responseUrl, {
-      headers: {
-        Authorization: `Key ${this.keyPool.next()}`,
-      },
-    });
-
-    if (!response.ok) {
-      const errorText = await response.text();
-      throw new Error(`Fal.ai result fetch failed (${response.status}): ${errorText}`);
-    }
-
-    return (await response.json()) as FalVideoResultResponse;
+    return this._buildResult(result, model, requestId);
   }
 
   /**

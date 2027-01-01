@@ -4,6 +4,7 @@
  * @module AgentOS/Agency
  */
 
+import { ownValue, setOwn } from '../../core/utils/propertyPath.js';
 import { uuidv4 } from '../../core/utils/uuid.js';
 
 import type { ILogger } from '../../core/logging/ILogger.js';
@@ -33,7 +34,7 @@ function copyPlainData<T>(value: T, copies: Map<object, unknown> = new Map()): T
   if (prototype !== Object.prototype && prototype !== null) return value;
   const copy: Record<string, unknown> = {};
   copies.set(value, copy);
-  for (const [key, item] of Object.entries(value)) copy[key] = copyPlainData(item, copies);
+  for (const [key, item] of Object.entries(value)) setOwn(copy, key, copyPlainData(item, copies));
   return copy as T;
 }
 
@@ -174,16 +175,17 @@ export class AgencyRegistry {
   /**
    * Registers or updates a seat inside the agency.
    * @param args - Seat registration payload.
+   * @param seatId - Workflow task ID when several steps can share the role.
    * @returns Updated agency session after the seat registration.
    * @throws {Error} When attempting to register against an unknown agency.
    */
-  public registerSeat(args: AgencySeatRegistrationArgs): AgencySession {
+  public registerSeat(args: AgencySeatRegistrationArgs, seatId = args.roleId): AgencySession {
     const session = this.getAgency(args.agencyId);
     if (!session) {
       throw new Error(`AgencyRegistry.registerSeat called with unknown agencyId '${args.agencyId}'.`);
     }
     const now = new Date().toISOString();
-    const existingSeat = session.seats[args.roleId];
+    const existingSeat = ownValue(session.seats, seatId);
     const seat: AgencySeatState = {
       roleId: args.roleId,
       gmiInstanceId: args.gmiInstanceId,
@@ -192,7 +194,7 @@ export class AgencyRegistry {
       attachedAt: now,
       history: existingSeat?.history ?? [],
     };
-    session.seats[args.roleId] = seat;
+    setOwn(session.seats, seatId, seat);
     session.updatedAt = now;
     this.logger?.debug?.('Registered Agency seat', {
       agencyId: args.agencyId,
@@ -265,7 +267,7 @@ export class AgencyRegistry {
     if (!session) {
       return undefined;
     }
-    const seat = session.seats[roleId];
+    const seat = ownValue(session.seats, roleId);
     if (!seat) {
       return undefined;
     }

@@ -797,7 +797,7 @@ it('refuses malformed checkpoints before a callback or request', async () => {
   const t = team({ on: { agentStart: e => { starts.push(e); } } });
   const first = original.seats[0];
   for (const patch of [
-    { v: 2 }, { next: 1 }, { mode: 'other' }, { seats: [] }, { seats: [{ ...first, output: 3 }] },
+    { v: 2 }, { next: 1 }, { mode: 'other' }, { answer: null }, { seats: [] }, { seats: [{ ...first, output: 3 }] },
     { seats: [first, first] }, { seats: [{ ...first, usage: null }] },
     { seats: [{ ...first, usage: { ...first.usage, totalTokens: '7' } }] },
     { seats: [{ ...first, usage: { ...first.usage, cacheReadTokens: '1' } }] },

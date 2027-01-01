@@ -1,4 +1,6 @@
 import type { CapabilityDescriptor, CapabilityDiscoveryResult } from '../../cognition/discovery/types.js';
+import type { IToolOrchestrator } from '../../core/tools/IToolOrchestrator.js';
+import type { PermissionCheckContext } from '../../core/tools/permissions/IToolPermissionManager.js';
 import type { AgentOSInput } from '../types/AgentOSInput.js';
 import { ownValue, setOwn } from '../../core/utils/propertyPath.js';
 
@@ -200,11 +202,49 @@ export function filterCapabilityDiscoveryResultByDisabledSkills(
     return result;
   }
 
+  return rebuildDiscoveryResult(result, filteredTier1Base, filteredTier2);
+}
+
+/** Rebuild the prompt from the caller's permitted matches. The index's category text covers every persona. */
+export async function discoveryForCaller(
+  result: CapabilityDiscoveryResult,
+  orchestrator: IToolOrchestrator | undefined,
+  caller: Omit<PermissionCheckContext, 'tool'>,
+): Promise<CapabilityDiscoveryResult> {
+  if (!orchestrator?.checkToolPermission || !orchestrator.hasPersonaToolList?.(caller.personaId)) return result;
+  const offered = await orchestrator.listAvailableTools(caller);
+  const names = new Set(offered.map((tool) => tool.name));
+  // An extension may be indexed before it is loaded. Ask about its catalog entry only until it is registered.
+  for (const { capability } of [...result.tier1, ...result.tier2]) {
+    if (capability.kind !== 'tool' || capability.sourceRef.type !== 'extension' || names.has(capability.name)) continue;
+    if (await orchestrator.getTool(capability.name)) continue;
+    const permission = await orchestrator.checkToolPermission({
+      ...caller,
+      tool: {
+        id: capability.id, name: capability.name, displayName: capability.displayName,
+        description: capability.description, inputSchema: capability.fullSchema ?? { type: 'object' },
+        execute: async () => ({ success: false, error: 'Extension is not loaded.' }),
+      },
+    });
+    if (permission.isAllowed) names.add(capability.name);
+  }
+  const visible = ({ capability }: { capability: CapabilityDescriptor }) =>
+    (capability.kind !== 'tool' && capability.kind !== 'emergent-tool') || names.has(capability.name);
+  return rebuildDiscoveryResult(result, result.tier1.filter(visible), result.tier2.filter(visible), names);
+}
+
+/** Renumber the remaining matches and count only what the next prompt contains. */
+function rebuildDiscoveryResult(
+  result: CapabilityDiscoveryResult,
+  filteredTier1Base: CapabilityDiscoveryResult['tier1'],
+  filteredTier2: CapabilityDiscoveryResult['tier2'],
+  offered?: ReadonlySet<string>,
+): CapabilityDiscoveryResult {
   const filteredTier1 = filteredTier1Base.map((item, index) => ({
     ...item,
     summaryText: renumberTier1Summary(item.summaryText, index + 1),
   }));
-  const filteredTier0 = buildTier0FromFilteredResults(filteredTier1, filteredTier2);
+  const filteredTier0 = buildTier0FromFilteredResults(filteredTier1, filteredTier2, offered);
 
   const tokenEstimate = {
     tier0Tokens: estimateDiscoveryTokens(filteredTier0),
@@ -350,6 +390,7 @@ function estimateDiscoveryTokens(text: string): number {
 function buildTier0FromFilteredResults(
   tier1: CapabilityDiscoveryResult['tier1'],
   tier2: CapabilityDiscoveryResult['tier2'],
+  offered?: ReadonlySet<string>,
 ): string {
   const uniqueCapabilities = new Map<string, CapabilityDescriptor>();
 
@@ -375,7 +416,8 @@ function buildTier0FromFilteredResults(
   )) {
     lines.push(`- ${capitalizeDiscoveryCategory(category)}: ${names.slice(0, 4).join(', ')} (${names.length})`);
   }
-  lines.push('Use discover_capabilities tool to get details on any capability.');
+  if (!offered || offered.has('discover_capabilities')) lines.push('Use discover_capabilities tool to get details on any capability.');
+  if (offered?.has('load_capability_extension')) lines.push('Use load_capability_extension to activate a loadable curated extension at runtime.');
   return lines.join('\n');
 }
 

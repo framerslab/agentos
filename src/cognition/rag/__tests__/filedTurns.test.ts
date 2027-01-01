@@ -78,6 +78,9 @@ describe('filed turns in a data source many people share', () => {
     expect(await contents(made, { metadataFilter: { userId: 'bob' } })).toEqual(['b']);
     expect(await contents(made, { metadataFilter: { userId: { $eq: 'bob' } } })).toEqual(['b']);
     expect(await contents(made, { metadataFilter: { userId: 'bob' }, forUserId: 'alice' })).toEqual([]);
+    // An explicit empty forUserId (used by workflow seats) blocks fallback to metadataFilter.userId or userId.
+    expect(await contents(made, { metadataFilter: { userId: 'bob' }, forUserId: '' })).toEqual([]);
+    expect(await contents(made, { userId: 'bob', forUserId: '' })).toEqual([]);
   });
 });
 

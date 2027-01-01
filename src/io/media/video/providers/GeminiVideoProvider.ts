@@ -103,6 +103,7 @@ import type {
   GeneratedVideo,
 } from '../types.js';
 import { ApiKeyPool } from '../../../../core/providers/ApiKeyPool.js';
+import { pollOnSameKey } from '../../../../core/providers/jobPoll.js';
 import {
   checkedRequest,
   EgressRefusedError,
@@ -438,6 +439,7 @@ export class GeminiVideoProvider implements IVideoGenerator {
 
     const model = request.modelId || this._config.defaultModelId;
     const timeoutMs = this._config.timeoutMs;
+    const deadline = Date.now() + timeoutMs;
     const signal = AbortSignal.timeout(timeoutMs);
     // One key for the whole call: a Files API file belongs to the project of
     // the key that generated it (https://ai.google.dev/api/files).
@@ -492,7 +494,7 @@ export class GeminiVideoProvider implements IVideoGenerator {
       for (const video of result.videos) {
         if (video.base64 || !video.url) continue;
         const fileUri = video.url;
-        video.base64 = await this._downloadFile(fileUri, signal, apiKey);
+        video.base64 = await this._downloadFile(fileUri, signal, deadline, apiKey);
         delete video.url;
         video.providerMetadata = { ...video.providerMetadata, fileUri };
       }
@@ -659,12 +661,13 @@ export class GeminiVideoProvider implements IVideoGenerator {
    *
    * @param fileUri - The URI the interaction gave (`files/{id}` or a full URL).
    * @param signal - The call's deadline.
+   * @param deadline - When retries must stop, in milliseconds since the epoch.
    * @param apiKey - The key that generated the file; its project owns it.
    * @returns The video bytes as base64.
    * @throws {Error} If the file fails processing or a request is refused.
    * @internal
    */
-  private async _downloadFile(fileUri: string, signal: AbortSignal, apiKey: string): Promise<string> {
+  private async _downloadFile(fileUri: string, signal: AbortSignal, deadline: number, apiKey: string): Promise<string> {
     const match = /(?:^|\/)files\/([^/?#:]+)/.exec(fileUri);
     if (!match) {
       throw new Error(`Gemini video generation returned a video URI that names no file: ${fileUri}`);
@@ -672,11 +675,12 @@ export class GeminiVideoProvider implements IVideoGenerator {
     const name = `files/${match[1]}`;
     const fileUrl = `${this._config.baseURL}/${name}`;
 
+    const read = (url: string) => pollOnSameKey(
+      () => fetch(url, { headers: { 'x-goog-api-key': apiKey }, signal }),
+      { deadline, pauseMs: this._config.pollIntervalMs, signal },
+    );
     for (;;) {
-      const response = await fetch(fileUrl, {
-        headers: { 'x-goog-api-key': apiKey },
-        signal,
-      });
+      const response = await read(fileUrl);
       if (!response.ok) {
         const errorText = await response.text();
         throw new Error(`Gemini video file request failed (${response.status}): ${errorText}`);
@@ -687,10 +691,7 @@ export class GeminiVideoProvider implements IVideoGenerator {
       await sleep(this._config.pollIntervalMs, signal);
     }
 
-    const download = await fetch(`${fileUrl}:download?alt=media`, {
-      headers: { 'x-goog-api-key': apiKey },
-      signal,
-    });
+    const download = await read(`${fileUrl}:download?alt=media`);
     if (!download.ok) {
       const errorText = await download.text();
       throw new Error(`Gemini video download failed (${download.status}): ${errorText}`);

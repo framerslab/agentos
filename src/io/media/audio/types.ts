@@ -245,9 +245,9 @@ export interface GeneratedAudio {
  * ```typescript
  * const result: AudioResult = {
  *   created: Math.floor(Date.now() / 1000),
- *   modelId: 'suno-v3.5',
- *   providerId: 'suno',
- *   audio: [{ url: 'https://cdn.suno.ai/abc123.mp3', mimeType: 'audio/mpeg' }],
+ *   modelId: 'meta/musicgen',
+ *   providerId: 'replicate-audio',
+ *   audio: [{ url: 'https://example.org/music.mp3', mimeType: 'audio/mpeg' }],
  *   usage: { totalAudioClips: 1 },
  * };
  * ```
