@@ -469,7 +469,10 @@ Configure via `graph.backend` (default: `'knowledge-graph'`).
 | `CO_ACTIVATED` | Traces retrieved together (Hebbian) | grows |
 | `SCHEMA_INSTANCE` | Episodic trace is instance of semantic schema | 0.6 |
 
-Consolidation creates the `SHARED_ENTITY`, `TEMPORAL_SEQUENCE` and `SCHEMA_INSTANCE` edges; `recordCoActivation()` creates and strengthens `CO_ACTIVATED` edges.
+Consolidation creates the `SHARED_ENTITY`, `TEMPORAL_SEQUENCE` and `SCHEMA_INSTANCE` edges.
+On recall, `KnowledgeGraphMemoryGraph.recordCoActivation()` strengthens the strongest link
+between two memories or creates a `CO_ACTIVATED` link if none exists. It skips pairs linked
+by `SUPERSEDES` or `CONTRADICTS`.
 
 ---
 
@@ -496,11 +499,33 @@ Implements Anderson's ACT-R spreading activation model. Given seed nodes (top re
 | `activationThreshold` | 0.1 | Minimum activation to continue |
 | `maxResults` | 20 | Maximum activated nodes returned |
 
+**Upgrading `SqlMemoryGraph`.** The previous version multiplied activation at each hop by
+`1 - decayPerHop`. This version multiplies it by `decayPerHop`. To preserve the result for
+a custom value `x`, pass `1 - x` to `spreadingActivation()`. For example, change 0.2 to 0.8.
+The default 0.5 needs no change. Both versions keep the strongest path to each memory.
+
+**Upgrading `KnowledgeGraphMemoryGraph`.** For `SHARED_ENTITY`, `SAME_TOPIC` and
+`CO_ACTIVATED`, earlier versions kept the order supplied by the caller. This version
+returns the two IDs in sorted order in `getEdges()` and snapshots. Earlier versions of
+`removeEdge()` deleted the first matching link. This version removes every link the
+library wrote between the two memories, in either direction, and leaves host links alone.
+
+On `Neo4jKnowledgeGraph`, the previous walk found no neighbours through `getNeighborhood()`,
+and this version follows links through `getRelations()`, which can change recall order.
+
 ### Hebbian Learning
 
-After retrieval, the top five retrieved memories are recorded via `recordCoActivation()`. This strengthens `CO_ACTIVATED` edges between memories that are frequently retrieved together, implementing the Hebbian rule: "neurons that fire together wire together."
+After retrieval, `KnowledgeGraphMemoryGraph.recordCoActivation()` considers each pair of
+the top five memories. It strengthens the strongest link or creates a `CO_ACTIVATED` link
+if none exists. The learning rate (default 0.1) sets the increase per recall, up to a weight
+of 1. For `CO_ACTIVATED`, `SHARED_ENTITY` and `SAME_TOPIC`, either order updates the same link.
 
-The learning rate (default 0.1) controls how quickly edge weights grow.
+The walk counts only the strongest copy of each link type the library wrote, in each direction
+for a directed type. Each host
+relation counts separately. The walk skips `SUPERSEDES` and `CONTRADICTS` links. If either
+connects the pair, recall leaves the pair unchanged, including any old duplicates.
+Otherwise, recall removes old duplicates only when it strengthens that type of link.
+For directed links it removes duplicates only in the direction it strengthens.
 
 ---
 
