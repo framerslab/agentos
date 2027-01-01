@@ -280,10 +280,25 @@ function isAllDigits(value: string): boolean {
   return true;
 }
 
+function trimRecordTokenPunctuation(rawToken: string): string {
+  let start = 0;
+  let end = rawToken.length;
+  while (
+    start < end &&
+    (rawToken[start] === '.' || rawToken[start] === '/' || rawToken[start] === '-')
+  ) {
+    start += 1;
+  }
+  while (end > start && (rawToken[end - 1] === '.' || rawToken[end - 1] === '-')) {
+    end -= 1;
+  }
+  return rawToken.slice(start, end);
+}
+
 function parseRecordIds(segment: string): string[] {
   const ids: string[] = [];
   for (const rawToken of segment.split(/[^A-Za-z0-9_./-]+/)) {
-    const token = rawToken.replace(/^[./-]+/, '').replace(/[.-]+$/, '');
+    const token = trimRecordTokenPunctuation(rawToken);
     if (!token) continue;
     const slash = token.indexOf('/');
     if (slash < 0) {
