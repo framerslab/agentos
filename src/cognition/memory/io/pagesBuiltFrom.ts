@@ -28,8 +28,8 @@ export async function deletePagesBuiltFrom(input: PageSelection & {
     try {
       input.onPage?.(page);
       if (rebuild) await memory.addRebuildSources(scopeId, page.sources.filter((id) => !gone.has(id)));
-      await input.store.deletePage(page.id);
-      input.onDeleted?.(page);
+      // False for a page that no longer lists them: it was written again since it was read.
+      if ((await input.store.deletePage(page.id, { listing: gone, rebuild })) !== false) input.onDeleted?.(page);
     } catch (error) {
       if (!input.onFailure) throw error;
       input.onFailure(page, error);

@@ -7,7 +7,7 @@ import { sha256 } from '../../../memory/core/util/crossPlatformCrypto.js';
 import { parseConversationScopeKey } from '../../../memory/retrieval/store/conversationScopeKey.js';
 import { parsePage, serializePage } from './WikiPageCodec.js';
 import { assertWikiPageId } from './WikiPageId.js';
-import type { IndexResult, WikiPage, WikiPageStorePort } from './types.js';
+import type { IndexResult, PagesListing, WikiPage, WikiPageStorePort } from './types.js';
 
 /** One chunk of a page's body, as the store hands it to the facade to file. */
 type PageChunk = { text: string; type: 'episodic' | 'semantic'; entities?: readonly string[] };
@@ -41,7 +41,7 @@ export interface UserWikiPagesPort {
     pageId: string,
     chunksOf: (content: string) => ReadonlyArray<PageChunk> | null,
   ): Promise<{ chunkIds: string[]; removed: string[] } | null>;
-  deletePageRows(scopeId: string, pageId?: string): Promise<{ pages: number; chunks: number }>;
+  deletePageRows(scopeId: string, pageId?: string, only?: PagesListing): Promise<{ pages: number; chunks: number }>;
   /**
    * Runs `work` (a write of `page` that holds a store's write barrier) with the vectors of the page's chunks worked out
    * first, as {@link writePageRow} would file them (`Memory.withPreparedPage`). @internal
@@ -184,14 +184,14 @@ export class UserWikiStore implements WikiPageStorePort {
   }
 
   /**
-   * Delete page `id` of this subject with its chunks, for good.
+   * Delete page `id` of this subject with its chunks, for good; with `only`, while it lists one of those traces.
    *
-   * @returns True when the subject had the page.
+   * @returns True when the page was there and went.
    * @throws InvalidWikiPageIdError when the id is refused (see `isWikiPageId`); nothing is deleted.
    */
-  async deletePage(id: string): Promise<boolean> {
+  async deletePage(id: string, only?: PagesListing): Promise<boolean> {
     assertWikiPageId(id);
-    return (await this.pages.deletePageRows(this.scopeId, id)).pages > 0;
+    return (await this.pages.deletePageRows(this.scopeId, id, only)).pages > 0;
   }
 
   /** Delete every page of this subject with its chunks, for good, and nothing of any other subject. */

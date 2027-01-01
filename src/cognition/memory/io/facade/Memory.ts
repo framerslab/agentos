@@ -124,7 +124,7 @@ import { assertWikiPageId } from '../../../substrate/memory/wiki/WikiPageId.js';
 import { parsePage } from '../../../substrate/memory/wiki/WikiPageCodec.js';
 import { OperatorWikiStore } from '../../../substrate/memory/wiki/OperatorWikiStore.js';
 import { wikiUtcDay } from '../../../substrate/memory/wiki/WikiCompiler.js';
-import type { WikiPage } from '../../../substrate/memory/wiki/types.js';
+import type { PagesListing, WikiPage } from '../../../substrate/memory/wiki/types.js';
 import { SemanticChunker } from '../../../rag/chunking/SemanticChunker.js';
 import { WikiMemoryError } from '../../../../api/runtime/wikiMemoryError.js';
 import { outsideSqliteRefiles, readScopeIdFormRecord, refileBrainScopeIds, snapshotInEncodedForm, takeScopeIdFormLock } from '../../retrieval/store/scopeIdForm.js';
@@ -273,6 +273,15 @@ interface PageRowRecord {
 }
 
 /** A page row as the facade returns it: the chunk ids read from their JSON, the time as a number. */
+/** The traces a page's text lists; none when it does not parse. */
+function sourcesOfPage(pageId: string, content: string): string[] {
+  try {
+    return parsePage(pageId, content).sources;
+  } catch {
+    return [];
+  }
+}
+
 function pageRowOf(row: PageRowRecord): MemoryPageRow {
   let chunkIds: string[] = [];
   try {
@@ -2094,7 +2103,7 @@ export class Memory {
    * key, its id and every source it lists. A page is found by the ids its text lists, whether or not the store still
    * holds those traces: a page a compile wrote from a trace after the trace was deleted is found by the trace's id as
    * long as the page is stored. A page whose text does not parse lists no source and is not returned. 100 ids a
-   * statement.
+   * statement; over 200 ids, every page is read once instead.
    *
    * The ids are matched as the page's front matter parses, whatever their spelling: a page is read when its text holds
    * an id as it is, and also when its text holds a backslash (a double-quoted YAML escape), a `!!` or `!<` tag, or a
@@ -2113,26 +2122,38 @@ export class Memory {
     const contains = (id: string): string => `%${id.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
     /** Texts in which an id can be spelled without its own characters: an escape, a tag, a tag directive. */
     const respelled = ['%\\\\%', '%!!%', '%!<%', '%\\%TAG%'];
-    for (let offset = 0; offset < ids.length; offset += 100) {
-      const slice = ids.slice(offset, offset + 100);
-      const patterns = [...slice.map(contains), ...(offset === 0 ? respelled : [])];
-      const rows = await this._brain.all<{ scope_id: string; page_id: string; content: string }>(
-        `SELECT scope_id, page_id, content FROM ${this._brain.tables.memory_pages}
-          WHERE brain_id = ? AND scope = ? AND (${patterns.map(() => "content LIKE ? ESCAPE '\\'").join(' OR ')})`,
-        [this._brain.brainId, CONVERSATION_SCOPE, ...patterns],
-      );
+    const read = (rows: ReadonlyArray<{ scope_id: string; page_id: string; content: string }>): void => {
       for (const row of rows) {
         const owner = parseConversationScopeKey(row.scope_id)?.subject;
         if (owner === undefined || owner.kind === 'operator') continue;
-        let sources: readonly string[];
-        try {
-          sources = parsePage(row.page_id, row.content).sources;
-        } catch {
-          continue;
-        }
+        const sources = sourcesOfPage(row.page_id, row.content);
         if (!sources.some((id) => wanted.has(id))) continue;
-        found.set(`${row.scope_id}\u0000${row.page_id}`, { scopeId: row.scope_id, pageId: row.page_id, sources: [...sources] });
+        found.set(`${row.scope_id}\u0000${row.page_id}`, { scopeId: row.scope_id, pageId: row.page_id, sources });
       }
+    };
+    const { memory_pages: table } = this._brain.tables;
+    if (ids.length > 200) {
+      // Past two statements, matching every id against every page costs more than reading each page once.
+      for (let last = { scope_id: '', page_id: '' }; ; ) {
+        const rows = await this._brain.all<{ scope_id: string; page_id: string; content: string }>(
+          `SELECT scope_id, page_id, content FROM ${table}
+            WHERE brain_id = ? AND scope = ? AND (scope_id > ? OR (scope_id = ? AND page_id > ?))
+            ORDER BY scope_id, page_id LIMIT 500`,
+          [this._brain.brainId, CONVERSATION_SCOPE, last.scope_id, last.scope_id, last.page_id],
+        );
+        read(rows);
+        if (rows.length < 500) return [...found.values()];
+        last = rows[rows.length - 1]!;
+      }
+    }
+    for (let offset = 0; offset < ids.length; offset += 100) {
+      const slice = ids.slice(offset, offset + 100);
+      const patterns = [...slice.map(contains), ...(offset === 0 ? respelled : [])];
+      read(await this._brain.all<{ scope_id: string; page_id: string; content: string }>(
+        `SELECT scope_id, page_id, content FROM ${table}
+          WHERE brain_id = ? AND scope = ? AND (${patterns.map(() => "content LIKE ? ESCAPE '\\'").join(' OR ')})`,
+        [this._brain.brainId, CONVERSATION_SCOPE, ...patterns],
+      ));
     }
     return [...found.values()];
   }
@@ -3359,13 +3380,15 @@ export class Memory {
    * good: the pages' chunks first ({@link deleteTraces}), then the rows. Another scope's pages are never touched.
    *
    * @param pageId - The one page to delete; every page of the scope when left out.
+   * @param only - Deletes a page only while it lists one of these traces: one written again meanwhile without them is
+   *   kept. With `rebuild`, the other sources it lists at that time are named for the scope's next compile first.
    * @returns How many page rows and how many chunk traces it deleted.
    * @throws TypeError when `scopeId` is not the conversation key of a user or of a session.
    * @throws InvalidWikiPageIdError for a refused page id.
    * @throws When the knowledge graph cannot delete the chunks' copies: no row is deleted.
    * @throws When other writers rewrote a page's row under each of its attempts to delete it: that row is kept.
    */
-  async deletePageRows(scopeId: string, pageId?: string): Promise<{ pages: number; chunks: number }> {
+  async deletePageRows(scopeId: string, pageId?: string, only?: PagesListing): Promise<{ pages: number; chunks: number }> {
     assertPageOwnerKey(scopeId);
     if (pageId !== undefined) assertWikiPageId(pageId);
     await this._initPromise;
@@ -3376,7 +3399,7 @@ export class Memory {
     return this._oneScopeChangeAtATime(scopeId, () =>
       this._onePageWriteAtATime(scopeId, async () => {
         for (const { entry, issued } of called) entry.cutoff = Math.max(entry.cutoff, issued);
-        return this._deletePageRows(scopeId, pageId);
+        return this._deletePageRows(scopeId, pageId, only);
       }),
     );
   }
@@ -3386,7 +3409,11 @@ export class Memory {
    * the text and the chunk list read with it: a row another process rewrote between the read and the delete lists
    * chunks this call has not deleted, so it is read again and its chunks go first.
    */
-  private async _deletePageRows(scopeId: string, pageId?: string): Promise<{ pages: number; chunks: number }> {
+  private async _deletePageRows(
+    scopeId: string,
+    pageId?: string,
+    only?: PagesListing,
+  ): Promise<{ pages: number; chunks: number }> {
     // The rows that are there now, by their ids: a page another writer adds meanwhile keeps its row with its chunks.
     const ids = pageId === undefined ? (await this.listPageRows(scopeId)).map((row) => row.pageId) : [pageId];
     let pages = 0;
@@ -3395,6 +3422,12 @@ export class Memory {
       for (let attempt = 1; ; attempt += 1) {
         const record = await this._readPageRecord(scopeId, id);
         if (!record) break;
+        if (only) {
+          const sources = sourcesOfPage(id, record.content);
+          if (!sources.some((source) => only.listing.has(source))) break;
+          // A source that a write added since the page was found is read again as well.
+          if (only.rebuild) await this.addRebuildSources(scopeId, sources.filter((source) => !only.listing.has(source)));
+        }
         chunks += (await this.deleteTraces(pageRowOf(record).chunkIds)).deleted;
         const result = await this._brain.run(
           `DELETE FROM ${this._brain.tables.memory_pages}
@@ -4587,7 +4620,7 @@ export class Memory {
     for (const [scopeId, pages] of byKey) {
       await deletePagesBuiltFrom({
         memory: this, scopeId, gone, pages,
-        store: { deletePage: (id) => this.deletePageRows(scopeId, id) },
+        store: { deletePage: (id, only) => this.deletePageRows(scopeId, id, only) },
       });
     }
   }

@@ -1533,6 +1533,41 @@ describe.each(STORES)('scopes kept apart on every path, on %s', (store) => {
     }
   });
 
+  it('a page a JSON import brings in lists its traces under the ids they have here', async () => {
+    const source = await open(store);
+    await source.memory.remember('Bob has a dog.', { id: 'r1', scope: 'conversation', scopeId: B });
+    await new UserWikiStore({ scopeId: B, pages: source.memory, chunk }).writePage(P('Bob has a dog.', ['r1', 'elsewhere']));
+    const json = await source.memory.exportToString();
+    const { memory, brain } = await open(store);
+    // The id is taken here, by somebody else's trace.
+    await memory.remember('Alice likes tea.', { id: 'r1', scope: 'conversation', scopeId: A });
+
+    const result = await memory.importFromString(json, 'json');
+
+    expect(result.errors).toEqual([]);
+    const chunks = await chunkTraceIdsUnder(brain, B);
+    const [message, ...rest] = (await traceIdsUnder(brain, B)).filter((id) => !chunks.includes(id));
+    expect(rest).toEqual([]);
+    expect(message).not.toBe('r1');
+    const page = await new UserWikiStore({ scopeId: B, pages: memory, chunk }).readPage('concepts/notes');
+    expect(page?.sources).toEqual([message, 'elsewhere']);
+    expect(bodyOf(page)).toBe('Bob has a dog.');
+  });
+
+  it('a recall by use returns only the traces whose source permits every use', async () => {
+    const { memory } = await open(store);
+    const here = { scope: 'conversation', scopeId: A } as const;
+    await memory.remember('Membership guessed', { ...here, sourceType: 'agent_inference' });
+    await memory.remember('Membership mentioned', here);
+    await memory.remember('Membership confirmed', { ...here, sourceType: 'tool_result' });
+    const found = async (...usableFor: Array<'authorization' | 'personalization' | 'factClaim'>) =>
+      (await memory.recall('membership', { usableFor })).map(({ trace }) => trace.content).sort();
+
+    expect(await found('authorization')).toEqual(['Membership confirmed']);
+    expect(await found('personalization', 'factClaim')).toEqual(['Membership confirmed']);
+    expect(await found('personalization')).toEqual(['Membership confirmed', 'Membership guessed', 'Membership mentioned']);
+  });
+
   it("a JSON import keeps a page the brain already holds, and brings none of the file's chunks for it", async () => {
     const { json } = await exportedJson();
     const { memory, brain } = await open(store);
