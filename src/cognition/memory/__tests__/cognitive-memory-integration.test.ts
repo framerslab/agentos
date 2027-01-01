@@ -185,6 +185,15 @@ describe('Cognitive Memory — full pipeline integration', () => {
     expect(hasDeadline).toBe(true);
   });
 
+  it('brings up a commitment once when its subject comes up again', async () => {
+    const query = { queryEmbedding: [0.1, 0.2, 0.3] };
+    const promise = 'User will check back next Friday';
+    expect(await manager.checkProspective(query)).toContainEqual(
+      expect.objectContaining({ content: promise, triggerType: 'context_based', cueText: promise }),
+    );
+    expect((await manager.checkProspective(query)).map((item) => item.content)).not.toContain(promise);
+  });
+
   // ── Task 5: Assembler includes preamble ──────────────────────────────────
   it('assembleForPrompt includes memory usage preamble', async () => {
     const context = await memory.getContext('what does the user do?', { tokenBudget: 2000 });
@@ -225,6 +234,42 @@ describe('Cognitive Memory — full pipeline integration', () => {
     const stats = await memory.getObservationStats();
     expect(typeof stats.pendingNotes).toBe('number');
     expect(typeof stats.pendingCompressed).toBe('number');
+  });
+
+  it('restores the time, event, cue, threshold and recurrence in a second manager', async () => {
+    const source = new CognitiveMemoryManager();
+    const target = new CognitiveMemoryManager();
+    await source.initialize(manager.getConfig());
+    try {
+      await target.initialize(manager.getConfig());
+      const original = AgentMemory.wrap(source);
+      const once = { importance: 0.8, recurring: false };
+      const triggerAt = 12345;
+      await original.remind({ ...once, content: 'due', triggerType: 'time_based', triggerAt });
+      await original.remind({ ...once, content: 'review', triggerType: 'event_based', triggerEvent: 'ready' });
+      await original.remind({
+        ...once, content: 'quote', triggerType: 'context_based', cueText: 'pricing', similarityThreshold: 0.95,
+      });
+      await original.remind({
+        content: 'repeat', triggerType: 'event_based', triggerEvent: 'start', importance: 0.5, recurring: true,
+      });
+      await source.checkProspective({ now: 1, events: ['start'] });
+      await AgentMemory.wrap(target).importSnapshot(await original.exportSnapshot());
+
+      // This query clears the default threshold but falls below the saved one.
+      expect(await target.checkProspective({ now: triggerAt - 1, queryEmbedding: [0, 0, 1] })).toEqual([]);
+      const match = { now: triggerAt, events: ['ready'], queryEmbedding: [0.1, 0.2, 0.3] };
+      expect((await target.checkProspective(match)).map((item) => item.content).sort()).toEqual([
+        'due', 'quote', 'review',
+      ]);
+      expect(await target.checkProspective(match)).toEqual([]);
+      const repeat = { now: triggerAt, events: ['start'] };
+      expect((await target.checkProspective(repeat)).map((item) => item.content)).toEqual(['repeat']);
+      expect((await target.checkProspective(repeat)).map((item) => item.content)).toEqual(['repeat']);
+    } finally {
+      await target.shutdown();
+      await source.shutdown();
+    }
   });
 
   it('getWorkingMemory() returns slots array', async () => {

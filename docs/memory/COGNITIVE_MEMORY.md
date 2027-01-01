@@ -601,7 +601,9 @@ await manager.register({
 
 ### Checking
 
-`assembleForPrompt()` checks the items each turn and puts the triggered ones in the "Reminders" section of the assembled memory context. Commitment notes from the observer (importance 0.5 or more) and future-intent preference notes are registered as items automatically. Items can be `recurring` (re-trigger) or one-shot (marked `triggered` after firing).
+`assembleForPrompt()` checks the items each turn and puts the triggered ones in the "Reminders" section of the assembled memory context. Items can be `recurring` or fire just once.
+
+When the observer notices a promise with importance 0.5 or more, it registers a one-shot `context_based` reminder. The full note is the cue, so words such as “next Friday” stay in the reminder when the subject comes up again. The observer does not work out a date from those words. Qualifying preferences about future plans use the same kind of reminder.
 
 Context-based triggers use cosine similarity between the cue embedding and the current query embedding, with a configurable `similarityThreshold` (default 0.7).
 

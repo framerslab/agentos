@@ -853,6 +853,11 @@ export class AgentMemory {
         id: p.id,
         content: p.content,
         triggerType: p.triggerType,
+        triggerAt: p.triggerAt,
+        triggerEvent: p.triggerEvent,
+        cueText: p.cueText,
+        similarityThreshold: p.similarityThreshold,
+        recurring: p.recurring,
         importance: p.importance,
         triggered: p.triggered,
         createdAt: p.createdAt,
@@ -906,13 +911,17 @@ export class AgentMemory {
 
     // Re-register prospective items
     for (const item of snapshot.prospectiveItems) {
-      if (!item.triggered) {
+      if (!item.triggered || item.recurring) {
         try {
           await this.manager.registerProspective?.({
             content: item.content,
-            triggerType: item.triggerType as any,
+            triggerType: item.triggerType as ProspectiveMemoryItem['triggerType'],
+            triggerAt: item.triggerAt,
+            triggerEvent: item.triggerEvent,
+            cueText: item.cueText,
+            similarityThreshold: item.similarityThreshold,
             importance: item.importance,
-            recurring: false,
+            recurring: item.recurring ?? false,
             tierRank: item.tierRank,
           });
         } catch {

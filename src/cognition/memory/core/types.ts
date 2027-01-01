@@ -990,7 +990,20 @@ export interface CognitiveMemorySnapshot {
   /** Graph edges between traces. */
   graphEdges: Array<{ sourceId: string; targetId: string; type: string; weight: number; createdAt: number }>;
   /** Active prospective memory items. */
-  prospectiveItems: Array<{ id: string; content: string; triggerType: string; importance: number; triggered: boolean; createdAt: number; tierRank?: number }>;
+  prospectiveItems: Array<{
+    id: string;
+    content: string;
+    triggerType: string;
+    triggerAt?: number;
+    triggerEvent?: string;
+    cueText?: string;
+    similarityThreshold?: number;
+    recurring?: boolean;
+    importance: number;
+    triggered: boolean;
+    createdAt: number;
+    tierRank?: number;
+  }>;
   /** Snapshot metadata for import validation. */
   metadata: {
     exportedAt: number;
