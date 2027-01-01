@@ -84,6 +84,7 @@ import type {
   KnowledgeEntity,
   KnowledgeRelation,
 } from '../../retrieval/graph/knowledge/IKnowledgeGraph.js';
+import { deletePagesBuiltFrom } from '../pagesBuiltFrom.js';
 import type { LoaderRegistry } from '../ingestion/LoaderRegistry.js';
 import type { FolderScanner } from '../ingestion/FolderScanner.js';
 
@@ -4477,11 +4478,6 @@ export class Memory {
     if (held.length > 0) await this.deleteTraces(held.map((row) => row.id));
   }
 
-  /**
-   * Deletes each wiki page of a user's or a session's conversation key whose sources name one of `traceIds`
-   * ({@link pagesCitingTraces}), after naming the page's other sources for that key's next compile to build the page
-   * again from. The traces need not be stored any more.
-   */
   /** The conversation keys the Brain holds a row under, in its registry, its traces or its pages. */
   private async _conversationKeysHeld(): Promise<Set<string>> {
     const keys = new Set<string>();
@@ -4534,12 +4530,24 @@ export class Memory {
     return (await this.storedTracesAmong(marked)).length > 0;
   }
 
+  /**
+   * Deletes each wiki page of a user's or a session's conversation key whose sources name one of `traceIds`
+   * ({@link pagesCitingTraces}), after naming the page's other sources for that key's next compile to build the page
+   * again from. The traces need not be stored any more.
+   */
   private async _deletePagesBuiltFrom(traceIds: readonly string[]): Promise<void> {
     const gone = new Set(traceIds);
-    for (const page of await this.pagesCitingTraces(traceIds)) {
-      // Named before the page goes, so a page deleted is always rebuilt.
-      await this.addRebuildSources(page.scopeId, page.sources.filter((id) => !gone.has(id)));
-      await this.deletePageRows(page.scopeId, page.pageId);
+    const byKey = new Map<string, Array<{ id: string; sources: string[] }>>();
+    for (const { scopeId, pageId, sources } of await this.pagesCitingTraces(traceIds)) {
+      const pages = byKey.get(scopeId) ?? [];
+      pages.push({ id: pageId, sources });
+      byKey.set(scopeId, pages);
+    }
+    for (const [scopeId, pages] of byKey) {
+      await deletePagesBuiltFrom({
+        memory: this, scopeId, gone, pages,
+        store: { deletePage: (id) => this.deletePageRows(scopeId, id) },
+      });
     }
   }
 

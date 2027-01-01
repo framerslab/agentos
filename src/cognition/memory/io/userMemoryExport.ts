@@ -26,6 +26,7 @@ import type { SubjectPages } from './forgetUserMemory.js';
 import { LEGACY_GMI_STORE, legacyGmiTraceIdsOf, readLegacyGmiRowsOf, type LegacyGmiStore } from './legacyGmiStore.js';
 import { LEGACY_SCOPE } from './legacyMemory.js';
 import type { RetentionPeriod } from './retentionSweep.js';
+import { deletePagesBuiltFrom } from './pagesBuiltFrom.js';
 
 /** One compiled page as the export holds it. */
 export interface ExportedPage {
@@ -718,18 +719,11 @@ export async function correctSubjectMemory(
     // A page built from a named trace still says what the trace said: it goes whole, and the next compile builds it
     // again from the traces of it that are left, read by id, beside the correction. Those are named before the page
     // goes, so a page deleted is always rebuilt.
-    const gone = new Set(ids);
-    const store = options.wiki.storeFor(key);
     let pagesDeleted = 0;
-    for (const page of await store.listPages()) {
-      if (!page.sources.some((id) => gone.has(id))) continue;
-      await memory.addRebuildSources(
-        key,
-        page.sources.filter((id) => !gone.has(id)),
-      );
-      await store.deletePage(page.id);
-      pagesDeleted += 1;
-    }
+    await deletePagesBuiltFrom({
+      memory, store: options.wiki.storeFor(key), scopeId: key, gone: new Set(ids),
+      onDeleted: () => { pagesDeleted += 1; },
+    });
 
     let correctionTraceId: string | undefined;
     /** The correction's text, for the tombstones' second copy. */

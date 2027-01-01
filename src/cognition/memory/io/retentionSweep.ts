@@ -10,6 +10,7 @@ import type { AgentSession } from '../../../api/agent.js';
 import type { SoulMind } from '../../../api/runtime/soulStore.js';
 import type { Memory } from './facade/Memory.js';
 import type { SubjectPages } from './forgetUserMemory.js';
+import { deletePagesBuiltFrom } from './pagesBuiltFrom.js';
 
 /**
  * How long a subject's traces are kept: a number of days from each trace's time (`created_at`: when it was stored, or
@@ -119,17 +120,11 @@ export async function sweepRetention(options: RetentionSweepOptions): Promise<{ 
       const store = options.wiki.storeFor(scopeId);
       const gone = new Set(expired);
       // The pages first: a page is found by the expired traces it was built from, so they stay until it is gone.
-      for (const page of gone.size > 0 ? await store.listPages() : []) {
-        if (!page.sources.some((id) => gone.has(id))) continue;
-        if (retention.pages === 'rebuild') {
-          // Named before the page goes, so a page deleted is always rebuilt; a sweep made again names them once.
-          await memory.addRebuildSources(
-            scopeId,
-            page.sources.filter((id) => !gone.has(id)),
-          );
-        }
-        await store.deletePage(page.id);
-        swept.pages += 1;
+      if (gone.size > 0) {
+        await deletePagesBuiltFrom({
+          memory, store, scopeId, gone, rebuild: retention.pages === 'rebuild',
+          onDeleted: () => { swept.pages += 1; },
+        });
       }
       const mind = options.mind;
       if (expired.length > 0 && mind) {
