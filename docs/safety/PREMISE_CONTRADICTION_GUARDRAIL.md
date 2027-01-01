@@ -296,6 +296,10 @@ const recalledNotes = await searchAccountMemory(accountId, userMessage);
 const checked = await guard.check({
   userMessage,
   record: recalledNotes, // [{ id, role, text }]
+  history: threadMessages.map((m) => ({
+    role: m.role,
+    content: typeof m.content === 'string' ? m.content : JSON.stringify(m.content),
+  })),
   generateDraft: async (signal) => {
     const draft = await anthropic.messages.create(
       {
