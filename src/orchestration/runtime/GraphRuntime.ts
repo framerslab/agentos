@@ -48,7 +48,7 @@ import { ownValue, setOwn } from '../../core/utils/propertyPath.js';
  *
  * Without `nodeExecutor`, the runtime runs its nodes on the default node
  * executor (`createDefaultNodeExecutor()`), built from this config's `tools`,
- * `guardrails`, `provider`, `model`, `apiKey` and `baseUrl`: a `gmi` node calls
+ * `guardrails`, `budget`, `provider`, `model`, `apiKey` and `baseUrl`: a `gmi` node calls
  * a model through `generateText()`, a `tool` node runs the tool of its name from
  * `tools`, and a `guardrail` node runs the guards of its ids from `guardrails`.
  * A `nodeExecutor` the host passes runs every node instead, and those fields are
@@ -128,6 +128,8 @@ export interface GraphExpansionHandler {
   handle(context: GraphExpansionContext): Promise<GraphExpansionResult | null>;
 }
 
+type RunTally = Pick<Extract<GraphEvent, { type: 'run_end' }>, 'usage'>;
+
 function shouldTriggerPlannerReevaluation(
   reevalInterval: number | undefined,
   completedNodeCount: number,
@@ -193,6 +195,21 @@ export class GraphRuntime {
   constructor(private readonly config: GraphRuntimeConfig) {
     this.nodeExecutor = config.nodeExecutor
       ?? createDefaultNodeExecutor(pickDefaultNodeExecutorOptions(config));
+  }
+
+  /** Count each attempt before retry or error handling can discard its result. */
+  private async executeNode(node: GraphNode, state: GraphState, tally: RunTally): Promise<NodeExecutionResult> {
+    const result = await this.nodeExecutor.execute(node, state);
+    const usage = result.metadata;
+    if (usage) {
+      for (const key of ['promptTokens', 'completionTokens', 'totalTokens', 'costUSD'] as const) {
+        const value = usage[key];
+        if (value === undefined || !Number.isFinite(value)) continue;
+        tally.usage ??= { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
+        tally.usage[key] = (tally.usage[key] ?? 0) + value;
+      }
+    }
+    return result;
   }
 
   // ---------------------------------------------------------------------------
@@ -263,6 +280,7 @@ export class GraphRuntime {
 
     let state = stateManager.initialize(input);
     const startTime = Date.now();
+    const tally: RunTally = {};
 
     /** Node ids whose execution has fully completed in this run. */
     const completedNodes: string[] = [];
@@ -355,7 +373,7 @@ export class GraphRuntime {
             events.push({ type: 'node_start', nodeId, state: { input: branchState.input, scratch: branchState.scratch } });
             const nodeStart = Date.now();
 
-            let result = await this.nodeExecutor.execute(node, branchState);
+            let result = await this.executeNode(node, branchState, tally);
             let durationMs = Date.now() - nodeStart;
 
             // Retry logic (same as sequential path).
@@ -367,7 +385,7 @@ export class GraphRuntime {
                 await sleep(calculateBackoff(policy, attempt - 1));
                 events.push({ type: 'node_start', nodeId, state: { input: branchState.input, scratch: branchState.scratch } });
                 const retryStart = Date.now();
-                result = await this.nodeExecutor.execute(node, branchState);
+                result = await this.executeNode(node, branchState, tally);
                 durationMs = Date.now() - retryStart;
                 if (result.success || result.interrupt) break;
               }
@@ -565,7 +583,7 @@ export class GraphRuntime {
           if (termination.type === 'error') {
             yield { type: 'interrupt', nodeId: haltingOutcome.nodeId, reason: termination.reason };
           }
-          yield { type: 'run_end', runId, finalOutput: state.artifacts, totalDurationMs: Date.now() - startTime };
+          yield { type: 'run_end', runId, finalOutput: state.artifacts, totalDurationMs: Date.now() - startTime, ...tally };
           return;
         }
 
@@ -716,7 +734,7 @@ export class GraphRuntime {
         const nodeStart = Date.now();
 
         // ── Execute (with retry) ─────────────────────────────────────────────
-        let result = await this.nodeExecutor.execute(node, state);
+        let result = await this.executeNode(node, state, tally);
         let durationMs = Date.now() - nodeStart;
 
         if (!result.success && !result.interrupt && node.retryPolicy) {
@@ -727,7 +745,7 @@ export class GraphRuntime {
             await sleep(calculateBackoff(policy, attempt - 1));
             yield { type: 'node_start', nodeId, state: { input: state.input, scratch: state.scratch } };
             const retryStart = Date.now();
-            result = await this.nodeExecutor.execute(node, state);
+            result = await this.executeNode(node, state, tally);
             durationMs = Date.now() - retryStart;
             if (result.success || result.interrupt) break;
           }
@@ -797,7 +815,7 @@ export class GraphRuntime {
           yield { type: 'node_end', nodeId, output: result.output, durationMs, telemetry: result.metadata };
           yield { type: 'interrupt', nodeId, reason: 'human_approval' };
           yield { type: 'checkpoint_saved', checkpointId: haltCheckpointId!, nodeId };
-          yield { type: 'run_end', runId, finalOutput: state.artifacts, totalDurationMs: Date.now() - startTime };
+          yield { type: 'run_end', runId, finalOutput: state.artifacts, totalDurationMs: Date.now() - startTime, ...tally };
           return;
         }
 
@@ -821,7 +839,7 @@ export class GraphRuntime {
             nodeId,
             reason: node.type === 'guardrail' ? 'guardrail_violation' : 'error',
           };
-          yield { type: 'run_end', runId, finalOutput: state.artifacts, totalDurationMs: Date.now() - startTime };
+          yield { type: 'run_end', runId, finalOutput: state.artifacts, totalDurationMs: Date.now() - startTime, ...tally };
           return;
         }
 
@@ -950,6 +968,7 @@ export class GraphRuntime {
       runId,
       finalOutput: state.artifacts,
       totalDurationMs: Date.now() - startTime,
+      ...tally,
     };
   }
 
@@ -1058,6 +1077,7 @@ export class GraphRuntime {
     const skippedNodes = [...(checkpoint.skippedNodes ?? [])];
     const nodeResults = { ...checkpoint.nodeResults };
     const startTime = Date.now();
+    const tally: RunTally = {};
 
     yield { type: 'run_start', runId, graphId: graph.id };
 
@@ -1135,7 +1155,7 @@ export class GraphRuntime {
         yield { type: 'node_start', nodeId, state: { input: state.input, scratch: state.scratch } };
         const nodeStart = Date.now();
 
-        let result = await this.nodeExecutor.execute(node, state);
+        let result = await this.executeNode(node, state, tally);
         let durationMs = Date.now() - nodeStart;
 
         if (!result.success && !result.interrupt && node.retryPolicy) {
@@ -1146,7 +1166,7 @@ export class GraphRuntime {
             await sleep(calculateBackoff(policy, attempt - 1));
             yield { type: 'node_start', nodeId, state: { input: state.input, scratch: state.scratch } };
             const retryStart = Date.now();
-            result = await this.nodeExecutor.execute(node, state);
+            result = await this.executeNode(node, state, tally);
             durationMs = Date.now() - retryStart;
             if (result.success || result.interrupt) break;
           }
@@ -1198,7 +1218,7 @@ export class GraphRuntime {
           yield { type: 'node_end', nodeId, output: result.output, durationMs, telemetry: result.metadata };
           yield { type: 'interrupt', nodeId, reason: 'human_approval' };
           yield { type: 'checkpoint_saved', checkpointId: haltCheckpointId!, nodeId };
-          yield { type: 'run_end', runId, finalOutput: state.artifacts, totalDurationMs: Date.now() - startTime };
+          yield { type: 'run_end', runId, finalOutput: state.artifacts, totalDurationMs: Date.now() - startTime, ...tally };
           return;
         }
 
@@ -1222,7 +1242,7 @@ export class GraphRuntime {
             nodeId,
             reason: node.type === 'guardrail' ? 'guardrail_violation' : 'error',
           };
-          yield { type: 'run_end', runId, finalOutput: state.artifacts, totalDurationMs: Date.now() - startTime };
+          yield { type: 'run_end', runId, finalOutput: state.artifacts, totalDurationMs: Date.now() - startTime, ...tally };
           return;
         }
 
@@ -1347,6 +1367,7 @@ export class GraphRuntime {
       runId,
       finalOutput: state.artifacts,
       totalDurationMs: Date.now() - startTime,
+      ...tally,
     };
   }
 

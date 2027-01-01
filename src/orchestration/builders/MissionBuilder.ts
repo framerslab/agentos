@@ -230,7 +230,7 @@ export class MissionBuilder {
   }
 
   /**
-   * Store a cost cap. Compilation warns that the mission runtime does not enforce it.
+   * Store a cost cap without enforcing it. Use `compile({ budget: { maxCostUSD } })` to limit spending.
    *
    * @param amount - Cost cap in USD.
    */
@@ -353,6 +353,7 @@ export class MissionBuilder {
     if (unused.length) {
       warn('MissionBuilder', {
         event: 'workflow.settings_not_applied', mission: this.name, settings: unused.map(([setting]) => setting),
+        ...(this._costCap !== undefined ? { hint: 'Use compile({ budget: { maxCostUSD } }) to limit spending.' } : {}),
       });
     }
     const store = options?.checkpointStore ?? new InMemoryCheckpointStore();

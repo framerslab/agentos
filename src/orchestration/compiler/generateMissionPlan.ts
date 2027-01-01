@@ -4,7 +4,7 @@ import { knownProviderPrefixOf, resolveModelOption } from '../../api/model.js';
 import { isZodSchema } from '../../api/runtime/structuredReply.js';
 import { adaptTools, adaptToolsToMap } from '../../api/runtime/toolAdapter.js';
 import type { CompiledExecutionGraph, NodeLlmConfig } from '../ir/types.js';
-import type { DefaultNodeExecutorOptions } from '../runtime/DefaultNodeExecutor.js';
+import { graphBudget, type DefaultNodeExecutorOptions } from '../runtime/DefaultNodeExecutor.js';
 import { buildGoalBlock, MissionCompiler, type MissionConfig, type SimplePlan } from './MissionCompiler.js';
 
 /** A successful planning call and the graph compiled from its steps. */
@@ -76,6 +76,7 @@ export async function generateMissionPlan(
     // Named outright, so a correction goes where the first request went. The mission's key and base URL stay with the
     // mission's provider, and no other provider is tried in its place: a plan that fails is an error.
     provider: planner.providerId,
+    budget: await graphBudget(defaults),
     model: planner.model,
     ...(planner.providerId === own.providerId && apiKey !== undefined ? { apiKey } : {}),
     ...(planner.providerId === own.providerId && baseUrl !== undefined ? { baseUrl } : {}),

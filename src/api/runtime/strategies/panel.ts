@@ -19,6 +19,7 @@ import type {
 } from '../types.js';
 import { AgencyConfigError, AgencyPanelError, AgencyQuorumError } from '../types.js';
 import type { FallbackSignal } from '../generateText.js';
+import { runLimitOf } from '../spendBudget.js';
 import { newLedger, runSeat, type SeatLedger } from './seat.js';
 import { addUsage, buildAgentCallUsage, callRecordExtras, isAgent } from './shared.js';
 import { lazyLogger } from '../lazyLogger.js';
@@ -465,7 +466,7 @@ export function compilePanel(
         return agentOpts;
       };
       const work = runSeat(own, { ...agencyConfig, on: ownerOn }, {
-        name: owner, agent: target, input, parts, signal, opts: callOptions, unansweredIsEmpty: true,
+        name: owner, agent: target, input, parts, signal, opts: callOptions, limit: runLimitOf(callOpts.budget), unansweredIsEmpty: true,
         calling: sent => on.agentStart?.({ agent: owner, input: sent, timestamp: Date.now() }),
       }).then((seat): Outcome => {
         if (seat.status === 'refused') {

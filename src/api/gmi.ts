@@ -66,6 +66,7 @@ import {
   asSpendBudget,
   assertCallWithinBudget,
   bothBudgets,
+  callBudget,
   estimateCallCostUSD,
   holdsInMeter,
   outputEstimateTokens,
@@ -1936,7 +1937,7 @@ export function gmi(opts: GmiOptions): GmiHandle {
 
   /** What a generate() or stream() call hands its turn: its stop, its budget (a new one from settings) or the agent's, its usage account, its gate and its input guards. */
   const callTurn = (extra?: Partial<GenerateTextOptions>): Pick<GmiTurnOptions, 'abortSignal' | 'callerSignal' | 'budget' | 'accountIdOf' | 'approvalGate' | 'guards'> => {
-    const budget = asSpendBudget(extra?.budget) ?? agentBudget;
+    const budget = callBudget(extra?.budget, agentBudget);
     return {
       // The call's signal is its only stop, and the caller's own.
       ...(extra?.abortSignal ? { abortSignal: extra.abortSignal, callerSignal: extra.abortSignal } : {}),

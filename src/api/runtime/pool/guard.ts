@@ -22,8 +22,8 @@ export const CUSTOM_MODEL_PARAMS_DENIED_POOL = ['model', 'models'] as const;
  * The only keys a call may carry under `panel`. `budget`, `hookErrors` and
  * `abortSignal` can stop a seat's call (a refused spend, a hook's error, the
  * caller's abort) but change no seat's provider, model, key, URL, prompt or
- * tools. A `budget` given as settings makes one budget per seat call; pass a
- * `SpendBudget` instance to cap the whole run. `maxAttempts` caps the
+ * tools. A `budget` given as settings covers all seats and the chair.
+ * `maxAttempts` caps the
  * requests of each seat's call and of the chair's, each on its own count, and
  * `onAttempt` is told of every one of them with its number, status and
  * success, nothing more. `accountIdOf` names the account a seat's usage

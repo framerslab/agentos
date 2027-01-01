@@ -8,6 +8,7 @@
  */
 
 import type { AdaptableToolInput } from './runtime/toolAdapter.js';
+import type { SpendBudget, SpendBudgetOptions } from './runtime/spendBudget.js';
 import type { SavedPass } from './runtime/savedRun.js';
 import type { ICheckpointStore } from '../orchestration/checkpoint/ICheckpointStore.js';
 import type { FallbackProviderEntry, FallbackSignal, GenerateTextOptions, HostLLMPolicy } from './generateText.js';
@@ -781,24 +782,25 @@ export interface ObservabilityConfig {
  */
 export interface ResourceControls {
   /**
-   * Maximum total tokens (prompt + completion) across all agents and steps.
+   * Total tokens across all agents and steps. With 'error', the next model
+   * call is refused once the run has used more than this many tokens.
    * The lightweight `agent()` helper maps this to a per-call completion-token
    * cap (`maxTokens`) instead of the run total.
    */
   maxTotalTokens?: number;
-  /** Maximum USD cost cap across the entire run. */
+  /** With 'error', stop after spending more than this many dollars. Use `budget` to check estimates before spending. */
   maxCostUSD?: number;
   /**
-   * Wall-clock time budget for the run in milliseconds. The lightweight
+   * Elapsed milliseconds, checked when the run ends. The lightweight
    * `agent()` helper maps this to a per-call request timeout
    * (`requestTimeout`) instead of the whole-run budget.
    */
   maxDurationMs?: number;
-  /** Maximum number of agent invocations (across all agents). */
+  /** Maximum number of agent invocations, checked when the run ends. */
   maxAgentCalls?: number;
-  /** Maximum steps per individual agent invocation. */
+  /** @deprecated Unused. Set `maxSteps` on each seat. */
   maxStepsPerAgent?: number;
-  /** Maximum number of emergent agents the orchestrator may synthesise. */
+  /** @deprecated Unused. Set `emergent.planner.maxSpecialists` on the agency. */
   maxEmergentAgents?: number;
   /**
    * Maximum number of retries when structured output validation fails.
@@ -825,12 +827,13 @@ export interface ResourceControls {
    */
   maxValidationRetries?: number;
   /**
-   * Action taken when any resource limit is breached.
-   * - `"stop"` — gracefully stop and return partial results.
-   * - `"warn"` — emit a `limitReached` event and continue.
-   * - `"error"` — throw an error and halt immediately.
+   * 'error' throws AgencyConfigError at a breach. The agency checks its totals
+   * before starting, the run's tokens and cost before each model call and
+   * all limits at the end. Calls already in flight can finish.
+   * 'warn' or no policy calls `on.limitReached` and continues.
+   * 'stop' behaves like 'warn' and is kept for old callers.
    */
-  onLimitReached?: 'stop' | 'warn' | 'error';
+  onLimitReached?: 'warn' | 'error' | 'stop';
 }
 
 // ---------------------------------------------------------------------------
@@ -2010,6 +2013,11 @@ export interface SeatMetadata {
  * See `BaseAgentConfig` for the shared config surface inherited by this interface.
  */
 export interface AgencyOptions extends BaseAgentConfig {
+  /**
+   * One budget across the agency's calls, shared by seats, manager, synthesizer,
+   * specialist judge and chair. A call's own budget replaces it for that call.
+   */
+  budget?: SpendBudget | SpendBudgetOptions;
   /** Saves a run each time a seat completes, so `resume()` can finish it. Sequential strategy only. */
   checkpointStore?: ICheckpointStore;
   /**

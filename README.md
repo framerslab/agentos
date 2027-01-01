@@ -91,6 +91,8 @@ const result = await team.generate('Compare hybrid BM25 + vector search with Gra
 console.log(result.text);
 ```
 
+With `controls: { maxCostUSD: 1, onLimitReached: 'error' }`, the team stops sending requests once a run has spent more than $1. Set [`budget: { maxCostUSD: 1 }`](./docs/orchestration/AGENCY_API.md#resource-controls) to refuse a request whose estimated cost would put the team's shared total over $1.
+
 **Streaming runtime with a built-in persona** (reads `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or any configured provider key):
 
 ```ts

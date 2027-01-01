@@ -63,7 +63,8 @@ vi.mock('../../model.js', async (importOriginal) => ({
 import { generateText, type GenerateTextOptions, type ToolCallHookInfo } from '../../generateText.js';
 import { setGlobalLlmObserver, type LlmUsageEvent } from '../../observers.js';
 import { streamText } from '../../streamText.js';
-import type { ITool } from '../../../core/tools/ITool.js';
+import type { ITool, ToolExecutionContext } from '../../../core/tools/ITool.js';
+import { runBudgetOf, SpendBudget } from '../spendBudget.js';
 import { globalLLMProviderHealth } from '../../../core/safety/LLMProviderHealthRegistry.js';
 import { routeCall } from '../callRoute.js';
 import { toolCallOutcome, toolTextMask } from '../runToolCall.js';
@@ -169,6 +170,46 @@ it.each(['native', 'prompt'] as const)("sends a stream's request in %s tool mode
   expect(sent.aborted).toBe(false);
   caller.abort(new Error('stopped'));
   expect(sent.reason).toBe(caller.signal.reason);
+});
+
+it('releases a run estimate when the provider throws while opening the stream', async () => {
+  const host = new SpendBudget({ maxCostUSD: 0.04 });
+  const check = () => host.assertCanSpend(0.02, 0, 'other seat');
+  const provider = (await hoisted.createProviderManager()).getProvider();
+  const error = new Error('stream unavailable');
+  let held = false;
+  provider.generateCompletionStream = () => {
+    try { check(); } catch { held = true; }
+    throw error;
+  };
+  hoisted.createProviderManager.mockResolvedValueOnce({ getProvider: () => provider });
+  const stream = streamText({ ...CALL, maxTokens: 4096, budget: runBudgetOf(host) });
+  const parts = [];
+  for await (const part of stream.fullStream) parts.push(part);
+  expect(parts).toContainEqual({ type: 'error', error });
+  expect(held).toBe(true);
+  expect(check).not.toThrow();
+});
+
+it.each(['native', 'prompt'] as const)('passes the budget and provider user to %s tools on both paths', async toolMode => {
+  hoisted.script.toolCalls = [['lookup', '{}']];
+  const budget = new SpendBudget({ maxCostUSD: 1 });
+  const turns: ToolExecutionContext['callerTurn'][] = [];
+  const call: GenerateTextOptions = {
+    ...CALL, toolMode, budget, maxSteps: 1,
+    _callerUser: { userId: 'u', sessionId: 's', providerUserId: 'p', subject: { kind: 'user', id: 'u' } },
+    tools: { lookup: async (_args: unknown, ctx: ToolExecutionContext) => {
+      turns.push(ctx.callerTurn);
+      return { success: true, output: 'found' };
+    } },
+  };
+  await generateText(call);
+  for await (const part of streamText(call).fullStream) void part;
+  expect(turns).toHaveLength(2);
+  for (const turn of turns) {
+    expect(turn?.providerUserId).toBe('p');
+    expect(turn?.budget).toBe(budget);
+  }
 });
 
 describe.each(['native', 'prompt'] as const)('finish reasons in %s tool mode', (toolMode) => {

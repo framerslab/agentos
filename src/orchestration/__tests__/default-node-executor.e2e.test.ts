@@ -23,6 +23,7 @@ import { reply, script, systemTextOf } from '../../api/__tests__/helpers/stubPro
 import type { ChatMessage } from '../../core/llm/providers/IProvider';
 import type { ITool, ToolExecutionContext } from '../../core/tools/ITool';
 import { globalLLMProviderHealth } from '../../core/safety/LLMProviderHealthRegistry';
+import { SpendBudget } from '../../api/runtime/spendBudget';
 import { clearProviderPriority, setProviderPriority } from '../../api/runtime/provider-priority';
 import { clearDefaultProvider, setDefaultProvider } from '../../api/runtime/global-default';
 import {
@@ -33,7 +34,7 @@ import {
 } from '../../safety/guardrails/IGuardrailService';
 import { workflow } from '../builders/WorkflowBuilder';
 import { AgentGraph } from '../builders/AgentGraph';
-import { gmiNode, guardrailNode, humanNode, judgeNode, toolNode } from '../builders/nodes';
+import { gmiNode, guardrailNode, humanNode, judgeNode, subgraphNode, toolNode } from '../builders/nodes';
 import { START, END } from '../ir/index';
 import { GraphRuntime } from '../runtime/GraphRuntime';
 import { InMemoryCheckpointStore } from '../checkpoint/InMemoryCheckpointStore';
@@ -165,6 +166,157 @@ afterEach(() => {
 });
 
 describe('a graph compiled without a host executor runs its GMI, tool and guardrail nodes', () => {
+  it('adds the three model answers across sequential and parallel steps and leaves tool usage out', async () => {
+    const first = { promptTokens: 10, completionTokens: 2, totalTokens: 12, costUSD: 0.01 };
+    const second = { promptTokens: 20, completionTokens: 3, totalTokens: 23, costUSD: 0.02 };
+    const third = { promptTokens: 30, completionTokens: 4, totalTokens: 34, costUSD: 0.03 };
+    script('openai', oneProviderKey(), { whole: true, replies: [
+      reply.text('Draft', 'stub-model', first),
+      reply.text('Review', 'stub-model', second),
+      reply.text('Summary', 'stub-model', third),
+    ] });
+    const flow = workflow('status')
+      .input(z.object({})).returns(z.record(z.string(), z.unknown()))
+      .step('draft', { gmi: { instructions: 'Draft.' } })
+      .then('review', { gmi: { instructions: 'Review.' } })
+      .parallel([
+        { gmi: { instructions: 'Summarize.' } },
+        { tool: 'get_status' },
+      ], { strategy: 'all', merge: {} })
+      .compile({ tools: statusTool(async () => ({ healthy: true })) });
+
+    const events = await collect(flow.stream({}));
+    const ends = events.filter(e => e.type === 'node_end');
+    expect(ends).toHaveLength(4);
+    expect(ends.find(e => e.output === 'Draft')).toMatchObject({ telemetry: first });
+    expect(ends.find(e => e.output === 'Review')).toMatchObject({ telemetry: second });
+    expect(ends.find(e => e.output === 'Summary')).toMatchObject({ telemetry: third });
+    expect(ends.find(e => typeof e.output === 'object')?.telemetry).toBeUndefined();
+    expect(events.at(-1)).toMatchObject({ type: 'run_end', usage: {
+      promptTokens: 60, completionTokens: 9, totalTokens: 69, costUSD: 0.06,
+    } });
+  });
+
+  it('adds what a child graph used to its parent, a failed child included', async () => {
+    const usage = { promptTokens: 10, completionTokens: 2, totalTokens: 12, costUSD: 0.01 };
+    const failed = Object.assign(new Error('Request rejected'), { status: 400, details: { usage } });
+    script('openai', oneProviderKey(), { whole: true, replies: [reply.text('Draft', 'stub-model', usage), failed] });
+    const child = singleGmiGraph().compile().toIR();
+    const parent = new AgentGraph({ input: z.object({}), scratch: z.object({}), artifacts: z.object({}) })
+      .addNode('child', subgraphNode(child)).addEdge(START, 'child').addEdge('child', END)
+      .compile({ deps: {
+        subgraphResolver: () => child,
+        createSubgraphRuntime: () => new GraphRuntime({ checkpointStore: new InMemoryCheckpointStore() }),
+      } });
+    for (let run = 0; run < 2; run++) {
+      const events = await collect(parent.stream({}));
+      expect(events.at(-1)).toMatchObject({ type: 'run_end', usage });
+    }
+  });
+
+  it('counts a billed failure once and reports only the remaining work on resume', async () => {
+    const failed = Object.assign(new Error('Request rejected'), { status: 400, details: {
+      usage: { promptTokens: 8, completionTokens: 1, totalTokens: 9, costUSD: 0.02 },
+    } });
+    const provider = script('openai', oneProviderKey(), { whole: true, replies: [
+      reply.text('Draft'), failed, reply.text('Done'),
+    ] });
+    const checkpointStore = new InMemoryCheckpointStore();
+    const flow = workflow('resume')
+      .input(z.object({})).returns(z.record(z.string(), z.unknown()))
+      .step('draft', { gmi: { instructions: 'Draft.' } })
+      .then('edit', { gmi: { instructions: 'Edit.' } })
+      .compile({ checkpointStore });
+    const events = await collect(flow.stream({}));
+    expect(events.find(e => e.type === 'error')).toMatchObject({ nodeId: 'edit' });
+    expect(events.at(-1)).toMatchObject({ type: 'run_end', usage: {
+      promptTokens: 20, completionTokens: 4, totalTokens: 24, costUSD: 0.02,
+    } });
+    const start = events.find(e => e.type === 'run_start');
+    if (!start) throw new Error('Missing run id');
+    const runtime = new GraphRuntime({ checkpointStore });
+    const resumed = await collect(runtime.streamResume(flow.toIR(), start.runId));
+    expect(resumed.at(-1)).toMatchObject({ type: 'run_end', finalOutput: { draft: 'Draft', edit: 'Done' },
+      usage: { promptTokens: 12, completionTokens: 3, totalTokens: 15 } });
+    expect(provider.seen).toHaveLength(3);
+  });
+
+  it('reports the paid tool round when the budget refuses the next round', async () => {
+    const usage = { promptTokens: 1000, completionTokens: 1000, totalTokens: 2000, costUSD: 0.01 };
+    const provider = script('openai', oneProviderKey(), { whole: true, replies: [
+      [...reply.tools([{ id: 'one', name: 'get_status', args: {} }]), { usage }],
+    ] });
+    const graph = singleGmiGraph().compile({
+      model: 'gpt-4.1', tools: statusTool(async () => 'healthy'), budget: { maxCostUSD: 0.04 },
+    });
+    const events = await collect(graph.stream({ service: 'billing' }));
+    expect(provider.seen).toHaveLength(1);
+    expect(events.find(e => e.type === 'error')).toMatchObject({
+      nodeId: 'draft', error: { message: expect.stringContaining('Cost cap') },
+    });
+    expect(events.at(-1)).toMatchObject({ type: 'run_end', usage });
+  });
+
+  it('holds a pending request across two runs of a compiled graph', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const provider = script('openai', oneProviderKey(), { whole: true, replies: [
+      reply.hold([], gate, reply.text('First')), reply.text('Second'),
+    ] });
+    const graph = singleGmiGraph().compile({ model: 'gpt-4.1', budget: { maxCostUSD: 0.04 } });
+    const runs = ['one', 'two'].map(service => collect(graph.stream({ service })));
+    try {
+      const first = await Promise.race(runs);
+      expect(first.find(e => e.type === 'error')).toMatchObject({ nodeId: 'draft' });
+    } finally {
+      release();
+      await Promise.all(runs);
+    }
+    expect(provider.seen).toHaveLength(1);
+  });
+
+  it.each([true, false])('counts a judge even when its decision is inconclusive (confident %s)', async confident => {
+    const usage = { promptTokens: 1000, completionTokens: 1000, totalTokens: 2000, costUSD: 0.01 };
+    const provider = script('openai', oneProviderKey(), { whole: true, replies: [
+      reply.text(JSON.stringify({ approved: true, confidence: confident ? 1 : 0 }), 'gpt-4.1', usage),
+    ] });
+    const budget = new SpendBudget({ maxCostUSD: 0.04 });
+    const graph = new AgentGraph({ input: z.object({}), scratch: z.object({}), artifacts: z.object({}) })
+      .addNode('review', humanNode({ prompt: 'Accept?', judge: { model: 'gpt-4.1' } }))
+      .addEdge(START, 'review').addEdge('review', END)
+      .compile({ budget });
+    const events = await collect(graph.stream({}));
+    expect(events.find(e => e.type === 'node_end')).toMatchObject({ nodeId: 'review', telemetry: usage });
+    expect(events.at(-1)).toMatchObject({ type: 'run_end', usage });
+    expect(events.some(e => e.type === 'interrupt')).toBe(!confident);
+    expect(budget.tokensUsed()).toBe(2000);
+    const again = await collect(graph.stream({}));
+    expect(again).toContainEqual({ type: 'interrupt', nodeId: 'review', reason: 'human_approval' });
+    expect(again.at(-1)).not.toHaveProperty('usage');
+    expect(provider.seen).toHaveLength(1);
+  });
+
+  it('refuses the second step and the next run on one compiled budget', async () => {
+    const usage = { promptTokens: 1000, completionTokens: 1000, totalTokens: 2000, costUSD: 0.01 };
+    const provider = script('openai', oneProviderKey(), { whole: true, replies: [
+      reply.text('Draft', 'gpt-4.1', usage), reply.text('Edited'),
+    ] });
+    const flow = workflow('spend')
+      .input(z.object({})).returns(z.record(z.string(), z.unknown()))
+      .step('draft', { gmi: { instructions: 'Draft.', maxTokens: 1000 } })
+      .then('edit', { gmi: { instructions: 'Edit.', maxTokens: 1000 } })
+      .compile({ model: 'gpt-4.1', budget: { maxCostUSD: 0.015 } });
+    const events = await collect(flow.stream({}));
+    expect(events.find(e => e.type === 'error')).toMatchObject({
+      nodeId: 'edit', error: { message: expect.stringContaining('Cost cap') },
+    });
+    expect(events.at(-1)).toMatchObject({ type: 'run_end', usage });
+    const again = await collect(flow.stream({}));
+    expect(again.find(e => e.type === 'error')).toMatchObject({ nodeId: 'draft' });
+    expect(again.at(-1)).not.toHaveProperty('usage');
+    expect(provider.seen).toHaveLength(1);
+  });
+
   it('workflow(): a tool step runs the tool passed in `tools`, and a gmi step calls the model with the results so far', async () => {
     const openai = script('openai', oneProviderKey(), { whole: true, replies: [reply.text('Ada has a pro account.')] });
     const lookupUser = vi.fn(async () => ({ plan: 'pro' }));

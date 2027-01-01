@@ -10,7 +10,7 @@ import { holdCall, type CallEnd, type CallHold, type HeldCallOptions, type Helpe
 
 /** How an attempt the budget refused ends: its hop fails with no retry, so the GMI ends the turn with the refusal. */
 function refusedOutcome(refusal: unknown): CompletionOutcome {
-  return { kind: 'hopFailed', error: refusal instanceof Error ? refusal : new Error(String(refusal)), retryable: false };
+  return { kind: 'hopFailed', error: refusal instanceof Error ? refusal : new Error(String(refusal)), retryable: false, budgetRefused: true };
 }
 
 /**
