@@ -105,7 +105,7 @@ import { observeWithoutWaiting } from './runtime/memoryObserveFailures.js';
 import { emptyMemoryWriteRecord, memoryWriteRecordOf, type MemoryWriteEntry, type MemoryWriteRecord } from './runtime/memoryWriteRecord.js';
 import type { MemoryRecallItem } from './runtime/memoryDataBlock.js';
 import { warnSoulBesideSystemBlocks, warnSoulLoadFailed } from './runtime/soulLoadWarning.js';
-import { asSpendBudget, type SpendBudget, type SpendBudgetOptions } from './runtime/spendBudget.js';
+import { asSpendBudget, callBudget, type SpendBudget, type SpendBudgetOptions } from './runtime/spendBudget.js';
 import type { LlmUsageAccountResolver } from './observers.js';
 import {
   SessionHistoryBuffer,
@@ -1609,6 +1609,8 @@ export function agent(opts: AgentOptions): Agent {
     // A call's own system prompt replaces the agent's, and the hard limits close it too.
     // A call that sets `system`, even to undefined, still closes with the limits.
     let merged = { ...baseOpts, ...extra, ...(extra && 'system' in extra ? { system: withHardLimitsLast(withRecallLine(extra.system), hardLimits) } : {}) };
+    // All validation attempts share the call's budget.
+    if (extra && 'budget' in extra) merged.budget = callBudget(extra.budget, agentBudget);
     if (!extra || (extra.provider === undefined && extra.model === undefined)) return merged;
     if (
       extra.provider === undefined &&
@@ -1637,8 +1639,6 @@ export function agent(opts: AgentOptions): Agent {
         };
         const genOpts: Partial<GenerateTextOptions> = {
           ...callOptions(extra),
-          // Settings become one budget here, so the call's validation retries are charged to the same one.
-          ...(extra?.budget !== undefined ? { budget: asSpendBudget(extra.budget) } : {}),
           usageLedger: mergeUsageLedgerOptions(baseOpts.usageLedger, extra?.usageLedger, {
             source: extra?.usageLedger?.source ?? 'agent.generate',
           }),

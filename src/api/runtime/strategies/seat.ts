@@ -1,5 +1,6 @@
 /** Shared execution and recording for agency seats. */
 import { awaitWithAbort, type FallbackSignal } from '../generateText.js';
+import { isBudgetRefusal, runLimitOf, seatBudget, type RunLimit, type SpendBudget } from '../spendBudget.js';
 import type { SavedPass } from '../savedRun.js';
 import { agencyStreams, createBufferedAsyncReplay, ownStreamOf } from '../streamBuffer.js';
 import type {
@@ -41,6 +42,8 @@ export interface SeatCall {
   parts?: readonly string[];
   /** A panel checks its deadline and breaker before building the agent. */
   opts?: Record<string, unknown> | ((input: string) => Record<string, unknown> | undefined);
+  /** A panel knows the limit before it builds the call options. */
+  limit?: RunLimit;
   /** Called after a successful build, immediately before the whole call. */
   calling?: (input: string) => void;
   signal?: AbortSignal;
@@ -69,6 +72,10 @@ export interface SeatOutcome {
   ended?: boolean;
 }
 
+function seatLimit(seat: SeatCall): RunLimit | undefined {
+  return typeof seat.opts === 'function' ? seat.limit : runLimitOf(seat.opts?.budget);
+}
+
 /** An approver sees the calls completed when the seat asked to run. */
 async function approve(
   ledger: SeatLedger,
@@ -78,6 +85,9 @@ async function approve(
   const { name, input, parts, pass } = seat;
   (seat.signal ?? pass?.signal)?.throwIfAborted();
   if (name === undefined) return { status: 'approved', input };
+  if (agencyConfig.hitl?.approvals?.beforeAgent?.includes(name)) {
+    seatLimit(seat)?.beforeApproval();
+  }
   const gate = await checkBeforeAgentInput(name, input, [...ledger.agentCalls], agencyConfig, parts, pass);
   if (gate.decision && !gate.decision.approved) {
     return { status: 'refused', input: gate.input, text: '', answer: '', result: {}, reason: gate.decision.reason };
@@ -88,7 +98,10 @@ async function approve(
 function build(agencyConfig: AgencyOptions, seat: SeatCall, input: string) {
   (seat.signal ?? seat.pass?.signal)?.throwIfAborted();
   const opts = typeof seat.opts === 'function' ? seat.opts(input) : seat.opts;
-  return { agent: resolveAgent(seat.agent, agencyConfig), opts };
+  const agent = resolveAgent(seat.agent, agencyConfig);
+  if (!runLimitOf(opts?.budget)) return { agent, opts };
+  const { budget, settle } = seatBudget(opts?.budget as SpendBudget);
+  return { agent, opts: { ...opts, budget }, settle };
 }
 
 /** A seat without a text stream uses the same whole call. */
@@ -151,7 +164,7 @@ export async function runSeat(
     if (gate.status !== 'approved') return gate;
     siblings?.signal.throwIfAborted();
     const { input } = gate;
-    const { agent, opts } = build(agencyConfig, seat, input);
+    const { agent, opts, settle } = build(agencyConfig, seat, input);
     seat.calling?.(input);
     const start = Date.now();
     const result = await callAgent(agent, seat, input, opts);
@@ -159,6 +172,7 @@ export async function runSeat(
     if (seat.name !== undefined && !seat.unansweredIsEmpty && nestedRunUnanswered(result)) {
       return { status: 'unanswered', input, text: '', answer: '', result };
     }
+    settle?.(result.usage);
     return await keep(ledger, seat, input, (result.text as string) ?? '', result, durationMs);
   } catch (error) {
     siblings?.abort(error);
@@ -202,7 +216,7 @@ export async function* streamSeat(
   let seatError: Error | undefined;
   let outcome: SeatOutcome;
   try {
-    const { agent: a, opts } = build(agencyConfig, seat, input);
+    const { agent: a, opts, settle } = build(agencyConfig, seat, input);
     built = true;
     let result: Record<string, unknown>;
     let unanswered: boolean;
@@ -248,7 +262,7 @@ export async function* streamSeat(
             agentText += part.text;
           } else if (part.type === 'error') {
             seatError = part.error instanceof Error ? part.error : new Error(String(part.error));
-            if (pass) throw seatError;
+            if (pass || isBudgetRefusal(seatError)) throw seatError;
           }
         }
       } else {
@@ -293,6 +307,7 @@ export async function* streamSeat(
       unanswered = nestedRunUnanswered(result);
     }
 
+    if (!unanswered) settle?.(result.usage);
     outcome = unanswered
       ? { status: 'unanswered', input, text: '', answer: '', result }
       // What a failed call wrote before it broke off is text, and never the team's answer.
@@ -302,7 +317,7 @@ export async function* streamSeat(
     const error = err instanceof Error ? err : new Error(pass && err === undefined ? 'Seat stream failed' : String(err));
     yield { type: 'error', error, agent: name };
     yield { type: 'agent-end', agent: name, output: agentText, durationMs: Date.now() - agentStart };
-    if (pass || !built || seat.endsOnThrow) throw err === undefined ? error : err;
+    if (pass || !built || seat.endsOnThrow || isBudgetRefusal(err)) throw err === undefined ? error : err;
     return { status: 'ran', input, text: agentText, answer: '', result: {} };
   }
 

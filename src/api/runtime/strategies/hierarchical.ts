@@ -26,6 +26,7 @@
  * @see {@link compileStrategy} -- the dispatcher that selects this compiler.
  * @see {@link compileAdaptiveWrapper} -- wraps other strategies with a hierarchical manager.
  */
+import type { GenerateTextOptions } from '../../generateText.js';
 import { mergeAdaptableTools } from '../toolAdapter.js';
 import { ownValue, setOwn } from '../../../core/utils/propertyPath.js';
 import { OPENAI_GENERAL_TEXT_MODEL, OPENAI_SMALL_TEXT_MODEL } from '../../../core/llm/providers/implementations/openaiModelFamilies.js';
@@ -356,6 +357,7 @@ export function buildHierarchicalTools(
                   ? { provider: resolved.value.provider, model: resolved.value.model, apiKey: resolved.value.apiKey, baseUrl: resolved.value.baseUrl }
                   : { provider, model }),
                 prompt,
+                budget: opts?.budget as GenerateTextOptions['budget'],
                 ...internals,
               });
               return r.text ?? '';

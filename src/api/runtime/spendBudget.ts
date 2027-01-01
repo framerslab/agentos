@@ -18,6 +18,7 @@ import type { AttemptOutcome, ModelCompletionOptions, ModelCompletionResponse } 
 import { clampMaxOutputTokens } from '../../core/llm/providers/model-output-limits.js';
 import { OPENAI_RESPONSES_MIN_OUTPUT_TOKENS, openAiRequiresResponsesApi } from '../../core/llm/providers/implementations/openaiModelFamilies.js';
 import { generateUUID } from '../../core/utils/uuid.js';
+import { isBudgetError } from './callerStop.js';
 import { readerLeft } from '../../utils/interruptibleStream.js';
 import {
   costOfUsageUSD,
@@ -192,6 +193,21 @@ function refusalOf(error: unknown): SpendLimitInfo | undefined {
     return held && held.run === checkRun ? held.info : undefined;
   }
   return primitiveRefusal && Object.is(primitiveRefusal.error, error) ? primitiveRefusal.info : undefined;
+}
+
+const wrappedRefusals = new WeakSet<object>();
+
+/** Preserve a spending refusal when a stream or an agency wraps it in another error. @internal */
+export function markBudgetRefusal<T extends Error>(error: T): T {
+  wrappedRefusals.add(error);
+  return error;
+}
+
+/** A budget can also refuse with an error thrown by its own limit handler. @internal */
+export function isBudgetRefusal(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return !!refusalOf(error);
+  return isBudgetError(error) || refusalInfo.has(error) || wrappedRefusals.has(error) ||
+    (error as { details?: { budgetRefused?: boolean } }).details?.budgetRefused === true;
 }
 
 /** Runs `work` as one check, or as part of the one in progress: the outermost begins a run, which names refusals afresh. */
@@ -798,14 +814,20 @@ async function releaseHolds(holds: MeterHold[], operationId: string): Promise<vo
  * one synchronous check, then each meter is asked in turn. On a meter's refusal the same check runs again carrying it,
  * so every budget that names that meter and account refuses as any budget refuses and the budgets below hear of it; when
  * that check refuses the call, what the earlier meters hold is freed. Resolves to the shortest lease, in milliseconds,
- * a meter gave the reservation, or undefined when nothing was reserved.
+ * a meter gave the reservation, or undefined when nothing was reserved. With `inFlight`, the call's largest cost also
+ * counts against the budgets' own caps until `release` is called, so calls that run at once cannot pass them together.
  */
-async function reserveCall(budget: SpendBudget, what: string, call: SpendBudgetCall): Promise<number | undefined> {
+async function reserveCall(
+  budget: SpendBudget, what: string, call: SpendBudgetCall, inFlight = false,
+): Promise<{ lease?: number; release: () => void }> {
   const { providerId, modelId, request, operationId } = call;
   const max = estimateMaxCallCostUSD(providerId, modelId, request);
   const tokens = tokensOfChars(promptCharsOf(request.messages, request.system, request.tools)) + outputEstimateTokens(modelId, request.maxOutputTokens);
   const unbounded = max === undefined && modelPricing(providerId, modelId) !== undefined;
+  let release = (): void => undefined;
   const check = (denial?: ReservationCheck['denial']): void => {
+    // A call is never counted against itself.
+    release();
     const outer = reservationCheck;
     reservationCheck = { denial, unbounded };
     try {
@@ -813,12 +835,13 @@ async function reserveCall(budget: SpendBudget, what: string, call: SpendBudgetC
     } finally {
       reservationCheck = outer;
     }
+    if (inFlight) release = budget.reserveInFlight(max, tokens);
   };
   check();
   // Only a budget set to warn, or one with no meter that allows the call, gets here with no bound: nothing to hold.
   // Nor is there anything to hold for a call that costs nothing at most (a row a host priced at nothing), which a meter
   // would count as one unit of the allowance.
-  if (max === undefined || max === 0) return undefined;
+  if (max === undefined || max === 0) return { release };
   // Round the bound the budget checked without reading the host's price table again.
   const units = ceilMicro(max);
   const held: MeterHold[] = [];
@@ -828,6 +851,7 @@ async function reserveCall(budget: SpendBudget, what: string, call: SpendBudgetC
     try {
       answer = await hold.meter.reserve({ accountId: hold.accountId, operationId, units, requireFence: true });
     } catch (error) {
+      release();
       await releaseHolds(held, operationId);
       throw error;
     }
@@ -845,7 +869,7 @@ async function reserveCall(budget: SpendBudget, what: string, call: SpendBudgetC
     }
     // Every budget that names this meter is set to warn: the call runs, and what the other meters hold stays for its settle.
   }
-  return held.length > 0 ? lease : undefined;
+  return { lease: held.length > 0 ? lease : undefined, release };
 }
 
 /**
@@ -1052,6 +1076,12 @@ export type CallEnd =
  */
 export type HeldCallOptions = Pick<ModelCompletionOptions, 'onAttempt' | 'operationId'>;
 
+type StreamSource = AsyncIterable<ModelCompletionResponse> | (() => AsyncIterable<ModelCompletionResponse>);
+
+function openStream(source: StreamSource): AsyncIterable<ModelCompletionResponse> {
+  return typeof source === 'function' ? source() : source;
+}
+
 /** A provider call's hold in its budget, from its check to its settle ({@link holdCall}). */
 export interface CallHold {
   /** The attempt report to hand the provider: the caller's own, which a hold in a meter reads on the way. */
@@ -1061,7 +1091,7 @@ export interface CallHold {
   /** Sends an unstreamed call and settles by its answer's usage (`usageOf`, its `usage` by default) or by its failure. */
   run<T>(send: () => Promise<T>, usageOf?: (result: T) => unknown): Promise<T>;
   /** Passes a provider stream on, and settles once it ends, fails or is left. */
-  stream(chunks: AsyncIterable<ModelCompletionResponse>): AsyncIterable<ModelCompletionResponse>;
+  stream(source: StreamSource): AsyncIterable<ModelCompletionResponse>;
   /** Runs one request of the call that the caller settles itself, renewing the reservation's lease while it runs. */
   during<T>(work: () => Promise<T>): Promise<T>;
   /** Passes on chunks the caller settles by itself, renewing the reservation's lease while they are read. */
@@ -1077,13 +1107,13 @@ export interface CallHold {
   lateUsage(usage: unknown): void;
 }
 
-/** The hold of a call on no budget, or on one without a meter: the check was all, and nothing is held. */
+/** A call with no reservation. */
 function unheld(call: HelperCall): CallHold {
   return {
     onAttempt: call.onAttempt,
     providerOptions: call.onAttempt ? { onAttempt: call.onAttempt } : {},
     run: (send) => send(),
-    stream: (chunks) => chunks,
+    stream: openStream,
     during: (work) => work(),
     reading: (chunks) => chunks,
     billedSoFar: () => undefined,
@@ -1212,12 +1242,14 @@ class MeteredHold implements CallHold {
   /**
    * @param lease - The shortest lease, in milliseconds, a meter gave the reservation; undefined when nothing was
    *   reserved, which needs no renewal.
+   * @param release - Ends what the call holds against the budgets' own caps while it runs.
    */
   constructor(
     private readonly budget: SpendBudget,
     private readonly call: HelperCall,
     private readonly operationId: string,
     private readonly lease: number | undefined,
+    private readonly release: () => void,
   ) {}
 
   /** Frees the reservation of a call whose signal fired while it was held, and throws the signal's reason: nothing is sent. */
@@ -1267,7 +1299,7 @@ class MeteredHold implements CallHold {
     }
   }
 
-  async *stream(chunks: AsyncIterable<ModelCompletionResponse>): AsyncGenerator<ModelCompletionResponse, void, undefined> {
+  async *stream(source: StreamSource): AsyncGenerator<ModelCompletionResponse, void, undefined> {
     // A signal that fired before the stream was read: the provider's stream is never read, so nothing is sent, and the
     // stream ends with the provider contract's abort chunk.
     if (this.call.abortSignal?.aborted) {
@@ -1281,7 +1313,8 @@ class MeteredHold implements CallHold {
     let ended = false;
     const left = () => readerLeft(this.call.abortSignal);
     try {
-      for await (const chunk of this.reading(chunks)) {
+      // Opening the stream can itself throw before the first read.
+      for await (const chunk of this.reading(openStream(source))) {
         // A reader that broke out never saw the adapter's abort estimate.
         if (left()) return;
         if (chunk.usage) usage = chunk.usage;
@@ -1319,6 +1352,7 @@ class MeteredHold implements CallHold {
 
   async settle(end: CallEnd): Promise<void> {
     if (this.state === 'settled') return;
+    this.release();
     const decided = this.decide(end);
     if (decided === 'deferred') {
       if (this.state === 'open') {
@@ -1440,9 +1474,9 @@ export function holdsInMeter(budget: SpendBudget): boolean {
 
 /**
  * Checks a helper's provider call against `budget` before it is sent and, on a budget with a meter, holds it. Without a
- * budget, nothing. On a budget without a meter, the synchronous check, as {@link assertCallWithinBudget} makes it, and
- * nothing held. On a budget with a meter (its own or one a budget it draws on names), the call's largest cost
- * ({@link maxCostRequestOf}) reserved under an operation id of its own, which spans the provider's retries of it, as
+ * budget, nothing. In a run of several seats or nodes the checked estimate also counts against the budget's own caps
+ * until the call ends; a direct call is only checked. On a budget with a meter (its own or one a budget it draws on
+ * names), the call's largest cost ({@link maxCostRequestOf}) reserved under an operation id of its own, which spans the provider's retries of it, as
  * {@link SpendBudget.assertCanSpend} reserves it; a call whose signal fired meanwhile is freed and not sent. The hold
  * hands the provider that id ({@link CallHold.providerOptions}), which it sends in its operation id header
  * (`AGENTOS_OPERATION_ID_HEADER`), so the evidence a server in front of the provider keeps names the call as the
@@ -1463,12 +1497,26 @@ export function holdsInMeter(budget: SpendBudget): boolean {
 export async function holdCall(budget: SpendBudget | undefined, call: HelperCall): Promise<CallHold> {
   if (!budget) return unheld(call);
   if (!holdsInMeter(budget)) {
-    assertCallWithinBudget(budget, call.route, call.promptChars ?? promptCharsOf(call.messages, undefined, call.tools), call.maxTokens, call.what);
-    return unheld(call);
+    const estimate = assertCallWithinBudget(budget, call.route, call.promptChars ?? promptCharsOf(call.messages, undefined, call.tools), call.maxTokens, call.what);
+    if (!runBudgets.has(budget)) return unheld(call);
+    const release = budget.reserveInFlight(estimate.usd, estimate.tokens);
+    return {
+      ...unheld(call),
+      async run(send) {
+        try { return await send(); } finally { release(); }
+      },
+      async *stream(source) {
+        // Opening the stream can itself throw before the first read.
+        try { yield* openStream(source); } finally { release(); }
+      },
+      settle: async () => release(),
+    };
   }
   const operationId = generateUUID();
-  const lease = await reserveCall(budget, call.what, { providerId: call.route.providerId, modelId: call.route.modelId, request: maxCostRequestOf(call), operationId });
-  const hold = new MeteredHold(budget, call, operationId, lease);
+  const { lease, release } = await reserveCall(budget, call.what,
+    { providerId: call.route.providerId, modelId: call.route.modelId, request: maxCostRequestOf(call), operationId },
+    runBudgets.has(budget));
+  const hold = new MeteredHold(budget, call, operationId, lease, release);
   await hold.sendable();
   return hold;
 }
@@ -1500,7 +1548,145 @@ export async function withReservation<T>(
  * @internal
  */
 export function bothBudgets(first: SpendBudget, second: SpendBudget): SpendBudget {
-  return first === second ? first : new BothBudgets(first, second);
+  if (first === second) return first;
+  const budget = new BothBudgets(first, second);
+  const limit = runBudgets.get(first) ?? runBudgets.get(second);
+  if (limit) runBudgets.set(budget, limit);
+  return budget;
+}
+
+/** What a finished seat reports beside its total: how the tokens split, and how many a cache served or took. */
+const SPLIT = ['promptTokens', 'completionTokens', 'cacheReadTokens', 'cacheCreationTokens', 'cacheCreationExtendedTokens'] as const;
+type RunUsage = Partial<Record<(typeof SPLIT)[number], number>> & { totalTokens: number; costUSD?: number };
+
+/**
+ * Counts what one agency strategy spent. A call already in flight may finish.
+ * The next check ignores estimates and stops only after the run has passed a limit.
+ * @internal
+ */
+export class RunLimit extends SpendBudget {
+  private priced = false;
+  private firstBreach?: { metric: 'maxTotalTokens' | 'maxCostUSD'; value: number; limit: number };
+  private readonly split: Partial<RunUsage> = {};
+  private bill?: (usage: RunUsage) => void;
+  private billedUsage: RunUsage = { totalTokens: 0 };
+  /** A later error cannot bill a run that already paid for its result. */
+  billed = false;
+
+  constructor(private readonly limits: { maxCostUSD?: number; maxTotalTokens?: number }, private readonly outer?: RunLimit) {
+    super({ maxCostUSD: Infinity, unpriced: 'allow' });
+  }
+
+  /** Check every enclosing run before asking about a seat. An approval has no model estimate. */
+  beforeApproval(): void {
+    this.outer?.beforeApproval();
+    this.assertWithinCaps();
+  }
+
+  protected override charge(costUSD: number | undefined, tokens: number, what: string): void {
+    if (costUSD !== undefined && Number.isFinite(costUSD)) this.priced = true;
+    super.charge(costUSD, tokens, what);
+    this.billRest();
+  }
+
+  /** Adds how a finished seat's tokens split. Their total is already charged. */
+  addSplit(seat: Partial<RunUsage>): void {
+    for (const key of SPLIT) {
+      const tokens = seat[key];
+      if (tokens !== undefined) this.split[key] = (this.split[key] ?? 0) + tokens;
+    }
+    this.billRest();
+  }
+
+  /** What the run has recorded, split as its finished seats reported it. A run with no known price has no known cost. */
+  get usage(): RunUsage {
+    const spent = this.spentUSD();
+    return { ...this.split, totalTokens: this.tokensUsed(), costUSD: this.priced || spent > 0 ? spent : undefined };
+  }
+
+  /** Bills a run that failed: what it has recorded now, and a call that is still under way once it ends. */
+  billTo(bill: (usage: RunUsage) => void): void {
+    this.billed = true;
+    this.bill = bill;
+    this.billRest();
+  }
+
+  private billRest(): void {
+    if (!this.bill) return;
+    const { usage, billedUsage: before } = this;
+    this.billedUsage = usage;
+    const rest: RunUsage = { totalTokens: usage.totalTokens - before.totalTokens };
+    for (const key of [...SPLIT, 'costUSD'] as const) {
+      const now = usage[key];
+      if (now !== undefined) rest[key] = now - (before[key] ?? 0);
+    }
+    this.bill(rest);
+  }
+
+  /** Check again at the end, even if another budget refused first. */
+  get breach() {
+    if (this.firstBreach) return this.firstBreach;
+    const { maxTotalTokens, maxCostUSD } = this.limits;
+    const { totalTokens, costUSD } = this.usage;
+    if (maxTotalTokens !== undefined && totalTokens > maxTotalTokens) {
+      this.firstBreach = { metric: 'maxTotalTokens', value: totalTokens, limit: maxTotalTokens };
+    } else if (maxCostUSD !== undefined && costUSD !== undefined && costUSD > maxCostUSD) {
+      this.firstBreach = { metric: 'maxCostUSD', value: costUSD, limit: maxCostUSD };
+    }
+    return this.firstBreach;
+  }
+
+  protected override assertWithinCaps(): void {
+    const breach = this.breach;
+    if (breach) throw new CostCapExceededError(this.id, 'session', breach.value, breach.limit);
+  }
+}
+
+const runBudgets = new WeakMap<SpendBudget, RunLimit>();
+
+/** The counter for the strategy that handed this budget to a seat. @internal */
+export function runLimitOf(budget: unknown): RunLimit | undefined {
+  return budget instanceof SpendBudget ? runBudgets.get(budget) : undefined;
+}
+
+/** Mark only the run's budget so the host can still use its own directly. @internal */
+export function runBudgetOf(host: SpendBudget | undefined, limit = new RunLimit({})): SpendBudget {
+  const budget = host ? bothBudgets(host, limit) : limit;
+  runBudgets.set(budget, limit);
+  return budget;
+}
+
+/**
+ * The budget for one seat of a run: the run's own, beside a count of what the seat's calls record on it. `settle()`
+ * charges the run what the seat's result reports beyond that count, since a seat a host wrote can ignore the budget it
+ * is handed. A seat that recorded more than it reports, such as one that repaired its answer, charges nothing more.
+ * @internal
+ */
+export function seatBudget(run: SpendBudget): { budget: SpendBudget; settle: (reported: unknown) => void } {
+  const count = new RunLimit({});
+  return {
+    budget: bothBudgets(run, count),
+    settle(reported) {
+      const usage: Partial<RunUsage> = {};
+      for (const key of [...SPLIT, 'totalTokens', 'costUSD'] as const) {
+        const value = (reported as Partial<Record<typeof key, unknown>> | undefined)?.[key];
+        if (typeof value === 'number' && Number.isFinite(value) && value > 0) usage[key] = value;
+      }
+      const tokens = Math.max(0, (usage.totalTokens ?? 0) - count.tokensUsed());
+      const cost = (usage.costUSD ?? 0) - count.spentUSD();
+      // The same cost added up in another order can differ in its last digits.
+      const unseen = cost > 1e-9 ? cost : undefined;
+      if (tokens > 0 || unseen !== undefined) run.record(unseen, tokens, 'agency.seat');
+      runLimitOf(run)?.addSplit(usage);
+    },
+  };
+}
+
+/** A run keeps the seat's cap beside its own. A direct call can replace the agent's budget. @internal */
+export function callBudget(carried: SpendBudget | SpendBudgetOptions | undefined, own: SpendBudget | undefined): SpendBudget | undefined {
+  const budget = asSpendBudget(carried);
+  if (!budget) return own;
+  return own && runBudgets.has(budget) ? bothBudgets(budget, own) : budget;
 }
 
 /** A budget from what a caller passed: an instance as it is, settings made into a new instance, or nothing. */
@@ -1532,8 +1718,8 @@ export function tokensOfChars(chars: number): number {
  * 1,050,000-token context window at twice the input rate and one and a half times the output rate, and Claude Haiku
  * 5.5 one of more than 100,000 at five times both, on the whole call. A prompt that four characters a token
  * undercounts (CJK text, emoji, base64) can pass the threshold below it, so such a call can cost more than its
- * estimate. Undefined when the provider's model has no price row: the rows are OpenAI's and Anthropic's tables and a
- * table the host registered for the provider ({@link modelPricing}). A bound that holds for any prompt, and every rate
+ * estimate. Undefined when the built-in and registered tables have no price for the model
+ * ({@link modelPricing}). A bound that holds for any prompt, and every rate
  * a request can reach, is `estimateMaxCallCostUSD`'s (modelPricing.ts).
  */
 export function estimateCallCostUSD(providerId: string, modelId: string, promptChars: number, maxOutputTokens: number | undefined): number | undefined {
@@ -1559,11 +1745,9 @@ export function assertCallWithinBudget(
   promptChars: number,
   maxOutputTokens: number | undefined,
   what: string,
-): void {
-  budget.assertCanSpend(
-    estimateCallCostUSD(route.providerId, route.modelId, promptChars, maxOutputTokens),
-    tokensOfChars(promptChars) + outputEstimateTokens(route.modelId, maxOutputTokens),
-    what,
-    { providerId: route.providerId, modelId: route.modelId },
-  );
+): { usd: number | undefined; tokens: number } {
+  const usd = estimateCallCostUSD(route.providerId, route.modelId, promptChars, maxOutputTokens);
+  const tokens = tokensOfChars(promptChars) + outputEstimateTokens(route.modelId, maxOutputTokens);
+  budget.assertCanSpend(usd, tokens, what, { providerId: route.providerId, modelId: route.modelId });
+  return { usd, tokens };
 }

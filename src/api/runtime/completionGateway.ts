@@ -194,7 +194,7 @@ export interface CompletionResolution {
  */
 export type CompletionOutcome =
   | { kind: 'delivered' }
-  | { kind: 'hopFailed'; error: Error; retryable: boolean; usage?: ModelUsage }
+  | { kind: 'hopFailed'; error: Error; retryable: boolean; usage?: ModelUsage; budgetRefused?: true }
   | { kind: 'abandoned' };
 
 /** One provider attempt. `outcome` settles when iteration ends (a never-iterated attempt never calls the provider). */

@@ -34,6 +34,7 @@ import {
   resolveFallbackChain,
   resolvePolicyTier,
   addModelUsage,
+  modelTotalTokens,
   hasBillableUsage,
   isRetryableError,
   isTimeoutError,
@@ -56,7 +57,7 @@ import {
 import { ContextWindowExceededError } from '../core/llm/providers/errors/ContextWindowExceededError.js';
 import { normalizeFinishReason, type FinishReason } from '../core/llm/providers/finish-reason.js';
 import { checkContextFit } from './runtime/contextWindowFit.js';
-import { asSpendBudget, costOfUsageUSD, holdCall, withReservation, type HelperCall } from './runtime/spendBudget.js';
+import { asSpendBudget, costOfUsageUSD, holdCall, isBudgetRefusal, markBudgetRefusal, withReservation, type HelperCall } from './runtime/spendBudget.js';
 import { isCallerStop } from './runtime/callerStop.js';
 import { guardedStreamText, refusalGuardEnd, type TextGuardrailReport } from './runtime/textGuardrails.js';
 import type { CacheDiagnostics } from '../core/llm/providers/IProvider.js';
@@ -790,7 +791,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
           // Each parsed call runs as a native one does: the guards, the hook, the approval gate, the tool with its
           // context, the seat's mask.
           call: {
-            source: 'streamText', runId: helperToolRunId, opts, mask: toolMask, stepOffset: completedSteps,
+            source: 'streamText', runId: helperToolRunId, opts, budget, mask: toolMask, stepOffset: completedSteps,
             onExecute: () => {
               shimRanTool = true;
             },
@@ -817,7 +818,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
               customModelParams: effectiveCustomModelParams,
               autoCacheFloorSystemBlockIndices,
             })));
-            budget?.record(costOfUsageUSD(resolved.providerId, resolved.modelId, r.usage), r.usage?.totalTokens ?? 0, 'stream_text.shim');
+            budget?.record(costOfUsageUSD(resolved.providerId, resolved.modelId, r.usage), modelTotalTokens(r.usage), 'stream_text.shim');
             // Aggregate the COMPLETE normalized usage from every shim
             // roundtrip (spec batch-1 review fold) as each call returns, so
             // a stream that fails on a later round still reports what its
@@ -835,7 +836,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
             const cc = answer.message?.content;
             return {
               text: typeof cc === 'string' ? cc : ((cc as any)?.text ?? ''),
-              usage: { totalTokens: r.usage?.totalTokens ?? 0 },
+              usage: { totalTokens: modelTotalTokens(r.usage) },
               finishReason: answer.finishReason,
               ...(typeof answer.refusal === 'string' ? { refusal: answer.refusal } : {}),
             };
@@ -900,7 +901,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
             'agentos.api.tool_count': tools.length,
           },
         });
-        const stream = streamHold.stream(provider.generateCompletionStream(
+        const stream = streamHold.stream(() => provider.generateCompletionStream(
           resolved.modelId,
           effectiveMessages as any,
           stepProviderOptions(opts, {
@@ -1161,7 +1162,7 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
 
         for (const [index, toolCall] of streamedToolCalls.entries()) {
           const running = runToolCall({
-            toolCall, index, step, tools: toolMap, source: 'streamText', runId: helperToolRunId, opts, mask: toolMask,
+            toolCall, index, step, tools: toolMap, source: 'streamText', runId: helperToolRunId, opts, budget, mask: toolMask,
           });
           let next = await running.next();
           for (; !next.done; next = await running.next()) {
@@ -1210,7 +1211,8 @@ export function streamText(opts: GenerateTextOptions): StreamTextResult {
       // fallback leg.
       const abortSignal = opts.abortSignal;
       const stoppedBy = abortSignal?.aborted ? abortReasonError(abortSignal) : undefined;
-      const error = stoppedBy ?? (err instanceof Error ? err: new Error(String(err)));
+      const error = stoppedBy ?? (err instanceof Error ? err : new Error(String(err)));
+      if (budget && !stoppedBy && error !== err && isBudgetRefusal(err)) markBudgetRefusal(error);
       // A step the provider ended with usage attached (a refused turn) was
       // billed; the thrown error replaced the final chunk that reports it.
       // That usage is the request's running total, so what the step's

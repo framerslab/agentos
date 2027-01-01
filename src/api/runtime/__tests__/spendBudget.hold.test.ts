@@ -15,7 +15,7 @@ import { resolveStorageAdapter } from '@framers/sql-storage-adapter';
 
 import type { AIModelProviderManager } from '../../../core/llm/providers/AIModelProviderManager.js';
 import type { ChatMessage, IProvider, ModelCompletionOptions, ModelCompletionResponse, ModelUsage } from '../../../core/llm/providers/IProvider.js';
-import { CostGuard } from '../../../safety/runtime/CostGuard.js';
+import { CostCapExceededError, CostGuard } from '../../../safety/runtime/CostGuard.js';
 import { SqlSpendMeter, type SqlSpendMeterOptions } from '../../../safety/runtime/SqlSpendMeter.js';
 import { toMicro } from '../../../safety/runtime/SpendReservations.js';
 import { embedText } from '../../embedText.js';
@@ -23,7 +23,7 @@ import { meteredProviderManager } from '../agencyLaunch/meteredProviderManager.j
 import { createCompletionGateway, type CompletionResolution } from '../completionGateway.js';
 import { heldAttempt } from '../heldAttempt.js';
 import { MAX_COST_TOKENS_PER_MESSAGE, MAX_COST_TOOL_USE_TOKENS, estimateMaxCallCostUSD, maxInputTokens, registerModelPricing, utf8ByteLength } from '../modelPricing.js';
-import { SpendBudget, UnpricedModelError, costOfUsageUSD, holdCall, maxCostRequestOf, type HelperCall } from '../spendBudget.js';
+import { SpendBudget, UnpricedModelError, costOfUsageUSD, holdCall, maxCostRequestOf, runBudgetOf, type HelperCall } from '../spendBudget.js';
 
 const ACCOUNT = 'acct-hold';
 const PERIOD = '2026-11';
@@ -348,6 +348,32 @@ describe('how a held seat call settles', () => {
     });
     await expect(provider.generateCompletion(MODEL, MESSAGES, { maxTokens: MAX_TOKENS })).rejects.toThrow('not initialized');
     expect(await fx.figures()).toEqual({ used: 0, reserved: 0 });
+  });
+
+  it('frees a stream the provider refused before opening it', async () => {
+    fx = await openMeter();
+    const hold = await holdCall(metered(), chatCall('openai', MODEL));
+    expect((await fx.figures()).reserved).toBeGreaterThan(0);
+    const stream = hold.stream(() => {
+      throw Object.assign(new Error('the provider is not initialized'), { code: 'PROVIDER_NOT_INITIALIZED' });
+    });
+    await expect((async () => { for await (const _chunk of stream) { /* Nothing comes. */ } })()).rejects.toThrow('not initialized');
+    expect(await fx.figures()).toEqual({ used: 0, reserved: 0 });
+  });
+
+  it("counts a run's calls under way against its own cap, which the meter does not know", async () => {
+    fx = await openMeter();
+    const call = chatCall('openai', MODEL);
+    const largest = estimateMaxCallCostUSD('openai', MODEL, maxCostRequestOf(call)) as number;
+    const host = new SpendBudget({ maxCostUSD: largest * 1.5, meter: fx.meter, accountId: ACCOUNT });
+    const run = runBudgetOf(host);
+    const first = await holdCall(run, call);
+    const held = (await fx.figures()).reserved;
+    await expect(holdCall(run, call)).rejects.toBeInstanceOf(CostCapExceededError);
+    expect((await fx.figures()).reserved).toBe(held);
+    await first.run(async () => completion());
+    await (await holdCall(run, call)).settle({ kind: 'unsent' });
+    expect((await fx.figures()).reserved).toBe(0);
   });
 
   it("renews the reservation's lease while the request runs, so a reconcile past the lease leaves it to the call", async () => {

@@ -1531,7 +1531,7 @@ export async function createPlan(
     ...(typeof config?.store === 'boolean' ? { store: config.store } : {}),
   }));
 
-  spend?.budget.record(costOfUsageUSD(spend.providerId, modelId, response.usage), response.usage?.totalTokens ?? 0, spend.what);
+  spend?.budget.record(costOfUsageUSD(spend.providerId, modelId, response.usage), modelTotalTokens(response.usage), spend.what);
 
   // Accumulate planning call usage
   if (response.usage) config?.onUsageReport?.();
@@ -1650,6 +1650,15 @@ export function markToolsRan(error: unknown): unknown {
   return target;
 }
 
+const num = (value: unknown): number | undefined =>
+  typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+
+/** Use a provider's total when present, otherwise count both parts of its report. @internal */
+export function modelTotalTokens(usage: unknown): number {
+  const u = usage as Record<string, unknown> | undefined;
+  return num(u?.totalTokens) ?? (num(u?.promptTokens) ?? 0) + (num(u?.completionTokens) ?? 0);
+}
+
 /**
  * Adds a provider's usage report (`ModelUsage`) to a call's running
  * {@link TokenUsage}, as each completed step is added.
@@ -1659,11 +1668,9 @@ export function markToolsRan(error: unknown): unknown {
 export function addModelUsage(target: TokenUsage, usage: unknown): void {
   if (!usage || typeof usage !== 'object') return;
   const u = usage as Record<string, unknown>;
-  const num = (value: unknown): number | undefined =>
-    typeof value === 'number' && Number.isFinite(value) ? value : undefined;
   target.promptTokens += num(u.promptTokens) ?? 0;
   target.completionTokens += num(u.completionTokens) ?? 0;
-  target.totalTokens += num(u.totalTokens) ?? 0;
+  target.totalTokens += modelTotalTokens(u);
   const cost = num(u.costUSD);
   if (cost !== undefined) target.costUSD = (target.costUSD ?? 0) + cost;
   const cacheRead = num(u.cacheReadInputTokens);
@@ -3075,7 +3082,7 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
           // Each parsed call runs as a native one does: the guards, the hook, the approval gate, the tool with its
           // context, the seat's mask. The step is the call's own (a continuation's shim starts after the rounds before it).
           call: {
-            source: 'generateText', runId: helperToolRunId, opts, mask: toolMask,
+            source: 'generateText', runId: helperToolRunId, opts, budget, mask: toolMask,
             stepOffset: stepOffset + (toolProgress.completedToolRounds?.steps ?? 0),
             onExecute: () => {
               toolProgress.shimRanTool = true;
@@ -3101,7 +3108,7 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
               customModelParams: effectiveCustomModelParams,
               autoCacheFloorSystemBlockIndices,
             })));
-            budget?.record(costOfUsageUSD(resolved.providerId, resolved.modelId, r.usage), r.usage?.totalTokens ?? 0, 'generate_text.shim');
+            budget?.record(costOfUsageUSD(resolved.providerId, resolved.modelId, r.usage), modelTotalTokens(r.usage), 'generate_text.shim');
             // Aggregate the COMPLETE normalized usage from every shim
             // roundtrip (spec batch-1 review fold) as each call returns, so
             // an attempt that fails on a later round still reports what its
@@ -3118,7 +3125,7 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
             const cc = answer.message?.content;
             return {
               text: typeof cc === 'string' ? cc : ((cc as any)?.text ?? ''),
-              usage: { totalTokens: r.usage?.totalTokens ?? 0 },
+              usage: { totalTokens: modelTotalTokens(r.usage) },
               finishReason: answer.finishReason,
               ...(typeof answer.refusal === 'string' ? { refusal: answer.refusal } : {}),
             };
@@ -3289,7 +3296,7 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
         }
         budget?.record(
           costOfUsageUSD(resolved.providerId, resolved.modelId, response.usage),
-          response.usage?.totalTokens ?? 0,
+          modelTotalTokens(response.usage),
           'generate_text.step',
         );
         addModelUsage(totalUsage, response.usage);
@@ -3413,7 +3420,7 @@ export async function generateText(opts: GenerateTextOptions): Promise<GenerateT
 
           for (const [index, toolCall] of toolCallsInChoice.entries()) {
             const { record, message } = await toolCallOutcome({
-              toolCall, index, step: runStep, tools: toolMap, source: 'generateText', runId: helperToolRunId, opts, mask: toolMask,
+              toolCall, index, step: runStep, tools: toolMap, source: 'generateText', runId: helperToolRunId, opts, budget, mask: toolMask,
             });
             messages.push(message as any);
             allToolCalls.push(record);

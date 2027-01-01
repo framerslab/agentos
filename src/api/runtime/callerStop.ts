@@ -39,11 +39,11 @@ export function markHookStop(error: unknown): unknown {
  */
 export function isCallerStop(error: unknown): boolean {
   if (error === null || typeof error !== 'object') return false;
-  const name = (error as { name?: unknown }).name;
-  return (
-    name === 'CostCapExceededError' ||
-    name === 'UnpricedModelError' ||
-    name === 'SpendMeterUnavailableError' ||
-    (error as Record<symbol, unknown>)[STOPPED_BY_HOOK] === true
-  );
+  return isBudgetError(error) || (error as Record<symbol, unknown>)[STOPPED_BY_HOOK] === true;
+}
+
+/** A budget or meter stopped the request. @internal */
+export function isBudgetError(error: unknown): boolean {
+  const name = (error as { name?: unknown } | null)?.name;
+  return name === 'CostCapExceededError' || name === 'UnpricedModelError' || name === 'SpendMeterUnavailableError';
 }

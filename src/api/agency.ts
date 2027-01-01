@@ -66,6 +66,7 @@
 
 import { inlineFence } from '../safety/validation/jsonText.js';
 import type { ICheckpointStore } from '../orchestration/checkpoint/ICheckpointStore.js';
+import { asSpendBudget, callBudget, markBudgetRefusal, RunLimit, runBudgetOf, runLimitOf, type SpendBudget, type SpendBudgetOptions } from './runtime/spendBudget.js';
 import { copyApprovalRequest, loadRun, openRun, type LoadedRun } from './runtime/savedRun.js';
 import { compileSequential, compileStrategy, isAgent } from './runtime/strategies/index.js';
 import { setOwn } from '../core/utils/propertyPath.js';
@@ -262,6 +263,17 @@ export function agency(opts: AgencyOptions): AgencyInstance {
     );
   }
 
+  const unused = [
+    ...(['maxStepsPerAgent', 'maxEmergentAgents'] as const).filter(key => opts.controls?.[key] !== undefined),
+    ...(['effort', 'thinking', 'maxTokens'] as const).filter(key => opts[key] !== undefined),
+  ];
+  if (unused.length) {
+    console.warn(
+      `agency() ignores ${unused.join(', ')}. Set maxSteps and generation options on each seat. ` +
+      'Use emergent.planner.maxSpecialists for the specialist limit.',
+    );
+  }
+
   // 2. Compile the orchestration strategy into an executable CompiledStrategy.
   //    When `adaptive` is true the hierarchical strategy is compiled in place
   //    of the declared one. compileStrategy()'s adaptive wrapper, which names
@@ -289,6 +301,7 @@ export function agency(opts: AgencyOptions): AgencyInstance {
 
   // 3. Extract resource controls (may be undefined).
   const controls: ResourceControls | undefined = opts.controls;
+  const agencyBudget = asSpendBudget(opts.budget);
   const agencyName = opts.name ?? '__agency__';
   const agencyUsage: UsageTotals = emptyUsageTotals();
 
@@ -405,22 +418,38 @@ export function agency(opts: AgencyOptions): AgencyInstance {
    * The per-call options the strategy receives: the caller's, with
    * `__approvalGate` set after them when a gate exists (this agency's own,
    * composed with one received from a parent agency, or the received one
-   * alone), so nothing a caller passes can remove or replace it. With no gate
-   * to set, the caller's options pass through unchanged.
+   * alone). Budget settings become one instance for the whole call,
+   * including any validation retries.
    */
   const buildCallOptions = (
     execOpts: Record<string, unknown> | undefined,
     slot: ApprovalSlot,
   ): Record<string, unknown> | undefined => {
     const received = composeReceivedGate(execOpts?.__approvalGate);
-    if (!ownGate && received === execOpts?.__approvalGate) return execOpts;
+    const budget = asSpendBudget(execOpts?.budget as SpendBudget | SpendBudgetOptions | undefined);
+    if (!ownGate && received === execOpts?.__approvalGate && budget === execOpts?.budget) return execOpts;
     const callOpts: Record<string, unknown> = { ...execOpts };
+    if (budget) callOpts.budget = budget;
     delete callOpts.__approvalGate;
     const gate = ownGate
       ? createApprovalGate({ hitl: opts.hitl!, agentName: agencyName, on: opts.on, slot, received })
       : received;
     if (gate) callOpts.__approvalGate = gate;
     return callOpts;
+  };
+
+  /** Each validation attempt starts a new count against the run controls. */
+  const startStrategy = (callOpts?: Record<string, unknown>) => {
+    const limits = controls?.onLimitReached === 'error' &&
+      (controls.maxCostUSD !== undefined || controls.maxTotalTokens !== undefined)
+      ? controls : undefined;
+    const carried = callOpts?.budget as SpendBudget | undefined;
+    const outer = runLimitOf(carried);
+    if (!limits && !outer && (carried || !agencyBudget)) return { options: callOpts, limit: undefined };
+    // A nested team reports its whole result to the outer run. Count its own seats separately.
+    const limit = new RunLimit(limits ?? {}, outer);
+    const budget = runBudgetOf(callBudget(carried, agencyBudget), limit);
+    return { options: { ...callOpts, budget }, limit };
   };
 
   /**
@@ -489,10 +518,31 @@ export function agency(opts: AgencyOptions): AgencyInstance {
     }
   };
 
-  /** A panel's ledger error carries the usage of every call that returned before the failure: it is billed before the call rejects. */
-  const billLedger = (error: unknown, sessionId?: string): void => {
+  /** A run counter covers saved seats and panel calls too. Bill it only until the result has been billed. */
+  const billFailure = (
+    error: unknown, limit?: RunLimit, sessionId?: string, run?: ReturnType<typeof openRun>,
+  ): unknown => {
+    if (limit) {
+      if (limit.billed) return error;
+      const breach = limit.breach;
+      limit.billTo(usage => billUsage(usage, sessionId, run));
+      return breach ? spendLimitError(breach) : error;
+    }
+    run?.unbilled.forEach(usage => billUsage(usage, sessionId));
     if ((error instanceof AgencyQuorumError || error instanceof AgencyPanelError) && error.usage) {
       billUsage(error.usage, sessionId);
+    }
+    return error;
+  };
+
+  /** A last call can cross a limit even when the strategy returned an answer. */
+  const checkStrategyResult = (
+    result: Record<string, unknown>, slot: ApprovalSlot, limit?: RunLimit, sessionId?: string, run?: ReturnType<typeof openRun>,
+  ): void => {
+    if (limit?.breach) throw spendLimitError(limit.breach);
+    if (slot.error !== undefined) {
+      if (!limit) billUsage(result.usage, sessionId, run);
+      throw slot.error;
     }
   };
 
@@ -576,6 +626,7 @@ export function agency(opts: AgencyOptions): AgencyInstance {
    * @param streamPartBuffer - Under `stream()`, where the approval and final-output parts go.
    * @param seated - This call's seating, in an agency with a pool or a panel.
    * @param run - The saved run, if this agency uses a store.
+   * @param limit - Counts what this strategy spent, including any repairs.
    * @param answer - The last seat's answer when the stream carries every seat's text.
    * @returns The finalized result and the answer a parent team can parse.
    */
@@ -586,6 +637,7 @@ export function agency(opts: AgencyOptions): AgencyInstance {
     streamPartBuffer?: AgencyStreamPart[],
     seated?: SeatedRoster,
     run?: ReturnType<typeof openRun>,
+    limit?: RunLimit,
     answer?: string,
   ): Promise<{ result: FinalizedExecutionResult; answer: string }> => {
     const guardConfig = normalizeGuardrails(opts.guardrails);
@@ -630,6 +682,7 @@ export function agency(opts: AgencyOptions): AgencyInstance {
     const resultUsage = normalizeUsage(finalized.usage);
     finalized.usage = resultUsage;
     billUsage(resultUsage, sessionId, run);
+    if (limit) limit.billed = true;
 
     const restored = run?.restored?.seats;
     if (controls) {
@@ -763,6 +816,7 @@ export function agency(opts: AgencyOptions): AgencyInstance {
     const start = Date.now();
     const slot = createApprovalSlot();
     const callOpts = buildCallOptions(execOpts, slot);
+    let limit: RunLimit | undefined;
     const errors = callErrors(slot);
     const run = store && openRun(
       store, agencyName, 'generate', slot, callOpts?.abortSignal as AbortSignal | undefined, pooled ? maskResult : undefined, restored,
@@ -791,19 +845,13 @@ export function agency(opts: AgencyOptions): AgencyInstance {
       const maxAttempts = hasValidation && !restored ? maxValidationRetries + 1 : 1;
 
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        const attemptOptions = startStrategy(callOpts);
+        limit = attemptOptions.limit;
         const result = (run
-          ? await strategyForCall.execute(currentPrompt, callOpts, run.pass(currentPrompt))
-          : await strategyForCall.execute(currentPrompt, callOpts)) as Record<string, unknown>;
-        if (slot.error !== undefined) {
-          // A handler error or an 'error' timeout inside a tool loop: the run
-          // is billed and the call rejects with the handler's own error (in
-          // an agency with a pool, a masked copy of it), before any
-          // finalization step and before a validation retry.
-          slot.settled = true;
-          billUsage(result.usage, sessionId, run);
-          throw slot.error;
-        }
-        const { result: finalized } = await finalizeExecutionResult(result, start, sessionId, undefined, seated, run);
+          ? await strategyForCall.execute(currentPrompt, attemptOptions.options, run.pass(currentPrompt))
+          : await strategyForCall.execute(currentPrompt, attemptOptions.options)) as Record<string, unknown>;
+        checkStrategyResult(result, slot, limit, sessionId, run);
+        const { result: finalized } = await finalizeExecutionResult(result, start, sessionId, undefined, seated, run, limit);
         lastFinalized = finalized;
 
         // Success path: no validation required, OR validation produced a
@@ -835,10 +883,9 @@ export function agency(opts: AgencyOptions): AgencyInstance {
       if (run) await run.end();
       slot.settled = true;
       return lastFinalized!;
-    } catch (error) {
+    } catch (cause) {
       slot.settled = true;
-      run?.unbilled.forEach(usage => billUsage(usage, sessionId));
-      billLedger(error, sessionId);
+      const error = billFailure(cause, limit, sessionId, run);
       // The slot's error was reported by the gate that stored it; any other
       // error is reported here, masked, as the call rejects with it.
       if (!errors.isSlotError(error)) {
@@ -861,6 +908,7 @@ export function agency(opts: AgencyOptions): AgencyInstance {
     const start = Date.now();
     const slot = createApprovalSlot();
     const callOpts = buildCallOptions(streamOpts, slot);
+    const { options, limit } = startStrategy(callOpts);
     const errors = callErrors(slot);
     const run = store && openRun(
       store, agencyName, 'stream', slot, callOpts?.abortSignal as AbortSignal | undefined, pooled ? maskResult : undefined, restored,
@@ -902,8 +950,8 @@ export function agency(opts: AgencyOptions): AgencyInstance {
       const { strategy: strategyForCall, seated } = seatForCall(callOpts);
       seatedRef.seated = seated;
       const streamResult: CompiledStrategyStreamResult = run
-        ? strategyForCall.stream(preparedPrompt, callOpts, run.pass(preparedPrompt))
-        : strategyForCall.stream(preparedPrompt, callOpts);
+        ? strategyForCall.stream(preparedPrompt, options, run.pass(preparedPrompt))
+        : strategyForCall.stream(preparedPrompt, options);
       // The text is read from the strategy's parts, and its own text promise
       // only when it streams none. That promise rejects when the strategy
       // fails (a beforeAgent handler that throws ends the sequential stream),
@@ -949,6 +997,7 @@ export function agency(opts: AgencyOptions): AgencyInstance {
       try {
         await rawPartReplay.ensureDraining();
       } catch (error) {
+        if (limit?.breach) throw error;
         throw reportError(error);
       }
     };
@@ -1004,22 +1053,15 @@ export function agency(opts: AgencyOptions): AgencyInstance {
               agentCalls: Array.isArray(agentCalls) ? agentCalls : [],
             };
 
-        if (slot.error !== undefined) {
-          // As on the generate path: billed, then rejected with the
-          // handler's own error, before any finalization step.
-          slot.settled = true;
-          billUsage(result.usage, sessionId, run);
-          throw slot.error;
-        }
+        checkStrategyResult(result, slot, limit, sessionId, run);
         const answer = streamResult.answer ? await streamResult.answer : undefined;
-        const finalized = await finalizeExecutionResult(result, start, sessionId, postStreamParts, seatedRef.seated, run, answer);
+        const finalized = await finalizeExecutionResult(result, start, sessionId, postStreamParts, seatedRef.seated, run, limit, answer);
         if (run) await run.end();
         slot.settled = true;
         return finalized;
-      } catch (error) {
+      } catch (cause) {
         slot.settled = true;
-        run?.unbilled.forEach(usage => billUsage(usage, sessionId));
-        billLedger(error, sessionId);
+        const error = billFailure(cause, limit, sessionId, run);
         reportError(error);
         throw errors.rejectionOf(error);
       }
@@ -1047,12 +1089,14 @@ export function agency(opts: AgencyOptions): AgencyInstance {
             }
           }
         } catch (error) {
+          if (options?.budget) await finalizedResultPromise;
           reportError(error);
           // After a tool approval error the stream ends as below: with that
           // error, once the run has settled.
           if (run || slot.error !== undefined) await finalizedResultPromise.catch(() => undefined);
           throw errors.rejectionOf(error);
         }
+        if (limit?.breach) await finalizedResultPromise;
         // A handler error or an 'error' timeout ends the call: a consumer
         // that reads only this stream gets that error here, once the run is
         // billed. fullStream ends the same way, through the finalized result.
@@ -1086,6 +1130,7 @@ export function agency(opts: AgencyOptions): AgencyInstance {
             };
           }
         } catch (error) {
+          if (options?.budget) await finalizedResultPromise;
           reportError(error);
           if (run || slot.error !== undefined) await finalizedResultPromise.catch(() => undefined);
           throw errors.rejectionOf(error);
@@ -1582,6 +1627,11 @@ function printable(value: unknown): string {
 // Resource limit enforcement
 // ---------------------------------------------------------------------------
 
+function spendLimitError({ metric, value, limit }: NonNullable<RunLimit['breach']>): AgencyConfigError {
+  const name = metric === 'maxTotalTokens' ? 'Token' : 'Cost';
+  return markBudgetRefusal(new AgencyConfigError(`${name} limit exceeded: ${value} > ${limit}`));
+}
+
 /**
  * Checks whether the strategy result has breached any configured
  * {@link ResourceControls} limits.  Fires `callbacks.limitReached` when a
@@ -1608,9 +1658,7 @@ function checkLimits(
   // Token limit check.
   if (controls.maxTotalTokens !== undefined && totalTokens > controls.maxTotalTokens) {
     if (controls.onLimitReached === 'error') {
-      throw new AgencyConfigError(
-        `Token limit exceeded: ${totalTokens} > ${controls.maxTotalTokens}`,
-      );
+      throw spendLimitError({ metric: 'maxTotalTokens', value: totalTokens, limit: controls.maxTotalTokens });
     }
     callbacks?.limitReached?.({
       metric: 'maxTotalTokens',
@@ -1653,9 +1701,7 @@ function checkLimits(
   // Cost limit check.
   if (controls.maxCostUSD !== undefined && totalCostUSD > controls.maxCostUSD) {
     if (controls.onLimitReached === 'error') {
-      throw new AgencyConfigError(
-        `Cost limit exceeded: ${totalCostUSD} > ${controls.maxCostUSD}`,
-      );
+      throw spendLimitError({ metric: 'maxCostUSD', value: totalCostUSD, limit: controls.maxCostUSD });
     }
     callbacks?.limitReached?.({
       metric: 'maxCostUSD',

@@ -12,6 +12,7 @@ import type { ITool, ToolExecutionContext } from '../../core/tools/ITool.js';
 import { createContentSafeConsole } from '../../core/logging/contentSafeConsole.js';
 import type { GenerateTextOptions, ToolCallRecord } from '../generateText.js';
 import { APPROVAL_GRANTED, askApprovalGate } from './approval-gate.js';
+import type { SpendBudget } from './spendBudget.js';
 import { markHookStop } from './callerStop.js';
 import { isCallMask } from './pool/redact.js';
 
@@ -60,7 +61,9 @@ function toolContext(
   step: number,
   callId: string | undefined,
   callerUser: GenerateTextOptions['_callerUser'],
+  budget?: SpendBudget,
 ): ToolExecutionContext {
+  const providerUserId = callerUser?.providerUserId;
   return {
     gmiId: `${source}:${runId}`,
     personaId: `${source}:persona`,
@@ -72,7 +75,9 @@ function toolContext(
     },
     correlationId: callId ?? `${source}:tool:${step + 1}:${randomUUID()}`,
     sessionData: { sessionId: callerUser?.sessionId ?? `${source}:${runId}`, source, stepIndex: step },
-    ...(callerUser?.providerUserId !== undefined ? { callerTurn: { providerUserId: callerUser.providerUserId } } : {}),
+    ...(budget || providerUserId !== undefined ? {
+      callerTurn: { ...(budget && { budget }), ...(providerUserId !== undefined && { providerUserId }) },
+    } : {}),
   };
 }
 
@@ -114,6 +119,8 @@ export interface ToolCallRun {
   runId: string;
   /** The options of the call: its guards, hook, approval gate, signal and user. */
   opts: GenerateTextOptions;
+  /** The same instance that checked the model call. */
+  budget?: SpendBudget;
   mask: ToolTextMask;
   /** Called with the tool's name right before it runs: from then on the call has had its side effects. */
   onExecute?: (toolName: string) => void;
@@ -212,7 +219,7 @@ export async function* runToolCall(run: ToolCallRun): AsyncGenerator<ToolCallSho
   opts.abortSignal?.throwIfAborted();
   try {
     run.onExecute?.(name);
-    const returned = await executeWithinLimit(tool, args, toolContext(source, run.runId, step, id || undefined, opts._callerUser), name);
+    const returned = await executeWithinLimit(tool, args, toolContext(source, run.runId, step, id || undefined, opts._callerUser, run.budget), name);
     // One masked output serves the record, the stream part and the turn, so the next request carries no credential of the
     // call. The output is masked as a value before it is serialized, then the whole turn as text: a success by the listed
     // values alone, a failure by the error mask, URL patterns included. An output no serializer can write fails here,

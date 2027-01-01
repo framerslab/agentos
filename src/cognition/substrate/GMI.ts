@@ -3622,7 +3622,10 @@ export class GMI implements IGMI {
                 });
               }
               if (!outcome.retryable) {
-                throw new GMIError(`LLM provider error: ${outcome.error.message}`, GMIErrorCode.LLM_PROVIDER_ERROR, { turnId, providerId: failedHop.providerId, hop: failedHop.hop });
+                throw new GMIError(`LLM provider error: ${outcome.error.message}`, GMIErrorCode.LLM_PROVIDER_ERROR, {
+                  turnId, providerId: failedHop.providerId, hop: failedHop.hop,
+                  ...(outcome.budgetRefused && { budgetRefused: true }),
+                });
               }
               const next = await gateway.resolve(route, failedHop, outcome.error);
               if (!next) {
