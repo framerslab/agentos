@@ -117,14 +117,17 @@ describe('Replicate predictions', () => {
     expect(server.received.map(({ path }) => path)).toEqual(['/predictions', '/a', '/a', '/a']);
   });
 
-  it('ends a poll that never answers', async () => {
+  it('ends a prediction that is still running at its limit', async () => {
     const provider = new ReplicateVideoProvider();
-    await provider.initialize({ apiKey, baseURL: server.origin, pollIntervalMs: 1, timeoutMs: 300 });
-    server.answer = ({ method }) => method === 'POST' ? { body: starting() } : undefined;
-    const start = Date.now();
-    await expect(provider.generateVideo({ prompt })).rejects.toThrow('Replicate video generation timed out after 300ms.');
-    expect(Date.now() - start).toBeLessThan(2000);
+    await provider.initialize({ apiKey, baseURL: server.origin, pollIntervalMs: 1, timeoutMs: 40 });
+    server.answer = () => ({ body: starting() });
+    await expect(provider.generateVideo({ prompt })).rejects.toThrow('Replicate video generation timed out after 40ms.');
     expect(server.received[1].path).toBe('/a');
+  });
+
+  it.each(['suno', 'udio'] as const)('takes the first string of a %s output list, not a cover before it', async (client) => {
+    server.answer = () => ({ body: { id: 'p1', status: 'succeeded', output: [{ url: 'https://example.org/cover.jpg' }, output] } });
+    await expect(generate(client)).resolves.toMatchObject({ audio: [{ url: output }] });
   });
 });
 
@@ -168,9 +171,11 @@ describe('prediction polling', () => {
       setTimeout(() => controller.abort(reason), 20);
       return { body: { status: 'processing', urls: { get: server.origin + '/b' } } };
     };
+    const start = Date.now();
     await expect(runReplicatePrediction({
-      ...request(), signal: controller.signal, timeoutMs: 30_000, pollIntervalMs: 10_000,
+      ...request(), signal: controller.signal, timeoutMs: 60_000, pollIntervalMs: 20_000,
     })).rejects.toBe(reason);
+    expect(Date.now() - start).toBeLessThan(15_000);
     expect(server.received.map(({ path }) => path)).toEqual(['/predictions', '/a']);
   });
 });

@@ -1,5 +1,6 @@
 /** Fal queue submission, polling and result retrieval. @internal */
 import { pollJob, pollOnSameKey, RequestLimitError, withLimit } from '../../core/providers/jobPoll.js';
+import { timeLimitMs } from '../../core/utils/timeLimit.js';
 import { trimEnd } from '../../core/utils/trimCharacters.js';
 
 /** The fields a provider uses to describe a failed queue request. */
@@ -22,7 +23,7 @@ export interface FalQueueJob {
   apiKey: string;
   kind: 'image' | 'video' | 'audio';
   pollIntervalMs: number;
-  /** Time allowed from the first poll. */
+  /** No poll starts after this time, counted from the first one. */
   timeoutMs: number;
   signal?: AbortSignal;
   failureMessage: (failure: FalQueueFailure) => string;
@@ -38,7 +39,7 @@ interface Submission {
 
 interface QueueStatus {
   status: string;
-  error?: string;
+  error?: unknown;
   error_type?: string;
 }
 
@@ -60,18 +61,19 @@ export async function runFalQueueJob<T>(job: FalQueueJob): Promise<{ requestId: 
   const tag = kind === 'audio' ? 'audio ' : '';
   const headers = { Authorization: `Key ${job.apiKey}` };
   // A slow submission or result can belong to a job the caller has already paid for.
-  const limitMs = Math.max(timeoutMs, 300_000);
+  const limitMs = Math.max(timeLimitMs(timeoutMs, 0), 300_000);
   let submission: Submission;
   try {
-    submission = await withLimit(limitMs, signal, async (limit) => {
+    submission = await withLimit<Submission>(limitMs, signal, async (limit, answered) => {
       const response = await fetch(`${baseURL}/${model}`, {
         method: 'POST',
         headers: { ...headers, 'Content-Type': 'application/json' },
         body: JSON.stringify(job.body),
         signal: limit,
       });
+      answered();
       if (!response.ok) {
-        throw new Error(`Fal.ai ${kind} generation submission failed (${response.status}): ${await response.text()}`);
+        return new Error(`Fal.ai ${kind} generation submission failed (${response.status}): ${await response.text().catch(() => '')}`);
       }
       return (await response.json()) as Submission;
     });
@@ -104,32 +106,33 @@ export async function runFalQueueJob<T>(job: FalQueueJob): Promise<{ requestId: 
     let detail: string | undefined;
     if (job.readFailureDetail && state.status === 'FAILED') {
       try {
-        detail = await withLimit(60_000, signal, async (limit) => {
+        detail = await withLimit<string>(60_000, signal, async (limit) => {
           const response = await fetch(responseUrl, { headers, signal: limit });
           return (await response.text()).slice(0, 500);
         });
       } catch {
-        // A failed detail read still leaves the queue's original error to report.
+        // The provider still has the queue's own error to report.
         signal?.throwIfAborted();
       }
     }
     throw new Error(job.failureMessage({
       requestId,
       status: state.status,
-      error: state.error == null ? undefined : String(state.error),
+      error: state.error == null ? undefined : typeof state.error === 'string' ? state.error : JSON.stringify(state.error),
       errorType: state.error_type,
       detail,
     }));
   }
 
   try {
-    const result = await withLimit(limitMs, signal, async (limit) => {
+    const result = await withLimit<T>(limitMs, signal, async (limit, answered) => {
       const response = await pollOnSameKey(
         () => fetch(responseUrl, { headers, signal: limit }),
         { deadline: Date.now() + limitMs, pauseMs: pollIntervalMs, signal: limit },
       );
+      answered();
       if (!response.ok) {
-        throw new Error(`Fal.ai ${tag}result fetch failed (${response.status}): ${await response.text()}`);
+        return new Error(`Fal.ai ${tag}result fetch failed (${response.status}): ${await response.text().catch(() => '')}`);
       }
       return (await response.json()) as T;
     });

@@ -5,6 +5,7 @@
  * route to a SAM2 model. Text prompts route to a GroundedSAM model.
  */
 import { ApiKeyPool } from '../../../core/providers/ApiKeyPool.js';
+import { timeLimitMs } from '../../../core/utils/timeLimit.js';
 import { REPLICATE_API_URL, runReplicatePrediction, type ReplicatePrediction } from '../../media/replicatePredictions.js';
 import { getImageProviderOptions } from '../../media/images/IImageProvider.js';
 import { SegmentationProviderError, SegmentationModeNotSupportedError } from '../errors.js';
@@ -70,6 +71,16 @@ export class ReplicateSegmentationProvider implements ISegmentationProvider {
         : (providerOptions?.samModelId ?? this.defaultModelId ?? DEFAULT_SAM_MODEL));
 
     const input = this.buildInput(request, providerOptions);
+
+    // Require exactly "owner/name" (both non-empty), with or without a version, before a key is drawn or a model URL
+    // is built, so a malformed override can't produce a "models//name" path.
+    const parts = modelId.split('/');
+    if (!modelId.includes(':') && (parts.length !== 2 || !parts[0] || !parts[1])) {
+      throw new SegmentationProviderError(
+        `Invalid modelId "${modelId}": expected "owner/model" or "owner/model:version".`,
+        'invalid_request',
+      );
+    }
 
     // One key for the whole job: the vendor ties a job to the account that started it.
     const apiKey = this.keyPool.next();
@@ -142,7 +153,7 @@ export class ReplicateSegmentationProvider implements ISegmentationProvider {
     modelId: string, input: Record<string, unknown>, apiKey: string, providerOptions?: ReplicateSegmentationOptions,
   ): Promise<ReplicatePrediction> {
     const pollIntervalMs = providerOptions?.pollIntervalMs ?? 1000;
-    const timeoutMs = providerOptions?.timeoutMs ?? 120_000;
+    const timeoutMs = timeLimitMs(providerOptions?.timeoutMs, 120_000);
 
     // Create the prediction through the version endpoint, which serves both
     // official and community models. The version-less /models/.../predictions
@@ -177,15 +188,6 @@ export class ReplicateSegmentationProvider implements ISegmentationProvider {
     const cached = this.versionCache.get(modelId);
     if (cached) return cached;
 
-    // Require exactly "owner/name" (both non-empty) before building the model
-    // URL, so a malformed override can't produce a "models//name" path.
-    const parts = modelId.split('/');
-    if (parts.length !== 2 || !parts[0] || !parts[1]) {
-      throw new SegmentationProviderError(
-        `Invalid modelId "${modelId}": expected "owner/model" or "owner/model:version".`,
-        'invalid_request',
-      );
-    }
     const res = await fetch(`${REPLICATE_API_URL}/models/${modelId}`, { headers: this.headers(apiKey) });
     if (!res.ok) {
       throw new SegmentationProviderError(`Failed to resolve model "${modelId}": ${res.status}`, 'provider_failed');

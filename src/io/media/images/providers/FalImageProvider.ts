@@ -650,7 +650,7 @@ export class FalImageProvider implements IImageProvider {
       readFailureDetail: true,
       failureMessage: ({ requestId, status, error, errorType, detail }) =>
         status === 'FAILED'
-          ? `Fal.ai image generation failed for request ${requestId}${detail ? `: ${detail}` : ''}`
+          ? `Fal.ai image generation failed for request ${requestId}${detail || error ? `: ${detail || error}` : ''}`
           : `Fal.ai request ${requestId} failed: ${error}${typeof errorType === 'string' ? ` (${errorType})` : ''}`,
     });
     return result;

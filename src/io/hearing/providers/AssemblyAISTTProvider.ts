@@ -6,7 +6,7 @@ import type {
   SpeechTranscriptionSegment,
 } from '../../speech/types.js';
 import { ApiKeyPool } from '../../../core/providers/ApiKeyPool.js';
-import { pollOnSameKey } from '../../../core/providers/jobPoll.js';
+import { pauseUntil, retryTime } from '../../../core/providers/jobPoll.js';
 
 /**
  * Configuration for the {@link AssemblyAISTTProvider}.
@@ -355,10 +355,18 @@ export class AssemblyAISTTProvider implements SpeechToTextProvider {
         );
       }
 
-      const pollResponse = await pollOnSameKey(
-        () => this.fetchImpl(`${ASSEMBLYAI_BASE}/transcript/${id}`, { headers: { Authorization: apiKey }, signal }),
-        { deadline, pauseMs: POLL_INTERVAL_MS, signal },
-      );
+      const pollResponse = await this.fetchImpl(`${ASSEMBLYAI_BASE}/transcript/${id}`, {
+        headers: { Authorization: apiKey },
+        signal,
+      });
+
+      // Throttled: ask again with the same key. An abort ends the wait, and the check at the top reports it.
+      const again = retryTime(pollResponse, POLL_INTERVAL_MS, deadline);
+      if (again !== undefined) {
+        await pollResponse.body?.cancel().catch(() => undefined);
+        await pauseUntil(again, signal).catch(() => undefined);
+        continue;
+      }
 
       if (!pollResponse.ok) {
         const msg = await pollResponse.text();

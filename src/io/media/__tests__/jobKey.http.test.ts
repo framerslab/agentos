@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { AssemblyAISTTProvider } from '../../hearing/providers/AssemblyAISTTProvider.js';
 import { ReplicateSegmentationProvider } from '../../segmentation/providers/ReplicateSegmentationProvider.js';
 import { FalAudioProvider } from '../audio/providers/FalAudioProvider.js';
@@ -122,17 +122,22 @@ describe('job keys', () => {
     expect(keys).toEqual(['key-a', 'key-a', 'key-b']);
   });
 
-  it('retries a throttled prediction poll with the same key', async () => {
-    const run = await mediaJob(new ReplicateVideoProvider());
+  it.each([
+    ['Replicate video', { status: 'succeeded', output: url }],
+    ['Runway', { status: 'SUCCEEDED', output: [url] }],
+    ['Flux', { status: 'Ready', result: { sample: url } }],
+    ['AssemblyAI', { status: 'completed', text: 'rain' }],
+  ])('%s asks again with the same key after a throttled poll', async (name, finished) => {
+    const [, start] = jobs.find(([job]) => job === name)!;
+    const run = await start();
     let polls = 0;
-    server.answer = ({ method }) => {
-      if (method === 'POST') return { body: prediction() };
-      if (++polls === 1) return { status: 429, body: 'later' };
-      return { body: { status: 'succeeded', output: url } };
+    server.answer = ({ method, path }) => {
+      if (path === '/v2/upload') return { body: { upload_url: url } };
+      if (method === 'POST') return { body: { ...prediction(), id: 't1' } };
+      return ++polls === 1 ? { status: 429, body: 'later' } : { body: finished };
     };
     await run();
     expect(polls).toBe(2);
-    expect(server.received).toHaveLength(3);
     jobKey();
   });
 
@@ -147,23 +152,6 @@ describe('job keys', () => {
     };
     await run();
     expect(server.received.map(({ path }) => path).slice(1)).toEqual(['/status', '/result', '/result']);
-    jobKey();
-  });
-
-  it.each([false, true])('keeps the last 429 at the deadline (late wakeup: %s)', async (late) => {
-    const provider = new ReplicateVideoProvider();
-    await provider.initialize({ apiKey, baseURL: server.origin, pollIntervalMs: late ? 20 : 1, timeoutMs: 40 });
-    let now = Date.now();
-    if (late) vi.spyOn(Date, 'now').mockImplementation(() => now);
-    let polls = 0;
-    server.answer = ({ method }) => {
-      if (method === 'POST') return { body: prediction() };
-      if (++polls === 2 && late) setTimeout(() => { now += 40; }, 10);
-      return { status: 429, body: 'later' };
-    };
-    await expect(provider.generateVideo({ prompt })).rejects.toThrow('polling failed (429): later');
-    expect(polls).toBeGreaterThanOrEqual(2);
-    if (late) expect(polls).toBe(2);
     jobKey();
   });
 

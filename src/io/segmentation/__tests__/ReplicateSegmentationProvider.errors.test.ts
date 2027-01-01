@@ -47,4 +47,25 @@ describe('Replicate segmentation before mask decoding', () => {
       ...request, providerOptions: { replicate: { pollIntervalMs: 1, timeoutMs: 20 } },
     })).rejects.toMatchObject({ code: 'timeout', message: 'Replicate segmentation timed out.' });
   });
+
+  it('counts a limit that is no number as unset', async () => {
+    vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(Response.json(processing))
+      .mockResolvedValueOnce(Response.json(processing))
+      .mockResolvedValue(Response.json({ status: 'failed', error: 'stopped' }));
+    await expect(provider.segment({
+      ...request, providerOptions: { replicate: { pollIntervalMs: 1, timeoutMs: Number.NaN } },
+    })).rejects.toThrow('Replicate segmentation failed: stopped');
+  });
+
+  it('refuses a model name it cannot look up before it draws a key', async () => {
+    await provider.initialize({ apiKey: 'key-a,key-b' });
+    const send = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('no', { status: 422 }));
+    for (let i = 0; i < 2; i++) {
+      await expect(provider.segment({ ...request, modelId: 'sam2' })).rejects.toMatchObject({ code: 'invalid_request' });
+    }
+    expect(send).not.toHaveBeenCalled();
+    await expect(provider.segment(request)).rejects.toMatchObject({ code: 'provider_failed' });
+    expect(send.mock.calls[0][1]?.headers).toMatchObject({ Authorization: 'Token key-a' });
+  });
 });

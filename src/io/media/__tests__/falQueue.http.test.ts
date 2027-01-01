@@ -16,7 +16,7 @@ function submitted() {
 }
 
 type Kind = 'image' | 'video' | 'audio';
-type Failure = 'completed with error' | 'failed' | 'poll' | 'result';
+type Failure = 'completed with error' | 'failed' | 'failed without detail' | 'poll' | 'result';
 
 async function generate(kind: Kind): Promise<unknown> {
   const config = { apiKey, baseURL: server.origin, pollIntervalMs: 1 };
@@ -38,6 +38,7 @@ async function generate(kind: Kind): Promise<unknown> {
 const failures: Array<[Kind, Failure, string]> = [
   ['image', 'completed with error', 'Fal.ai request r1 failed: E (T)'],
   ['image', 'failed', 'Fal.ai image generation failed for request r1: why'],
+  ['image', 'failed without detail', 'Fal.ai image generation failed for request r1: E'],
   ['video', 'failed', 'Fal.ai video generation failed for request r1.'],
   ['audio', 'completed with error', 'Fal.ai audio generation failed for request r1 [T]: E'],
   ['audio', 'failed', 'Fal.ai audio generation failed for request r1: unknown error'],
@@ -53,14 +54,17 @@ describe('Fal queue', () => {
   it.each(failures)('preserves the %s error for %s', async (kind, failure, message) => {
     server.answer = ({ method, path }) => {
       if (method === 'POST') return { body: submitted() };
-      if (path === '/result') return { status: 500, body: failure === 'failed' ? 'why' : 'no' };
+      if (path === '/result') {
+        return { status: 500, body: failure === 'failed' ? 'why' : failure === 'failed without detail' ? '' : 'no' };
+      }
       if (failure === 'poll') return { status: 500, body: 'no' };
       if (failure === 'failed') return { body: { status: 'FAILED' } };
+      if (failure === 'failed without detail') return { body: { status: 'FAILED', error: 'E' } };
       if (failure === 'completed with error') return { body: { status: 'COMPLETED', error: 'E', error_type: 'T' } };
       return { body: { status: 'COMPLETED' } };
     };
     await expect(generate(kind)).rejects.toMatchObject({ message });
-    const readsResult = failure === 'result' || (failure === 'failed' && kind === 'image');
+    const readsResult = failure === 'result' || (failure.startsWith('failed') && kind === 'image');
     expect(server.received).toHaveLength(readsResult ? 3 : 2);
   });
 
@@ -90,13 +94,11 @@ describe('Fal queue', () => {
     for (const request of server.received) expect(request.headers.authorization).toBe('Key ' + apiKey);
   });
 
-  it('ends a status request that never answers', async () => {
+  it('ends a job that is still queued at its limit', async () => {
     const provider = new FalVideoProvider();
-    await provider.initialize({ apiKey, baseURL: server.origin, pollIntervalMs: 1, timeoutMs: 300 });
-    server.answer = ({ method }) => method === 'POST' ? { body: submitted() } : undefined;
-    const start = Date.now();
-    await expect(provider.generateVideo({ prompt })).rejects.toThrow('timed out after 300ms for request r1.');
-    expect(Date.now() - start).toBeLessThan(2000);
+    await provider.initialize({ apiKey, baseURL: server.origin, pollIntervalMs: 1, timeoutMs: 40 });
+    server.answer = ({ method }) => ({ body: method === 'POST' ? submitted() : { status: 'IN_QUEUE' } });
+    await expect(provider.generateVideo({ prompt })).rejects.toThrow('timed out after 40ms for request r1.');
     expect(server.received[1].path).toBe('/status');
   });
 
@@ -139,11 +141,13 @@ describe('Fal queue', () => {
       setTimeout(() => controller.abort(reason), 20);
       return { body: { status: 'IN_QUEUE' } };
     };
+    const start = Date.now();
     await expect(runFalQueueJob({
       baseURL: server.origin, model: 'fal-ai/flux/dev', body: { prompt }, apiKey, kind: 'image',
-      pollIntervalMs: 10_000, timeoutMs: 30_000, signal: controller.signal,
+      pollIntervalMs: 20_000, timeoutMs: 60_000, signal: controller.signal,
       failureMessage: () => 'failed',
     })).rejects.toBe(reason);
+    expect(Date.now() - start).toBeLessThan(15_000);
     expect(server.received).toHaveLength(2);
   });
 });

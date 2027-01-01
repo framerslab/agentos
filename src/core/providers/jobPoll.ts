@@ -1,21 +1,29 @@
 /** Waiting and retrying reads of vendor jobs. @internal */
+import { timeLimitMs } from '../utils/timeLimit.js';
 import { retryAfterMs } from './quotaErrors.js';
 
-/** Wait for the longer of Retry-After and the poll interval if a 429 can be retried before the deadline. */
-export function throttleWait(response: Response, pauseMs: number, deadline: number): number | undefined {
+/** How long a poll waits for its answer to begin, and again for the body. */
+const POLL_LIMIT_MS = 60_000;
+
+/**
+ * When to ask again after a 429, in milliseconds since the epoch: the longer of Retry-After and the poll interval
+ * from now. Undefined for any other answer, and when the deadline comes first.
+ */
+export function retryTime(response: Response, pauseMs: number, deadline: number): number | undefined {
   if (response.status !== 429) return undefined;
-  const wait = Math.max(pauseMs, retryAfterMs(response.headers?.get('retry-after')) ?? 0);
-  return Date.now() + wait < deadline ? wait : undefined;
+  const now = Date.now();
+  const time = now + Math.max(pauseMs, retryAfterMs(response.headers?.get('retry-after'), now, Infinity) ?? 0);
+  return time < deadline ? time : undefined;
 }
 
-/** Waits for the interval or rejects with the signal's reason when aborted. */
-export function pause(ms: number, signal?: AbortSignal): Promise<void> {
+/** Waits until the given time, or rejects with the signal's reason when aborted. */
+export function pauseUntil(time: number, signal?: AbortSignal): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     signal?.throwIfAborted();
     const timer = setTimeout(() => {
       signal?.removeEventListener('abort', abort);
       resolve();
-    }, ms);
+    }, timeLimitMs(time - Date.now(), 1));
     function abort() {
       clearTimeout(timer);
       reject(signal?.reason);
@@ -31,9 +39,9 @@ export async function pollOnSameKey(
 ): Promise<Response> {
   for (;;) {
     const response = await send();
-    const wait = throttleWait(response, options.pauseMs, options.deadline);
-    if (wait === undefined) return response;
-    await pause(wait, options.signal);
+    const again = retryTime(response, options.pauseMs, options.deadline);
+    if (again === undefined) return response;
+    await pauseUntil(again, options.signal);
     // A timer can wake late. Keep the refusal readable until we know we can retry.
     if (Date.now() >= options.deadline) return response;
     await response.body?.cancel().catch(() => undefined);
@@ -48,22 +56,39 @@ export class RequestLimitError extends Error {
   }
 }
 
-/** Runs a request and its body read under a time limit, preserving the caller's abort reason. */
+/**
+ * Runs a request under a time limit, preserving the caller's abort reason. `run` calls `answered` when the answer has
+ * begun, which starts the limit again for the body. It returns the error of a refused request: a refusal stays what it
+ * is although its body could not be read in time.
+ */
 export async function withLimit<T>(
   limitMs: number,
   signal: AbortSignal | undefined,
-  run: (signal: AbortSignal) => Promise<T>,
+  run: (signal: AbortSignal, answered: () => void) => Promise<T | Error>,
 ): Promise<T> {
-  // Timers take whole milliseconds up to a signed 32-bit integer. Hosts can pass fractions or Infinity.
-  const limit = AbortSignal.timeout(Math.min(Math.max(Math.ceil(limitMs), 1), 2_147_483_647));
   signal?.throwIfAborted();
+  const limit = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const start = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => limit.abort(new RequestLimitError(limitMs)), timeLimitMs(limitMs, 1));
+  };
+  start();
+  let answer: T | Error;
   try {
-    return await run(signal ? AbortSignal.any([signal, limit]) : limit);
+    answer = await run(signal ? AbortSignal.any([signal, limit.signal]) : limit.signal, start);
   } catch (error) {
     signal?.throwIfAborted();
-    if (limit.aborted) throw new RequestLimitError(limitMs);
+    limit.signal.throwIfAborted();
     throw error;
+  } finally {
+    clearTimeout(timer);
   }
+  if (answer instanceof Error) {
+    signal?.throwIfAborted();
+    throw answer;
+  }
+  return answer;
 }
 
 /** A vendor job to poll until it ends. */
@@ -77,37 +102,41 @@ export interface JobPoll<T> {
   /** The provider's error when the job is still running at the deadline. */
   timedOut: () => Error;
   pollIntervalMs: number;
-  /** Time allowed from the first poll. */
+  /** Wait one interval before the first poll. */
+  pauseFirst?: boolean;
+  /** No poll starts after this time, counted from the call. The first one is always made. */
   timeoutMs: number;
   signal?: AbortSignal;
 }
 
-/** Returns the final state. A poll that gets no answer in 60 seconds can be retried until the deadline. */
+/**
+ * Returns the final state. A poll that gets no answer is made again until the deadline. One that left in time keeps its
+ * own limit past the deadline, since the answer under way may be the result of a job that is paid for.
+ */
 export async function pollJob<T>(job: JobPoll<T>): Promise<T> {
   const deadline = Date.now() + job.timeoutMs;
-  // If the wait ends late, report the last refusal with its original text.
-  let throttledBy: Error | undefined;
-  while (Date.now() < deadline) {
-    let wait = job.pollIntervalMs;
+  if (job.pauseFirst) await pauseUntil(Date.now() + job.pollIntervalMs, job.signal);
+  for (;;) {
+    let again: number | undefined;
+    let throttled: Error | undefined;
     try {
-      const state = await withLimit(Math.min(60_000, deadline - Date.now()), job.signal, async (signal) => {
+      const state = await withLimit<T | undefined>(POLL_LIMIT_MS, job.signal, async (signal, answered) => {
         const response = await job.send(signal);
-        const throttled = throttleWait(response, job.pollIntervalMs, deadline);
-        if (throttled !== undefined) {
-          wait = throttled;
-          throttledBy = job.refused(429, await response.text().catch(() => ''));
-          return undefined;
-        }
-        if (!response.ok) throw job.refused(response.status, await response.text().catch(() => ''));
-        throttledBy = undefined;
-        return (await response.json()) as T;
+        answered();
+        if (response.ok) return (await response.json()) as T;
+        again = retryTime(response, job.pollIntervalMs, deadline);
+        const refusal = job.refused(response.status, await response.text().catch(() => ''));
+        if (again === undefined) return refusal;
+        throttled = refusal;
+        return undefined;
       });
       if (state !== undefined && job.ended(state)) return state;
     } catch (error) {
       if (!(error instanceof RequestLimitError)) throw error;
-      if (Date.now() >= deadline) break;
     }
-    await pause(wait, job.signal);
+    again ??= Date.now() + job.pollIntervalMs;
+    if (again < deadline) await pauseUntil(again, job.signal);
+    // Read the clock after the pause too: a timer can wake late.
+    if (again >= deadline || Date.now() >= deadline) throw throttled ?? job.timedOut();
   }
-  throw throttledBy ?? job.timedOut();
 }

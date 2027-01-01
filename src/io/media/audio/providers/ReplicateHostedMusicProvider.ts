@@ -96,7 +96,10 @@ export abstract class ReplicateHostedMusicProvider implements IAudioGenerator {
     if (prediction.status === 'canceled') {
       throw new Error(`${label} music generation was canceled.`);
     }
-    const audioUrl = extractAudioUrl(prediction.output);
+    // In a list the audio is the first string: an object before it can be the cover.
+    const { output } = prediction;
+    const listed: unknown = Array.isArray(output) ? output.find((item) => typeof item === 'string') : undefined;
+    const audioUrl = extractAudioUrl(listed ?? output);
     if (!audioUrl) {
       throw new Error(`${label} prediction succeeded but returned no audio output.`);
     }

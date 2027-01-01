@@ -1,5 +1,6 @@
 /** Replicate prediction requests and polling. @internal */
-import { pause, pollJob, RequestLimitError, withLimit } from '../../core/providers/jobPoll.js';
+import { pollJob, RequestLimitError, withLimit } from '../../core/providers/jobPoll.js';
+import { timeLimitMs } from '../../core/utils/timeLimit.js';
 
 /** Replicate's API root. */
 export const REPLICATE_API_URL = 'https://api.replicate.com/v1';
@@ -80,12 +81,12 @@ export interface ReplicatePoll extends ReplicateCall {
   followUrl?: boolean;
 }
 
-/** Creates a prediction once. Allow the requested wait plus at least five minutes for the request and response. */
+/** Creates a prediction once. The answer has the requested wait plus at least five minutes to begin, and its body as long again. */
 export async function createReplicatePrediction(request: ReplicateCreate): Promise<ReplicatePrediction> {
   const { waitSeconds, timeoutMs, signal, errors } = request;
-  const limitMs = (waitSeconds ?? 0) * 1000 + Math.max(timeoutMs, 300_000);
+  const limitMs = (waitSeconds ?? 0) * 1000 + Math.max(timeLimitMs(timeoutMs, 0), 300_000);
   try {
-    return await withLimit(limitMs, signal, async (limit) => {
+    return await withLimit<ReplicatePrediction>(limitMs, signal, async (limit, answered) => {
       const response = await fetch(`${request.baseURL}${request.path}`, {
         method: 'POST',
         headers: {
@@ -96,7 +97,8 @@ export async function createReplicatePrediction(request: ReplicateCreate): Promi
         body: JSON.stringify(request.body),
         signal: limit,
       });
-      if (!response.ok) throw errors.create(response.status, await response.text().catch(() => ''));
+      answered();
+      if (!response.ok) return errors.create(response.status, await response.text().catch(() => ''));
       return (await response.json()) as ReplicatePrediction;
     });
   } catch (error) {
@@ -107,7 +109,6 @@ export async function createReplicatePrediction(request: ReplicateCreate): Promi
 /** Polls a prediction's read URL until it ends. */
 export async function pollReplicatePrediction(url: string, options: ReplicatePoll): Promise<ReplicatePrediction> {
   const { pollIntervalMs, timeoutMs, signal, errors } = options;
-  if (options.pauseBeforeFirstPoll) await pause(pollIntervalMs, signal);
   let next = url;
   return pollJob<ReplicatePrediction>({
     send: (limit) => fetch(next, {
@@ -124,6 +125,7 @@ export async function pollReplicatePrediction(url: string, options: ReplicatePol
     refused: errors.poll,
     timedOut: () => errors.timeout(timeoutMs),
     pollIntervalMs,
+    pauseFirst: options.pauseBeforeFirstPoll,
     timeoutMs,
     signal,
   });

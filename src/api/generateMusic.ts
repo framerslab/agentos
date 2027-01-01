@@ -81,7 +81,7 @@ function detectAvailableMusicProviders(): string[] {
   const available: string[] = [];
   for (const { envKey, providerId } of MUSIC_PROVIDER_ENV_MAP) {
     if (!hasAudioProviderFactory(providerId)) continue;
-    if (envKey !== null && !process.env[envKey]) continue;
+    if (envKey !== null && !process.env[envKey]?.trim()) continue;
     available.push(providerId);
   }
   return available;
@@ -100,7 +100,7 @@ function detectFallbackMusicProviders(primaryProviderId: string): string[] {
   for (const { envKey, providerId } of MUSIC_PROVIDER_ENV_MAP) {
     if (providerId === primaryProviderId) continue;
     if (!hasAudioProviderFactory(providerId)) continue;
-    if (envKey !== null && !process.env[envKey]) continue;
+    if (envKey !== null && !process.env[envKey]?.trim()) continue;
     fallbacks.push(providerId);
   }
   return fallbacks;
@@ -144,8 +144,6 @@ function withoutNamedOnly(providerIds: string[]): string[] {
  *   optional fallbacks after it.
  * @param apiKey - API key for the primary provider.
  * @param modelId - Optional model identifier override.
- * @param timeoutMs - Generation time limit for each provider.
- * @param skipFailedFirst - The first provider was a fallback and can be skipped if setup fails.
  * @returns An initialised audio provider (possibly a fallback proxy).
  */
 async function createMusicProviderWithFallback(
@@ -153,34 +151,45 @@ async function createMusicProviderWithFallback(
   apiKey: string,
   modelId?: string,
   timeoutMs?: number,
-  skipFailedFirst = false,
 ): Promise<IAudioGenerator> {
   if (providerChain.length === 0) {
     throw new Error('No music providers available in the resolved provider chain.');
   }
 
-  const chain: IAudioGenerator[] = [];
-  let firstError: unknown;
-  for (const [index, id] of providerChain.entries()) {
-    const primary = index === 0 && !skipFailedFirst;
+  const [providerId, ...fallbackIds] = providerChain;
+  const primary = createAudioProvider(providerId);
+  await primary.initialize({
+    apiKey,
+    ...(modelId ? { defaultModelId: modelId } : {}),
+    ...(timeoutMs ? { timeoutMs } : {}),
+  });
+
+  if (fallbackIds.length === 0) {
+    return primary;
+  }
+
+  // Build and initialise fallback providers. Failures during init are
+  // silently skipped — the provider simply won't be part of the chain.
+  const chain: IAudioGenerator[] = [primary];
+  for (const fbId of fallbackIds) {
     try {
-      const entry = MUSIC_PROVIDER_ENV_MAP.find((e) => e.providerId === id);
-      const key = primary ? apiKey : entry?.envKey ? (process.env[entry.envKey] ?? '') : '';
-      const provider = createAudioProvider(id);
-      await provider.initialize({
-        apiKey: key,
-        ...(primary && modelId ? { defaultModelId: modelId } : {}),
+      const entry = MUSIC_PROVIDER_ENV_MAP.find((e) => e.providerId === fbId);
+      const fbKey = entry?.envKey ? (process.env[entry.envKey] ?? '') : '';
+      const fb = createAudioProvider(fbId);
+      await fb.initialize({
+        apiKey: fbKey,
         ...(timeoutMs ? { timeoutMs } : {}),
       });
-      chain.push(provider);
-    } catch (error) {
-      if (primary) throw error;
-      if (index === 0) firstError = error;
+      chain.push(fb);
+    } catch {
+      // Skip providers that fail to initialise (missing creds, etc.).
     }
   }
 
-  if (chain.length === 0) throw firstError;
-  if (chain.length === 1) return chain[0];
+  if (chain.length <= 1) {
+    return primary;
+  }
+
   return new FallbackAudioProxy(chain, musicFallbackEmitter);
 }
 
@@ -314,8 +323,7 @@ export async function generateMusic(opts: GenerateMusicOptions): Promise<Generat
       let providerId: string;
       let apiKey: string;
       let providerChain: string[];
-      let model = opts.model;
-      let skipFailedFirst = false;
+      const model = opts.model?.trim();
 
       if (opts.provider) {
         providerId = opts.provider;
@@ -340,12 +348,8 @@ export async function generateMusic(opts: GenerateMusicOptions): Promise<Generat
           'generateMusic: an apiKey needs provider: without one, the vendor is detected from the environment and the key would go to it.',
         );
       } else {
-        const resolved = resolveProviderChain(detectAvailableMusicProviders(), opts.providerPreferences);
-        providerChain = withoutNamedOnly(resolved);
-        // A model supplied without a provider belongs to the original first choice.
-        // A fallback that moves up still uses its own default model.
-        skipFailedFirst = providerChain[0] !== resolved[0];
-        if (skipFailedFirst) model = undefined;
+        // Left out before the choice: a key that is not used must not steer a weighted draw or take the model.
+        providerChain = resolveProviderChain(withoutNamedOnly(detectAvailableMusicProviders()), opts.providerPreferences);
         if (providerChain.length === 0) {
           throw new Error(
             'No music provider configured. Set STABILITY_API_KEY, REPLICATE_API_TOKEN or FAL_API_KEY, or name a provider.',
@@ -368,13 +372,7 @@ export async function generateMusic(opts: GenerateMusicOptions): Promise<Generat
         apiKey,
         model,
         opts.timeoutMs,
-        skipFailedFirst,
       );
-      if (skipFailedFirst && provider.providerId !== providerId) {
-        providerId = provider.providerId;
-        metricProviderId = providerId;
-        span?.setAttribute('llm.provider', providerId);
-      }
 
       if (!provider.supports('music')) {
         throw new Error(`Provider "${providerId}" does not support music generation.`);

@@ -28,31 +28,42 @@ function expectMusicGen() {
 }
 
 describe('generateMusic provider selection', () => {
-  it.each([false, true])('uses the next provider’s own model (model supplied: %s)', async (explicitModel) => {
+  it('runs as if an unnamed Suno or Udio key were not set', async () => {
     vi.stubEnv('SUNO_API_KEY', 'suno-key');
     vi.stubEnv('UDIO_API_KEY', 'udio-key');
     vi.stubEnv('REPLICATE_API_TOKEN', 'replicate-key');
-    const result = await generateMusic(explicitModel ? { ...options, model: 'suno-v3.5' } : options);
-    expectMusicGen();
-    expect(result.provider).toBe('replicate-audio');
-    expect(result.model).toBe('meta/musicgen');
-  });
-
-  it('skips a promoted fallback that cannot start', async () => {
-    vi.stubEnv('SUNO_API_KEY', 'suno-key');
-    vi.stubEnv('STABILITY_API_KEY', '   ');
-    vi.stubEnv('REPLICATE_API_TOKEN', 'replicate-key');
     const result = await generateMusic(options);
     expectMusicGen();
+    expect(result).toMatchObject({ provider: 'replicate-audio', model: 'meta/musicgen' });
+  });
+
+  it('gives the model, trimmed, to the first provider that may run', async () => {
+    vi.stubEnv('SUNO_API_KEY', 'suno-key');
+    vi.stubEnv('REPLICATE_API_TOKEN', 'replicate-key');
+    const result = await generateMusic({ ...options, model: ' elevenlabs/music ' });
+    expect(requests.map(({ url }) => url)).toEqual(['https://api.replicate.com/v1/models/elevenlabs/music/predictions']);
+    expect(result.model).toBe('elevenlabs/music');
+  });
+
+  it('draws by weight among the providers that may run', async () => {
+    vi.stubEnv('SUNO_API_KEY', 'suno-key');
+    vi.stubEnv('STABILITY_API_KEY', 'stability-key');
+    vi.stubEnv('REPLICATE_API_TOKEN', 'replicate-key');
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+    const result = await generateMusic({
+      ...options, providerPreferences: { blocked: ['musicgen-local'], weights: { 'stable-audio': 0 } },
+    });
+    expectMusicGen();
     expect(result.provider).toBe('replicate-audio');
   });
 
-  it('reports the first setup failure if no promoted fallback starts', async () => {
-    vi.stubEnv('SUNO_API_KEY', 'suno-key');
+  it('counts a blank key as no key', async () => {
     vi.stubEnv('STABILITY_API_KEY', '   ');
+    vi.stubEnv('REPLICATE_API_TOKEN', 'replicate-key');
+    await expect(generateMusic(options)).resolves.toMatchObject({ provider: 'replicate-audio' });
     vi.stubEnv('REPLICATE_API_TOKEN', '   ');
-    await expect(generateMusic(options)).rejects.toThrow('Stable Audio provider requires apiKey');
-    expect(fetch).not.toHaveBeenCalled();
+    await expect(generateMusic(options)).rejects.toThrow('No music provider configured');
+    expect(requests).toHaveLength(1);
   });
 
   it('makes no request with only a built-in Suno key and local music blocked', async () => {
