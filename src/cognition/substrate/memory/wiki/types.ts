@@ -84,3 +84,10 @@ export interface CompileResult {
   tracesConsumed: number;
   conflicts: Array<{ pageId: string; note: string }>;
 }
+
+/** Limits a delete to the pages that list one of these traces when it runs. @internal */
+export interface PagesListing {
+  listing: ReadonlySet<string>;
+  /** Names a page's other sources for its scope's next compile before the page goes. */
+  rebuild?: boolean;
+}

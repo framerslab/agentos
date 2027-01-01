@@ -576,4 +576,14 @@ describe('Qdrant metadata filters over HTTP', () => {
     await expect(store.delete('docs', undefined, { filter })).rejects.toThrow(error);
     expect(bodies).toEqual([]);
   });
+
+  it.each([
+    { condition: { $exists: 'yes' }, needs: 'true or false' },
+    { condition: { $textSearch: 5 }, needs: 'a string' },
+  ])('refuses $condition before any request', async ({ condition, needs }) => {
+    const filter = { tags: condition } as unknown as MetadataFilter;
+    await expect(store.query('docs', [1, 0], { filter })).rejects.toThrow(needs);
+    await expect(store.delete('docs', undefined, { filter })).rejects.toThrow(needs);
+    expect(bodies).toEqual([]);
+  });
 });

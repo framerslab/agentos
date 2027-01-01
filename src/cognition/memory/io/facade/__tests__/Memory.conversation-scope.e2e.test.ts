@@ -28,6 +28,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import type { ToolExecutionContext } from '../../../../../core/tools/ITool.js';
+import { MemoryMergeTool } from '../../tools/MemoryMergeTool.js';
+import { MemoryUpdateTool } from '../../tools/MemoryUpdateTool.js';
 import { Memory } from '../Memory.js';
 import type { AttachedWiki } from '../Memory.js';
 import type { Brain } from '../../../retrieval/store/Brain.js';
@@ -46,6 +49,12 @@ type Store = 'sqlite' | 'postgres';
 const STORES: Store[] = POSTGRES_URL ? ['sqlite', 'postgres'] : ['sqlite'];
 
 const brainOf = (memory: Memory): Brain => (memory as unknown as { _brain: Brain })._brain;
+
+const toolContext = {
+  gmiId: 'test-gmi',
+  personaId: 'test-persona',
+  userContext: { userId: 'test-user' },
+} as ToolExecutionContext;
 
 const dirs: string[] = [];
 const memories: Memory[] = [];
@@ -289,6 +298,118 @@ describe.each(STORES)('conversation scopes on %s', (store) => {
       expect(access.reinforcementInterval).toBe(filed.reinforcementInterval * 4);
       expect(access.nextReinforcementAt).toBe(MAY_30 + filed.reinforcementInterval * 4);
     }
+  });
+
+  /** A recall that read the trace before the agent changed it, and records its access after. */
+  async function recallDuring(
+    { memory, brain }: { memory: Memory; brain: Brain },
+    traceId: string,
+    change: { content?: string; tags?: string[] },
+    usableFor?: readonly ['authorization'],
+  ): Promise<string[]> {
+    const transaction = brain.transaction.bind(brain);
+    const spy = vi.spyOn(brain, 'transaction').mockImplementationOnce((async (work: never) => {
+      await new MemoryUpdateTool(brain).execute({ traceId, ...change }, toolContext);
+      return transaction(work);
+    }) as never);
+    try {
+      const found = await memory.recall('membership', { scope: 'conversation', scopeId: A, ...(usableFor ? { usableFor } : {}) });
+      return found.map(({ trace }) => trace.content);
+    } finally {
+      spy.mockRestore();
+    }
+  }
+
+  it.each([
+    { what: 'words', change: { content: 'Membership of an owner' }, words: 'Membership of an owner' },
+    { what: 'tags', change: { tags: ['premise:quarantined'] }, words: 'Membership confirmed' },
+  ])('a recall counts its access on new $what, or leaves the trace out when they took the use away', async ({ change, words }) => {
+    const opened = await open(store);
+    const { memory, brain } = opened;
+    const { id } = await memory.remember('Membership confirmed', { scope: 'conversation', scopeId: A, sourceType: 'tool_result' });
+    const stored = async () => {
+      const row = await brain.get<{ content: string; retrieval_count: number | string }>(
+        'SELECT content, retrieval_count FROM memory_traces WHERE brain_id = ? AND id = ?',
+        [brain.brainId, id],
+      );
+      return [row!.content, Number(row!.retrieval_count)];
+    };
+
+    expect(await recallDuring(opened, id, change, ['authorization'])).toEqual([]);
+    expect(await stored()).toEqual([words, 0]);
+    expect(await recallDuring(opened, id, { ...change, tags: ['premise:quarantined', 'seen'] })).toEqual([words]);
+    expect(await stored()).toEqual([words, 1]);
+    // the access did not bring the earlier policy back
+    expect(await memory.recall('membership', { scope: 'conversation', scopeId: A, usableFor: ['authorization'] })).toEqual([]);
+  });
+
+  it('lets merged words lapse with the one source that lapses, also where the other row names none', async () => {
+    const { memory, brain } = await open(store);
+    const here = { scope: 'conversation', scopeId: A } as const;
+    const chunk = await memory.remember('Membership costs ten euros', { ...here, metadata: { document_id: 'guide' } });
+    const said = await memory.remember('Membership is paid', { ...here, sourceType: 'identity_provider' });
+    await new MemoryMergeTool(brain).execute({ traceIds: [chunk.id, said.id] }, toolContext);
+    const facts = () => memory.recall('membership', { ...here, usableFor: ['factClaim'] });
+
+    expect(await facts()).toHaveLength(1);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(Date.now() + 2 * 3_600_000);
+      expect(await facts()).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('names a source past a few writes that come between, and says so when they never stop', async () => {
+    const { memory, brain } = await open(store);
+    const here = { scope: 'conversation', scopeId: A } as const;
+    const words = 'Membership confirmed';
+    const { id } = await memory.remember(words, here);
+    const run = brain.run.bind(brain);
+    let between = 5;
+    let writes = 0;
+    const spy = vi.spyOn(brain, 'run').mockImplementation((async (sql: string, params?: never) => {
+      if (between > 0 && /SET metadata = \?/.test(sql)) {
+        between -= 1;
+        writes += 1;
+        const row = await brain.get<{ metadata: string }>('SELECT metadata FROM memory_traces WHERE brain_id = ? AND id = ?', [brain.brainId, id]);
+        const metadata = JSON.stringify({ ...JSON.parse(row!.metadata), writes });
+        await run('UPDATE memory_traces SET metadata = ? WHERE brain_id = ? AND id = ?', [metadata, brain.brainId, id]);
+      }
+      return run(sql, params);
+    }) as never);
+    try {
+      expect(await memory.remember(words, { ...here, sourceType: 'tool_result' })).toMatchObject({ id, provenance: { sourceType: 'tool_result' } });
+      between = Infinity;
+      await expect(memory.remember(words, { ...here, sourceType: 'tool_result' })).rejects.toThrow('their source was not recorded');
+      expect(writes).toBe(15);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('files words anew when the trace that held them is given others before their source is named', async () => {
+    const { memory, brain } = await open(store);
+    const here = { scope: 'conversation', scopeId: A } as const;
+    const words = 'Membership confirmed';
+    const first = await memory.remember(words, here);
+    const run = brain.run.bind(brain);
+    let changed = false;
+    const spy = vi.spyOn(brain, 'run').mockImplementation((async (sql: string, params?: never) => {
+      if (!changed && /SET metadata = \?/.test(sql)) {
+        changed = true;
+        await new MemoryUpdateTool(brain).execute({ traceId: first.id, content: 'Membership of an owner' }, toolContext);
+      }
+      return run(sql, params);
+    }) as never);
+    const again = await memory.remember(words, { ...here, sourceType: 'tool_result' });
+    spy.mockRestore();
+
+    expect(changed).toBe(true);
+    expect(again.id).not.toBe(first.id);
+    const found = await memory.recall('membership', { ...here, usableFor: ['authorization'] });
+    expect(found.map(({ trace }) => trace.content)).toEqual([words]);
   });
 
   it("deleteScope takes the scope's registry row and leaves the other scope whole", async () => {
@@ -1531,6 +1652,41 @@ describe.each(STORES)('scopes kept apart on every path, on %s', (store) => {
     for (const page of exported.pages) {
       for (const id of JSON.parse(page.chunk_ids) as string[]) expect(traceIds.has(id)).toBe(true);
     }
+  });
+
+  it('a page a JSON import brings in lists its traces under the ids they have here', async () => {
+    const source = await open(store);
+    await source.memory.remember('Bob has a dog.', { id: 'r1', scope: 'conversation', scopeId: B });
+    await new UserWikiStore({ scopeId: B, pages: source.memory, chunk }).writePage(P('Bob has a dog.', ['r1', 'elsewhere']));
+    const json = await source.memory.exportToString();
+    const { memory, brain } = await open(store);
+    // The id is taken here, by somebody else's trace.
+    await memory.remember('Alice likes tea.', { id: 'r1', scope: 'conversation', scopeId: A });
+
+    const result = await memory.importFromString(json, 'json');
+
+    expect(result.errors).toEqual([]);
+    const chunks = await chunkTraceIdsUnder(brain, B);
+    const [message, ...rest] = (await traceIdsUnder(brain, B)).filter((id) => !chunks.includes(id));
+    expect(rest).toEqual([]);
+    expect(message).not.toBe('r1');
+    const page = await new UserWikiStore({ scopeId: B, pages: memory, chunk }).readPage('concepts/notes');
+    expect(page?.sources).toEqual([message, 'elsewhere']);
+    expect(bodyOf(page)).toBe('Bob has a dog.');
+  });
+
+  it('a recall by use returns only the traces whose source permits every use', async () => {
+    const { memory } = await open(store);
+    const here = { scope: 'conversation', scopeId: A } as const;
+    await memory.remember('Membership guessed', { ...here, sourceType: 'agent_inference' });
+    await memory.remember('Membership mentioned', here);
+    await memory.remember('Membership confirmed', { ...here, sourceType: 'tool_result' });
+    const found = async (...usableFor: Array<'authorization' | 'personalization' | 'factClaim'>) =>
+      (await memory.recall('membership', { usableFor })).map(({ trace }) => trace.content).sort();
+
+    expect(await found('authorization')).toEqual(['Membership confirmed']);
+    expect(await found('personalization', 'factClaim')).toEqual(['Membership confirmed']);
+    expect(await found('personalization')).toEqual(['Membership confirmed', 'Membership guessed', 'Membership mentioned']);
   });
 
   it("a JSON import keeps a page the brain already holds, and brings none of the file's chunks for it", async () => {

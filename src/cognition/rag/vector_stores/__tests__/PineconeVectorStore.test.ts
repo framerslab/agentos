@@ -965,7 +965,10 @@ describe('Pinecone metadata filters over HTTP', () => {
     expect(bodies).toEqual([]);
   });
 
-  it.each([{ tags: undefined }, { tags: ['old'] }, { sourceId: 's', tags: { $bad: 'old' } }])('rejects an invalid filter %j before any request', async (input) => {
+  it.each([
+    { tags: undefined }, { tags: ['old'] }, { sourceId: 's', tags: { $bad: 'old' } },
+    { tags: { $exists: 'yes' } }, { tags: { $textSearch: 5 } },
+  ])('rejects an invalid filter %j before any request', async (input) => {
     const filter = input as unknown as MetadataFilter;
     await expect(store.query('docs', [1, 0], { filter })).rejects.toThrow(/PineconeVectorStore/);
     await expect(store.delete('docs', undefined, { filter })).rejects.toThrow(/PineconeVectorStore/);

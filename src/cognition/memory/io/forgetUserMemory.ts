@@ -24,6 +24,9 @@ import { listNamedMemoryUsers, readStoredTraceRefs, type Memory } from './facade
 import { LEGACY_GMI_STORE, type LegacyGmiStore } from './legacyGmiStore.js';
 import { LEGACY_SCOPE, legacyScopeIds } from './legacyMemory.js';
 import { RETENTION_DAY_MS } from './retentionSweep.js';
+import { deleteTracesForGood } from './deleteTracesForGood.js';
+import { deletePagesBuiltFrom } from './pagesBuiltFrom.js';
+import type { PagesListing } from '../../substrate/memory/wiki/types.js';
 
 /** What one part of a deletion did: reached, with what it deleted, or missed, with why. */
 export type PartOutcome = { reached: true; deleted: number } | { reached: false; reason: string };
@@ -88,8 +91,8 @@ export interface ForgetMemoryReport {
 export interface SubjectPages {
   /** The subject's pages, each with the ids of the traces it was compiled from. */
   listPages(): Promise<Array<{ id: string; sources: string[] }>>;
-  /** Deletes one page with its chunks, for good. */
-  deletePage(id: string): Promise<unknown>;
+  /** Deletes one page with its chunks, for good; with `only`, while it lists one of those traces. */
+  deletePage(id: string, only?: PagesListing): Promise<unknown>;
 }
 
 export interface ForgetUserMemoryOptions {
@@ -215,6 +218,48 @@ export async function deleteScopeWithDocuments(memory: Memory, scope: string, sc
   const ids = await memory.tracesStoredBefore(scope, scopeId, Number.MAX_SAFE_INTEGER);
   const { deleted } = await memory.deleteTraces(ids, { documentChunks: 'delete' });
   return deleted + (await memory.deleteScope(scope, scopeId)).deleted;
+}
+
+/**
+ * Deletes each page that lists one of `ids` under a key `skip` does not name, after naming its other sources for that
+ * key's next compile. Call it while the rows are still there. A page that stays is named in `pages.failed`, and a
+ * lookup that fails as every page; the traces they are found by are recorded for the next re-application.
+ *
+ * @throws What the ledger throws when it cannot record them. The caller then keeps the rows, which find the pages too.
+ */
+async function deletePagesElsewhere(input: {
+  memory: Memory;
+  wiki: { storeFor(scopeId: string): SubjectPages };
+  ids: readonly string[];
+  skip: (scopeId: string) => boolean;
+  pages: ForgetMemoryReport['pages'];
+  recordDeleted: (ids: readonly string[]) => Promise<void>;
+}): Promise<void> {
+  const { memory, wiki, ids, skip, pages } = input;
+  if (ids.length === 0) return;
+  const gone = new Set(ids);
+  const retry = new Set<string>();
+  let citing: Awaited<ReturnType<Memory['pagesCitingTraces']>> = [];
+  try {
+    citing = await memory.pagesCitingTraces(ids);
+  } catch (error) {
+    pages.failed.push({ id: '(all pages)', reason: messageOf(error) });
+    for (const id of ids) retry.add(id);
+  }
+  for (const { scopeId, pageId, sources } of citing) {
+    if (skip(scopeId)) continue;
+    await deletePagesBuiltFrom({
+      memory, scopeId, gone, pages: [{ id: pageId, sources }],
+      store: { deletePage: (id, only) => wiki.storeFor(scopeId).deletePage(id, only) },
+      onDeleted: () => { pages.deleted += 1; },
+      onFailure: (page, error) => {
+        pages.failed.push({ id: page.id, reason: messageOf(error) });
+        // All of them: a compile may have given the page another of these sources since it was read.
+        for (const id of ids) retry.add(id);
+      },
+    });
+  }
+  if (retry.size > 0) await input.recordDeleted([...retry]);
 }
 
 /** A `user`, `persona` or `thread` scope id, as a store holds it. */
@@ -394,33 +439,32 @@ async function deleteWhatTheUserSaidElsewhere(input: {
    * Deletes the scope's pages compiled from what the user said, counted in `pages` (the report's, unless given); the
    * first failure when one of them is left.
    */
-  const deletePagesBuiltFrom = async (
+  const removePages = async (
     scopeId: string,
     pages: ForgetMemoryReport['pages'] = input.pages,
   ): Promise<{ error: unknown } | undefined> => {
-    const store = wiki.storeFor(scopeId);
     let left: { error: unknown } | undefined;
-    for (const page of await store.listPages()) {
-      if (!page.sources.some((id) => namedIds.has(id))) continue;
-      try {
-        await memory.addRebuildSources(
-          scopeId,
-          page.sources.filter((id) => !namedIds.has(id)),
-        );
-        await store.deletePage(page.id);
-        pages.deleted += 1;
-      } catch (error) {
+    await deletePagesBuiltFrom({
+      memory, store: wiki.storeFor(scopeId), scopeId, gone: namedIds,
+      onDeleted: () => { pages.deleted += 1; },
+      onFailure: (page, error) => {
         left ??= { error };
         pages.failed.push({ id: page.id, reason: messageOf(error) });
-      }
-    }
+      },
+    });
     return left;
   };
 
+  // A page under a third key can list one of these traces too. The scopes' own pages go in the loop below.
+  await deletePagesElsewhere({
+    memory, wiki, ids: [...namedIds], pages: input.pages,
+    skip: (scopeId) => input.ownKeys.includes(scopeId) || byScope.has(scopeId),
+    recordDeleted: input.recordDeleted,
+  });
   tally.deleted += await deleteTracesThroughMind(memory, mind, elsewhere, mindTally);
   for (const [scopeId, ids] of byScope) {
     // A page left keeps the traces it was compiled from, so a later deletion or re-application still finds them.
-    if ((await deletePagesBuiltFrom(scopeId)) !== undefined) continue;
+    if ((await removePages(scopeId)) !== undefined) continue;
     // Recorded as deleted before they go, in the deletion's transaction: a compile of the scope that read them before
     // they went writes its page when it ends, and a page left then, or one whose delete a process that ended never
     // made, is found by the ids it lists at the next re-application. A record that fails leaves the traces in place,
@@ -430,7 +474,7 @@ async function deleteWhatTheUserSaidElsewhere(input: {
     // That compile's page goes too. A compile that starts after the delete no longer finds the traces.
     const afterItsCompile = async (into?: ForgetMemoryReport['pages']): Promise<{ error: unknown } | undefined> => {
       await memory.waitForScopeChanges(scopeId);
-      return deletePagesBuiltFrom(scopeId, into);
+      return removePages(scopeId, into);
     };
     if (input.later) {
       input.later(async () => {
@@ -565,7 +609,14 @@ export async function forgetUserMemory(options: ForgetUserMemoryOptions): Promis
 
     // Conversation memory: this agent's key of the subject, and the subject's key under each other agent of the store.
     const keys = [ownKey];
-    /** The keys the mind failed to delete: the store's pass leaves their traces, pages and registry row as they are. */
+    /** {@link deletePagesElsewhere} for some of the subject's traces; their own pages go in the whole-key pass below. */
+    const pagesElsewhere = (ids: readonly string[]): Promise<void> =>
+      deletePagesElsewhere({
+        memory, wiki: options.wiki, ids, pages,
+        skip: (scopeId) => keys.includes(scopeId),
+        recordDeleted: (gone) => ledger.markTracesDeleted(gone),
+      });
+    /** Keys kept for another attempt after a failed ledger write or mind deletion. */
     const kept = new Set<string>();
     let conversation = 0;
     let conversationFailure: string | undefined;
@@ -581,27 +632,37 @@ export async function forgetUserMemory(options: ForgetUserMemoryOptions): Promis
         if (!other || other.kind === 'operator') continue;
         if (other.kind === subject.kind && other.id === subject.id && !keys.includes(scopeId)) keys.push(scopeId);
       }
-      for (const key of keys) {
-        if (!mind) {
-          conversation += await deleteScopeWithDocuments(memory, CONVERSATION_SCOPE, key);
-          continue;
-        }
-        // The key's rows, read before the mind deletes them: the document chunks they were filed from and their graph
-        // records go first, while the rows still name them, and the store's own pass then reaches what it keeps of
-        // each row by its id.
-        const ids = await memory.tracesStoredBefore(CONVERSATION_SCOPE, key, Number.MAX_SAFE_INTEGER);
-        await deleteWhatRowsName(memory, ids);
+      // A page that an earlier deletion could not take is found by the traces it recorded: their rows are gone. A
+      // re-application looks for those pages itself, once for all its subjects.
+      if (options.writeTombstone !== false) {
         try {
-          const { deleted } = await mind.deleteKey(key);
-          mindTally.deleted += deleted;
-          if (deleted > 0) memory.markErasureOwed();
+          await pagesElsewhere(await ledger.deletedTraceIds());
         } catch (error) {
-          mindTally.failure ??= messageOf(error);
-          // A delete that failed part way may have deleted rows: their words leave the indexes with this deletion's
-          // rebuild.
-          memory.markErasureOwed();
+          pages.failed.push({ id: '(all pages)', reason: messageOf(error) });
+        }
+      }
+      for (const key of keys) {
+        const ids = await memory.tracesStoredBefore(CONVERSATION_SCOPE, key, Number.MAX_SAFE_INTEGER);
+        try {
+          await pagesElsewhere(ids);
+        } catch (error) {
+          conversationFailure ??= messageOf(error);
           kept.add(key);
           continue;
+        }
+        if (mind) {
+          await deleteWhatRowsName(memory, ids);
+          try {
+            const { deleted } = await mind.deleteKey(key);
+            mindTally.deleted += deleted;
+            if (deleted > 0) memory.markErasureOwed();
+          } catch (error) {
+            mindTally.failure ??= messageOf(error);
+            // A delete that failed part way may have deleted rows. The rebuild takes their words out of the indexes.
+            memory.markErasureOwed();
+            kept.add(key);
+            continue;
+          }
         }
         conversation += (await memory.deleteTraces(ids, { documentChunks: 'delete' })).deleted;
         conversation += (await memory.deleteScope(CONVERSATION_SCOPE, key)).deleted;
@@ -666,6 +727,7 @@ export async function forgetUserMemory(options: ForgetUserMemoryOptions): Promis
             found += scopes.length;
             for (const { scope, scopeId } of scopes) {
               const ids = await memory.tracesStoredBefore(scope, scopeId, Number.MAX_SAFE_INTEGER);
+              await pagesElsewhere(ids);
               if (mind) {
                 const failuresBefore = mindTally.failures ?? 0;
                 deleted += await deleteTracesThroughMind(memory, mind, ids, mindTally);
@@ -771,7 +833,10 @@ export async function forgetUserMemory(options: ForgetUserMemoryOptions): Promis
       let legacyTraces = 0;
       let legacyFailure: string | undefined;
       try {
-        for (const form of legacy.forms) legacyTraces += await deleteScopeWithDocuments(memory, LEGACY_SCOPE, form);
+        for (const form of legacy.forms) {
+          await pagesElsewhere(await memory.tracesStoredBefore(LEGACY_SCOPE, form, Number.MAX_SAFE_INTEGER));
+          legacyTraces += await deleteScopeWithDocuments(memory, LEGACY_SCOPE, form);
+        }
         let left = false;
         for (const page of await legacy.pages.list()) {
           if (!page.parsed) continue;
@@ -1125,25 +1190,14 @@ async function reapplyDeletedTraces(
     else elsewhere.push(row.id);
   }
   /** Deletes the traces again; whether they went. */
-  const remove = async (ids: readonly string[]): Promise<boolean> => {
+  const remove = async (ids: readonly string[], documentChunks?: 'delete'): Promise<boolean> => {
     try {
-      if (mind) {
-        // As in a correction: the graph records while the rows still name them, then the mind takes the rows with what
-        // it keeps of each, then the store's own delete.
-        await memory.deleteGraphRecordsOf(ids);
-        try {
-          const { deleted } = await mind.deleteTraces(ids);
-          done.traces += deleted;
-          if (deleted > 0) memory.markErasureOwed();
-        } catch (error) {
-          memory.markErasureOwed();
-          throw error;
-        }
-      }
-      done.traces += (await memory.deleteTraces(ids)).deleted;
+      done.traces += await deleteTracesForGood({ memory, mind, ids, documentChunks });
       return true;
-    } catch {
-      done.missed += ids.length;
+    } catch (error) {
+      done.traces += (error as { deleted: number }).deleted;
+      // The rows it left; all of them when they cannot be read.
+      done.missed += await memory.storedTracesAmong(ids).then((left) => left.length, () => ids.length);
       return false;
     }
   };
@@ -1154,26 +1208,24 @@ async function reapplyDeletedTraces(
   /** The pages a key's own pass below reached, deleted or not, by key and id: the pass across keys leaves them. */
   const reached = new Set<string>();
   for (const [key, ids] of byKey) {
+    // A forgotten subject's own deletion, run before this, takes the documents its rows name as well. What it left is
+    // in its report, and the rows stay for it to find them again.
+    const owner = parseConversationScopeKey(key)?.subject;
+    if (owner && owner.kind !== 'operator' && (await ledger.isForgotten(owner))) {
+      done.missed += ids.length;
+      continue;
+    }
     const gone = new Set(ids);
     /** Deletes each page of the key built from one of the traces, after naming its other sources for the next compile. */
-    const deletePagesBuiltFrom = async (): Promise<void> => {
-      const store = options.wiki.storeFor(key);
-      for (const page of await store.listPages()) {
-        if (!page.sources.some((id) => gone.has(id))) continue;
-        reached.add(`${key}\u0000${page.id}`);
-        // Named before the page goes, so a page deleted is always rebuilt.
-        await memory.addRebuildSources(
-          key,
-          page.sources.filter((id) => !gone.has(id)),
-        );
-        await store.deletePage(page.id);
-      }
-    };
+    const removePages = () => deletePagesBuiltFrom({
+      memory, store: options.wiki.storeFor(key), scopeId: key, gone,
+      onPage: (page) => { reached.add(`${key}\u0000${page.id}`); },
+    });
     const work = async (): Promise<void> => {
       options.changing?.(key);
       try {
         try {
-          await deletePagesBuiltFrom();
+          await removePages();
         } catch {
           done.missed += ids.length;
           return;
@@ -1189,7 +1241,7 @@ async function reapplyDeletedTraces(
       later.push(async () => {
         try {
           await memory.waitForScopeChanges(key);
-          await deletePagesBuiltFrom();
+          await removePages();
         } catch (error) {
           // A page a compile wrote from the traces may be left: counted with the traces missed, and said in one line.
           done.missed += ids.length;
@@ -1198,7 +1250,8 @@ async function reapplyDeletedTraces(
       });
     }
   }
-  if (elsewhere.length > 0) await remove(elsewhere);
+  // A learner's own scopes: the person's deletion that recorded these takes the documents they were filed from too.
+  if (elsewhere.length > 0) await remove(elsewhere, 'delete');
 
   // Pages under any key that list a recorded trace: one under another key than the trace's, which the key's own pass
   // does not read, and one a compile that read the trace before it went wrote afterwards, whose delete failed or ran
@@ -1217,12 +1270,15 @@ async function reapplyDeletedTraces(
       const work = async (): Promise<void> => {
         options.changing?.(page.scopeId);
         try {
-          // Named before the page goes, so a page deleted is always rebuilt.
-          await memory.addRebuildSources(page.scopeId, page.sources.filter((id) => !listed.has(id)));
-          await options.wiki.storeFor(page.scopeId).deletePage(page.pageId);
-        } catch (error) {
-          done.missed += page.sources.filter((id) => listed.has(id)).length;
-          memoryLog.warn('memory.erasure_unfinished', errorFields(error));
+          await deletePagesBuiltFrom({
+            memory, scopeId: page.scopeId, gone: listed,
+            pages: [{ id: page.pageId, sources: page.sources }],
+            store: { deletePage: (id, only) => options.wiki.storeFor(page.scopeId).deletePage(id, only) },
+            onFailure: ({ sources }, error) => {
+              done.missed += sources.filter((id) => listed.has(id)).length;
+              memoryLog.warn('memory.erasure_unfinished', errorFields(error));
+            },
+          });
         } finally {
           options.changing?.(page.scopeId);
         }
