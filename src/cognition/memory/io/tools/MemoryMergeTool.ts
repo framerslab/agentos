@@ -23,7 +23,9 @@ import {
   parseTraceMetadata,
   readPersistedDecayState,
   sha256Hex,
+  tracePolicyOf,
   withPersistedDecayState,
+  withSharedUses,
   type TraceSnapshot,
 } from '../../retrieval/store/tracePersistence.js';
 import {
@@ -284,7 +286,10 @@ export class MemoryMergeTool implements ITool<MemoryMergeInput, MemoryMergeOutpu
         }
       }
       const finalTags = JSON.stringify([...allTags]);
-      const survivorMetadata = parseTraceMetadata(survivor.metadata);
+      const survivorMetadata = withSharedUses(parseTraceMetadata(survivor.metadata), survivor.tags, {
+        others: rows.map((row) => tracePolicyOf(parseTraceMetadata(row.metadata), row.tags)),
+        byAgent: mergedContent !== undefined && mergedContent.trim().length > 0,
+      });
       survivorMetadata.content_hash = await sha256Hex(finalContent);
       delete survivorMetadata.import_hash;
 

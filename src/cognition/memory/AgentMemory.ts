@@ -966,9 +966,8 @@ export class AgentMemory {
     const requestedLimit = options?.limit ?? 10;
     const requestedTypes = options?.types ?? [];
     const usableFor = options?.usableFor;
-    const capabilities = usableFor === undefined ? [] : Array.isArray(usableFor) ? usableFor : [usableFor];
+    const uses = usableFor === undefined ? [] : Array.isArray(usableFor) ? usableFor : [usableFor];
     const needsPostFilter =
-      capabilities.length > 0 ||
       requestedTypes.length > 1 ||
       (options?.tags?.length ?? 0) > 0 ||
       options?.minConfidence !== undefined;
@@ -980,6 +979,7 @@ export class AgentMemory {
     const recalled = await this.standalone!.recall(query, {
       limit: resultLimit,
       ...(requestedTypes.length === 1 ? { type: requestedTypes[0] } : {}),
+      ...(uses.length > 0 ? { usableFor: uses } : {}),
     });
 
     const filtered = recalled.filter(({ trace }) => {
@@ -998,7 +998,8 @@ export class AgentMemory {
       ) {
         return false;
       }
-      return capabilities.every((capability) => canUseFor(trace, capability));
+      // Asked here too: a backend of the host's own may not know the option.
+      return uses.every((use) => canUseFor(trace, use));
     });
 
     return {

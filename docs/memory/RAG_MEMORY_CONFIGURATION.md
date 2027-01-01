@@ -115,7 +115,9 @@ with `includeReflect: true`, and logs a warning saying so; consolidate with
 ## High-Level API: AgentMemory
 
 With `AgentMemory.sqlite()`, pass `sourceType` to `remember()` to record where a trace
-came from. Remembering the same words again keeps the first source. For example,
+came from. Remembering the same words from the same source again verifies them, which an
+`identity_provider` needs every hour. Another source takes the place of the first when it
+permits all that the trace does, and more. For example,
 `await memory.recall('membership', { usableFor: 'authorization' })` can return a
 `tool_result`. It excludes an `agent_inference` and a trace saved without a source.
 An array in `usableFor` requires the trace to permit every listed use.

@@ -992,10 +992,15 @@ The legacy runtime, `agent()`'s default, has no seat for the note. Its session's
 
 `Memory.recall()` now reads the source, confidence and trust policy stored with each trace.
 When a row lacks a policy, the reader uses the source's default policy. A row with no source
-or policy counts as a user statement and allows personalization only. This applies to existing
-rows too. Standalone `AgentMemory.recall()` previously ignored `usableFor`. It now requires
+or policy counts as a user statement and allows personalization only, unless `ingest()` cut it
+from a document: that text may be claimed as fact and does not lapse. This applies to existing
+rows too. `minConfidence` now compares the confidence a row holds. Standalone `AgentMemory.recall()` previously ignored `usableFor`. It now requires
 every requested use to pass, so a store of user statements alone returns no results for
 `authorization` or `factClaim`. Omitting `usableFor` keeps the same recall order.
+A policy with a flag missing allows no more than its source does by default, and words held
+back as an unproven premise support neither use. When an agent rewrites a trace with
+`memory_update`, or merges traces in words of its own with `memory_merge`, the new words
+support neither. A merge that joins the old words keeps the uses that every source permits.
 
 ### Upgrading from 0.17.0 or earlier
 
@@ -1395,7 +1400,7 @@ const record = await result.memoryWrite;
 
 **A souled agent's GMI memory.** The GMI's memory files a turn once the session keeps it, so the turns above that are not filed file neither side there too, and so does a structured send whose answer does not parse. A write of the GMI's memory that throws or rejects (its embedding provider down, for one) is a `failed` entry; the log writes it as `memory.hook_failed` with the hook `soulMemory`, the error's type and code, on the first failure and then at the 10th, 100th and so on, and never as the memory provider's `observe`. A write whose trace is stored and that then fails to write its key's registry row or compile mark is a `written` entry, logged the same way. The turn's own recall goes on with the provider's block.
 
-**A host's own provider.** The entry of a side is what the provider's `observe` resolved with. An `observe` that resolves with nothing leaves no entry, and one that throws or rejects gives a `failed` entry while the log keeps its `memory.hook_failed` line ([High-Level API](../getting-started/HIGH_LEVEL_API.md#schema-validation-and-retries)). A provider wrapped with `guardMemoryProvider()` answers `skipped` with `forgotten` for a forgotten person, and what the provider itself resolves with for anyone else.
+**A host's own provider.** The entry of a side is what the provider's `observe` resolved with. An `observe` that resolves with nothing leaves no entry, and one that throws or rejects gives a `failed` entry while the log keeps its `memory.hook_failed` line ([High-Level API](../getting-started/HIGH_LEVEL_API.md#schema-validation-and-retries)). A provider wrapped with `guardMemoryProvider()` answers `skipped` with `forgotten` for a forgotten person, and for everybody while its ledger lacks a key that a tombstone was written with. Otherwise it answers what the provider itself resolves with.
 
 **Where it is unset.** On `generateText()` and `streamText()`, on a one-shot `generate()` or `stream()`, and on an agent with no observing memory provider. The cognitive memory of a `gmi()` or `agent({ runtime: 'gmi' })` files the turn inside the turn, awaits those writes and adds no entry: the record is the memory provider's. A seat's session of a team on that runtime calls no `observe` and carries no record.
 

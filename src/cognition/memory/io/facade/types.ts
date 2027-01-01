@@ -11,7 +11,7 @@
 import type { MemoryRetrievalPolicy } from '../../../rag/unified/policy.js';
 import type { PathNameProblem } from '../../../../core/utils/pathName.js';
 import type { ForgottenLedger, ForgottenLedgerOptions } from '../../suppression/ForgottenLedger.js';
-import type { MemorySourceType } from '../../core/types.js';
+import type { MemorySourceType, TrustCapability } from '../../core/types.js';
 import type { ExtractionCallOptions, ExtractionSetting } from '../../extraction/policy.js';
 
 // ---------------------------------------------------------------------------
@@ -518,6 +518,13 @@ export interface RecallOptions {
    * When omitted, recall preserves the current standalone behavior.
    */
   policy?: MemoryRetrievalPolicy;
+
+  /**
+   * Only traces that permit every one of these uses (`canUseFor`). The others are left out before the limit counts and
+   * record no access.
+   * @internal
+   */
+  usableFor?: readonly TrustCapability[];
 
   /**
    * The time the recall is made at, in Unix ms: the access it records on each trace it returns (`last_accessed` and

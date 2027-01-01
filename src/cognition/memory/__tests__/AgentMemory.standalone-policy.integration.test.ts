@@ -1,7 +1,7 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { IEmbeddingManager } from '../../../core/embeddings/IEmbeddingManager.js';
 import { InMemoryVectorStore } from '../../rag/vector_stores/InMemoryVectorStore.js';
 import { AgentMemory } from '../AgentMemory.js';
@@ -35,21 +35,55 @@ describe('AgentMemory.sqlite after reopening the file', () => {
     memory = await AgentMemory.sqlite({ path });
   }
 
-  it('checks every requested use and keeps the first source of repeated words', async () => {
+  it('checks every requested use, and a source that permits less does not replace the first', async () => {
     const inference = 'Membership inferred';
     const result = 'Membership confirmed';
     expect((await memory.remember(inference, { sourceType: 'agent_inference' })).success).toBe(true);
     expect((await memory.remember(result, { sourceType: 'tool_result' })).success).toBe(true);
     await reopen();
 
-    const repeated = await memory.remember(inference, { sourceType: 'tool_result' });
-    expect(repeated.trace).toMatchObject({ provenance: { sourceType: 'agent_inference' } });
+    const repeated = await memory.remember(result, { sourceType: 'agent_inference' });
+    expect(repeated.trace).toMatchObject({ provenance: { sourceType: 'tool_result' } });
     const personal = await memory.recall('membership', { usableFor: 'personalization' });
     expect(personal.memories.map((trace) => trace.content).sort()).toEqual([result, inference]);
     const auth = await memory.recall('membership', { usableFor: 'authorization' });
     expect(auth.memories.map((trace) => trace.content)).toEqual([result]);
     const both = await memory.recall('membership', { usableFor: ['personalization', 'factClaim'] });
     expect(both.memories.map((trace) => trace.content)).toEqual([result]);
+  });
+
+  it('verifies words that their source files again, and takes a source that permits more', async () => {
+    const words = 'Membership of Ana';
+    const found = async () => (await memory.recall('membership', { usableFor: 'authorization' })).memories.length;
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      await memory.remember(words);
+      expect(await found()).toBe(0);
+      await memory.remember(words, { sourceType: 'identity_provider' });
+      expect(await found()).toBe(1);
+      // Its word lapses after an hour.
+      vi.setSystemTime(Date.now() + 2 * 3_600_000);
+      expect(await found()).toBe(0);
+      const again = await memory.remember(words, { sourceType: 'identity_provider' });
+      expect(again.trace).toMatchObject({ provenance: { sourceType: 'identity_provider', verificationCount: 1 } });
+      expect(await found()).toBe(1);
+      expect((await memory.recall('membership')).memories).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('reads text cut from an ingested document as a document, also a week later', async () => {
+    writeFileSync(join(dir, 'guide.md'), '# Guide\n\nMembership costs ten euros.\n');
+    await memory.rawMemory!.ingest(join(dir, 'guide.md'));
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(Date.now() + 7 * 86_400_000);
+      expect((await memory.recall('membership', { usableFor: 'factClaim' })).memories).toHaveLength(1);
+      expect((await memory.recall('membership', { usableFor: 'personalization' })).memories).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('excludes a row written without a source from authorization', async () => {
@@ -60,8 +94,8 @@ describe('AgentMemory.sqlite after reopening the file', () => {
     expect((await memory.recall('membership', { usableFor: 'authorization' })).memories).toHaveLength(0);
   });
 
-  it('looks past ten higher ranked inferences before applying a limit of one', async () => {
-    for (let i = 0; i < 10; i++) {
+  it('finds the one permitted trace below sixty others and records no access on them', async () => {
+    for (let i = 0; i < 60; i++) {
       const saved = await memory.remember(`Membership candidate ${i}`, { sourceType: 'agent_inference' });
       expect(saved.success).toBe(true);
     }
@@ -69,11 +103,24 @@ describe('AgentMemory.sqlite after reopening the file', () => {
     expect((await memory.remember(allowed, { sourceType: 'tool_result', importance: 0.01 })).success).toBe(true);
     await reopen();
 
-    const all = await memory.recall('membership', { limit: 11 });
-    expect(all.memories).toHaveLength(11);
-    expect(all.memories[10].content).toBe(allowed);
     const auth = await memory.recall('membership', { usableFor: 'authorization', limit: 1 });
     expect(auth.memories.map((trace) => trace.content)).toEqual([allowed]);
+    const all = await memory.recall('membership', { limit: 61 });
+    expect(all.memories).toHaveLength(61);
+    for (const trace of all.memories) expect(trace.retrievalCount).toBe(trace.content === allowed ? 2 : 1);
+  });
+
+  it('reads no permission and no fact from words held back, or from a policy that denies one', async () => {
+    const provenance = { sourceType: 'tool_result', sourceTimestamp: Date.now(), confidence: 1 };
+    await memory.remember('Membership held back', { sourceType: 'tool_result', tags: ['premise:quarantined'] });
+    await memory.rawMemory!.remember('Membership cut short', { metadata: { provenance, policy: { usableForAuthorization: false } } });
+    await reopen();
+
+    const found = async (usableFor: 'authorization' | 'factClaim' | 'personalization') =>
+      (await memory.recall('membership', { usableFor })).memories.map((trace) => trace.content).sort();
+    expect(await found('authorization')).toEqual([]);
+    expect(await found('factClaim')).toEqual(['Membership cut short']);
+    expect(await found('personalization')).toEqual(['Membership cut short', 'Membership held back']);
   });
 });
 

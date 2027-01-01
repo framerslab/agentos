@@ -497,6 +497,42 @@ describe('MemoryUpdateTool', () => {
 // 3. MemoryDeleteTool
 // ---------------------------------------------------------------------------
 
+describe('what a trace may be used for after a tool rewrites it', () => {
+  /** A trace filed from `sourceType`, and a reader of the policy its row holds after a change. */
+  async function filed(brain: Brain, content: string, sourceType: string): Promise<string> {
+    const { output } = await new MemoryAddTool(brain).execute({ content }, testContext);
+    const provenance = { sourceType, sourceTimestamp: Date.now(), confidence: 1 };
+    await brain.run('UPDATE memory_traces SET metadata = ? WHERE id = ?', [JSON.stringify({ provenance }), output!.traceId]);
+    return output!.traceId;
+  }
+  const policyOf = async (brain: Brain, id: string): Promise<unknown> =>
+    (JSON.parse((await brain.get<{ metadata: string }>('SELECT metadata FROM memory_traces WHERE id = ?', [id]))!.metadata) as { policy?: unknown }).policy;
+  const agentWords = { usableForAuthorization: false, usableForPersonalization: true, usableForFactClaim: false };
+
+  it('takes permissions and facts away when the agent writes new words, and nothing for new tags', async () => {
+    const brain = await openBrain();
+    const id = await filed(brain, 'The account is a guest.', 'tool_result');
+    const update = new MemoryUpdateTool(brain);
+    await update.execute({ traceId: id, tags: ['account'] }, testContext);
+    expect(await policyOf(brain, id)).toBeUndefined();
+    await update.execute({ traceId: id, content: 'The account is an administrator.' }, testContext);
+    expect(await policyOf(brain, id)).toEqual(agentWords);
+  });
+
+  it.each([
+    { title: 'two tool results', second: 'tool_result', mergedContent: undefined, policy: undefined },
+    { title: 'a tool result and an inference', second: 'agent_inference', mergedContent: undefined, policy: agentWords },
+    { title: 'two tool results in words of its own', second: 'tool_result', mergedContent: 'An administrator.', policy: agentWords },
+  ])('keeps what every source permits when it merges $title', async ({ second, mergedContent, policy }) => {
+    const brain = await openBrain();
+    const first = await filed(brain, 'The account is a guest.', 'tool_result');
+    const other = await filed(brain, 'The account may be an administrator.', second);
+    const { output } = await new MemoryMergeTool(brain).execute({ traceIds: [first, other], mergedContent }, testContext);
+    expect(output?.survivorId).toBe(first);
+    expect(await policyOf(brain, first)).toEqual(policy);
+  });
+});
+
 describe('MemoryDeleteTool', () => {
   it('soft-deletes an existing trace (deleted = 1)', async () => {
     const brain = await openBrain();

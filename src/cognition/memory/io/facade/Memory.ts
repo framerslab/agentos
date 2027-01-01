@@ -58,8 +58,8 @@ async function _getOs(): Promise<typeof import('node:os')> {
 }
 
 import type { StorageAdapter } from '@framers/sql-storage-adapter';
-import type { MemoryTrace } from '../../core/types.js';
-import { isQuarantinedFromSemanticPromotion } from '../../core/types.js';
+import type { MemorySourceType, MemoryTrace } from '../../core/types.js';
+import { canUseFor, isQuarantinedFromSemanticPromotion } from '../../core/types.js';
 import type { CompileResult } from '../../../substrate/memory/wiki/types.js';
 import type { WikiCompilerStorePort } from '../../../substrate/memory/wiki/WikiCompiler.js';
 import type { ITool } from '../../../../core/tools/ITool.js';
@@ -99,6 +99,7 @@ import {
   parseTraceMetadata,
   readPersistedDecayState,
   withPersistedDecayState,
+  withSourceAgain,
   writeTraceSnapshot,
   deleteTraceRows,
   holdsEncodedScopeIdForm,
@@ -114,6 +115,7 @@ import { writeBarrierFor } from '../../suppression/writeBarrier.js';
 import { heldBarrier, onBarrierEnd, withBarrier } from '../../retrieval/store/barrierSpan.js';
 import { CONVERSATION_SCOPE, conversationScopeKey, parseConversationScopeKey } from '../../retrieval/store/conversationScopeKey.js';
 import { notFiledByMindCondition } from '../../retrieval/store/mindFiled.js';
+import { usableForCondition } from '../../retrieval/store/usableFor.js';
 import { listSqlLearningUserIds } from '../../../learning/store/SqlLearningStore.js';
 import { ensureScopeRow, registerUnregisteredConversationScopes } from '../../retrieval/store/conversationScopes.js';
 import { memoryLog } from '../../log.js';
@@ -1249,6 +1251,30 @@ export class Memory {
     return { kind: owner.kind, id: owner.id };
   }
 
+  /**
+   * Writes the source of words that are stored already and filed again ({@link withSourceAgain}). The row is written
+   * only while it holds the metadata it was read with, and read again when another write came between.
+   */
+  private async _nameSourceAgain(row: TraceRow, sourceType: MemorySourceType): Promise<TraceRow> {
+    const { memory_traces: table } = this._brain.tables;
+    let current = row;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const held = parseTraceMetadata(current.metadata);
+      const next = withSourceAgain(held, current.tags, sourceType, Date.now());
+      if (next === held) return current;
+      const metadata = JSON.stringify(next);
+      const { changes } = await this._brain.run(
+        `UPDATE ${table} SET metadata = ? WHERE brain_id = ? AND id = ? AND metadata = ?`,
+        [metadata, this._brain.brainId, current.id, current.metadata],
+      );
+      if (changes > 0) return { ...current, metadata };
+      const again = await this._brain.get<TraceRow>(`SELECT * FROM ${table} WHERE brain_id = ? AND id = ?`, [this._brain.brainId, row.id]);
+      if (!again) return current;
+      current = again;
+    }
+    return current;
+  }
+
   /** {@link remember}, past the store's subject guard. `made.created` is set once a new trace is stored. */
   private async _remember(content: string, options?: RememberOptions, made?: { created: boolean }): Promise<MemoryTrace> {
     const type = options?.type ?? 'episodic';
@@ -1271,7 +1297,7 @@ export class Memory {
     if (existing) {
       // The text is stored already; its scope's registry row is written when it is missing.
       if (conversation) await ensureScopeRow(this._brain, this._brain.brainId, scopeId, Date.now(), this._brain.tables);
-      return traceOfRow(existing);
+      return traceOfRow(options?.sourceType === undefined ? existing : await this._nameSourceAgain(existing, options.sourceType));
     }
 
     const id = typeof options?.id === 'string' && (options.id !== '' || options.keepDuplicates)
@@ -1414,6 +1440,16 @@ export class Memory {
       ? getCandidateLimit(limit, resolvedPolicy.candidateMultiplier)
       : limit;
     const minStrength = options?.minStrength ?? 0;
+    const uses = options?.usableFor ?? [];
+    // The condition below leaves out the rows that cannot permit a use. A few more can fail the whole check.
+    const readLimit = uses.length > 0 ? Math.max(candidateLimit * 3, 50) : candidateLimit;
+    const permitted = (rows: FtsJoinRow[]): FtsJoinRow[] =>
+      uses.length === 0
+        ? rows
+        : rows.filter((row) => {
+            const trace = traceOfRow(row);
+            return uses.every((use) => canUseFor(trace, use));
+          });
 
     // Build WHERE clause fragments: this brain's live traces, then the
     // optional filters. A database can hold several brains and its full-text
@@ -1452,6 +1488,11 @@ export class Memory {
       conditions.push(notMind.sql);
       params.push(...notMind.params);
     }
+    for (const use of uses) {
+      const usable = usableForCondition(this._brain.features.dialect, 't.metadata', use);
+      conditions.push(usable.sql);
+      params.push(...usable.params);
+    }
 
     const filters = conditions.join(' AND ');
 
@@ -1470,7 +1511,7 @@ export class Memory {
 
       // Get vector candidates from HNSW (3x over-fetch for fusion).
       const hnswCandidates = queryEmbedding.length > 0
-        ? this._hnswSidecar.query(queryEmbedding, candidateLimit)
+        ? this._hnswSidecar.query(queryEmbedding, readLimit)
         : [];
 
       // If HNSW returned candidates, merge with FTS5 via RRF.
@@ -1497,7 +1538,7 @@ export class Memory {
         try {
           ftsRows = await this._brain.all<FtsJoinRow>(
             ftsSql,
-            [...rankBindingsA, ftsQuery, ...params, ...rankBindingsA, candidateLimit],
+            [...rankBindingsA, ftsQuery, ...params, ...rankBindingsA, readLimit],
           );
         } catch (error) {
           if (!isFtsUnavailableError(error, this._brain.tables.memory_traces_fts)) {
@@ -1514,7 +1555,7 @@ export class Memory {
            WHERE ${filters} AND t.id IN (${candidateIds.map(() => '?').join(',')})`,
           [...params, ...candidateIds],
         );
-        const rowById = new Map(candidateRows.map(r => [r.id, r]));
+        const rowById = new Map(permitted(candidateRows).map(r => [r.id, r]));
 
         // Each half's ranks count the candidates that passed.
         const hnswRank = new Map(hnswCandidates.filter(c => rowById.has(c.id)).map((c, i) => [c.id, i + 1]));
@@ -1585,16 +1626,16 @@ export class Memory {
     try {
       rows = await this._brain.all<FtsJoinRow>(
         sql,
-        [...rankBindingsB, ftsQuery, ...params, ...rankBindingsB, candidateLimit],
+        [...rankBindingsB, ftsQuery, ...params, ...rankBindingsB, readLimit],
       );
     } catch (error) {
       if (!isFtsUnavailableError(error, this._brain.tables.memory_traces_fts)) {
         throw error;
       }
-      rows = await this._recallWithoutFts(query, filters, params, candidateLimit);
+      rows = await this._recallWithoutFts(query, filters, params, readLimit);
     }
 
-    const updatedRows = await this._applyRecallAccessUpdates(rows, at);
+    const updatedRows = await this._applyRecallAccessUpdates(permitted(rows).slice(0, candidateLimit), at);
 
     const results = updatedRows.map((row) => ({
       trace: traceOfRow(row),
