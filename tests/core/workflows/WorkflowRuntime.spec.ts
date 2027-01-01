@@ -371,6 +371,60 @@ describe('WorkflowRuntime', () => {
     }
   });
 
+  it('asks an extension again when the store saved its "not yet" and answered with an error', async () => {
+    const run = vi.fn<WorkflowExtensionExecutor>(() => ({ output: 'Done.' }));
+    run.mockReturnValueOnce({ status: WorkflowTaskStatus.READY });
+    const { engine, start, runtime, store } = await startExtensions([check], run);
+    const save = store.updateTasks.bind(store);
+    let writes = 0;
+    vi.spyOn(store, 'updateTasks').mockImplementation(async (id, updates) => {
+      const saved = await save(id, updates);
+      if (++writes === 2) throw new Error('Store unavailable');
+      return saved;
+    });
+    vi.useFakeTimers();
+    try {
+      const { workflowId } = await start('not-yet');
+      await vi.advanceTimersByTimeAsync(1000);
+      expect((await engine.getWorkflow(workflowId))?.tasks.check.status).toBe(WorkflowTaskStatus.READY);
+      expect(run).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(run).toHaveBeenCalledTimes(2);
+      expect((await engine.getWorkflow(workflowId))?.status).toBe(WorkflowStatus.COMPLETED);
+    } finally {
+      vi.useRealTimers();
+      await runtime.stop();
+    }
+  });
+
+  it('starts a dependent that the store saved as ready before it failed', async () => {
+    const run = vi.fn<WorkflowExtensionExecutor>(({ task }) => ({ output: task.id }));
+    const { engine, start, runtime, store } = await startExtensions([check, { ...check, id: 'next', dependsOn: ['check'] }], run);
+    const save = store.updateTasks.bind(store);
+    let failed = false;
+    vi.spyOn(store, 'updateTasks').mockImplementation(async (id, updates) => {
+      const saved = await save(id, updates);
+      if (!failed && updates.some(({ taskId }) => taskId === 'next')) {
+        failed = true;
+        throw new Error('Store unavailable');
+      }
+      return saved;
+    });
+    vi.useFakeTimers();
+    try {
+      const { workflowId } = await start('saved-ready');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(failed).toBe(true);
+      expect(run.mock.calls.map(([{ task }]) => task.id)).toEqual(['check', 'next']);
+      expect((await engine.getWorkflow(workflowId))?.status).toBe(WorkflowStatus.COMPLETED);
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(run).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+      await runtime.stop();
+    }
+  });
+
   it('leaves a ready step for the host after five waits and clears a pending wait on stop', async () => {
     const run = vi.fn<WorkflowExtensionExecutor>(() => ({ output: 'Done.' }));
     const { engine, start, runtime, store, logger } = await startExtensions([check], run);
