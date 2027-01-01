@@ -142,8 +142,8 @@ export function clipByTokens(
     const mid = (low + high + 1) >> 1;
     const candidateEnd = safeUtf16PrefixEnd(text, mid);
     if (candidateEnd <= low) {
-      const pairEnd = Math.min(high, low + 2);
-      if (pairEnd > low && countTokens(text.slice(0, pairEnd)) <= maxTokens) {
+      const pairEnd = low + 2;
+      if (pairEnd <= high && pairEnd <= text.length && countTokens(text.slice(0, pairEnd)) <= maxTokens) {
         low = pairEnd;
       } else {
         break;
@@ -156,7 +156,7 @@ export function clipByTokens(
       high = candidateEnd - 1;
     }
   }
-  return text.slice(0, low);
+  return text.slice(0, safeUtf16PrefixEnd(text, low));
 }
 
 /**

@@ -80,7 +80,7 @@ describe('page-atlas module', () => {
         "\t\t\t\t[43] columnheader 'Action'",
         "\t\t\t[44] row ''",
         "\t\t\t\t[45] gridcell 'VLV-882'",
-        "\t\t\t\t[46] gridcell ''",
+        "\t\t\t\t[46] gridcell 'Line 1'",
         "\t\t\t\t\t[47] button 'Remove Part'",
         "\t\t[50] button 'Save Work Order', hasPopup=true",
       ].join('\n');
@@ -105,7 +105,7 @@ describe('page-atlas module', () => {
       expect(joined).toContain('checkbox "Lock Record" (not checked, marked with an icon)');
       expect(joined).toContain('## table "Parts Used" (1 row)');
       expect(joined).toContain('table columns: Part Code (sorted ascending) | Action');
-      expect(joined).toContain('row: VLV-882 | button "Remove Part"');
+      expect(joined).toContain('row: VLV-882 | Line 1 button "Remove Part"');
       expect(joined).toContain('button "Save Work Order" (has a menu)');
       expect(parsed.held).toEqual(['button "Remove Part"']);
 
@@ -176,6 +176,7 @@ describe('page-atlas module', () => {
       const shortened = shorterByTokens(sample, 6);
       expect(shortened.endsWith(' … (cut)')).toBe(true);
       expect(shorterByTokens('short', 50)).toBe('short');
+      expect(clipByTokens('😀x', 2)).toBe('');
     });
   });
 
@@ -699,6 +700,7 @@ describe('page-atlas module', () => {
         'Unresolved: The Security tab controls were not captured in the recorded sessions.',
       ].join('\n');
       expect(isUnresolvedAnalysis(unresolved)).toBe(true);
+      expect(isUnresolvedAnalysis('## Support Analysis\n- [P1] shows combobox "Impact".')).toBe(true);
       expect(extractSupportedAnswer(unresolved)).toBe('');
       expect(extractSupportedAnswer(unresolved, true)).toBe('');
 

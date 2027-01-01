@@ -677,12 +677,13 @@ function hasControls(node: OutlineNode): boolean {
 
 function renderCellText(node: OutlineNode, maxInlineOptions: number): string {
   if (hasControls(node)) {
-    return (
-      node.children
-        .map((child) => renderInline(child, maxInlineOptions))
-        .filter(Boolean)
-        .join(' ') || node.name
-    );
+    const inner = node.children
+      .map((child) => renderInline(child, maxInlineOptions))
+      .filter(Boolean)
+      .join(' ');
+    return node.name && !compactKey(inner).includes(compactKey(node.name))
+      ? `${node.name} ${inner}`.trim()
+      : inner || node.name;
   }
   const known = spacedWords(node.name);
   const extra = textsOf(node).filter((t) => !known.includes(spacedWords(t)));
@@ -779,13 +780,23 @@ function renderNodes(
           /^(?:navigation|main|banner|contentinfo|complementary|dialog|alertdialog|tablist)$/.test(child.role))
       ) {
         const displayArea = AREA_DISPLAY_NAMES[role] ?? role;
-        lines.push(`## ${displayArea}${child.name ? ` ${quoteLabel(child.name)}` : ''}${census(child)}`);
-      } else if (child.name && !AREA_ROLE_RE.test(child.role) && !/^RootWebArea$|^Iframe$/i.test(child.role)) {
-        if (!compactKey(textsOf(child).join(' ')).includes(compactKey(child.name))) {
-          lines.push(child.name);
+        const headingLine = `## ${displayArea}${child.name ? ` ${quoteLabel(child.name)}` : ''}${census(child)}`;
+        const innerLines: string[] = [];
+        renderNodes(child, innerLines, maxInlineOptions);
+        if (
+          innerLines.length > 0 ||
+          /^## (?:dialog|alertdialog|alert|form|article|tablist) "/.test(headingLine)
+        ) {
+          lines.push(headingLine, ...innerLines);
         }
+      } else {
+        if (child.name && !AREA_ROLE_RE.test(child.role) && !/^RootWebArea$|^Iframe$/i.test(child.role)) {
+          if (!compactKey(textsOf(child).join(' ')).includes(compactKey(child.name))) {
+            lines.push(child.name);
+          }
+        }
+        renderNodes(child, lines, maxInlineOptions);
       }
-      renderNodes(child, lines, maxInlineOptions);
     }
   }
   flush();
@@ -801,7 +812,7 @@ function tidyOutlineLines(rawLines: string[]): string[] {
     const next = lines[i + 1];
     if (
       line.startsWith('## ') &&
-      (!next || next.startsWith('## ')) &&
+      !next &&
       !/^## (?:dialog|alertdialog|alert|form|article|tablist) "/.test(line)
     ) {
       continue;
