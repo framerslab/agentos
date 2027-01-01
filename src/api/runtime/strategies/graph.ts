@@ -162,6 +162,7 @@ export function compileGraph(
     stream(prompt, opts) {
       const startMs = Date.now();
       const ledger = newLedger();
+      let answer = '';
 
       async function* streamGenerator(): AsyncGenerator<AgencyStreamPart> {
         const outputs = new Map<string, string>();
@@ -175,13 +176,14 @@ export function compileGraph(
               name, agent: agents[name], ...seatInput(name, prompt, outputs), opts, endsOnThrow: true,
             });
             outputs.set(name, seat.status === 'ran' ? seat.text : '[skipped by HITL]');
+            if (seat.status === 'ran') answer = seat.answer;
           }
         }
 
         yield { type: 'agent-end' as const, agent: '__agency__', output: '', durationMs: Date.now() - startMs };
       }
 
-      return teamStream(streamGenerator(), ledger);
+      return teamStream(streamGenerator(), ledger, () => answer);
     },
   };
 }

@@ -305,10 +305,14 @@ export async function* streamSeat(
 export function teamStream(
   parts: AsyncIterable<AgencyStreamPart>,
   ledger: SeatLedger,
+  answer: () => string,
 ): CompiledStrategyStreamResult & { toolCalls: Promise<never[]> } {
   const replay = createBufferedAsyncReplay(parts);
   const done = replay.ensureDraining();
+  const settled = done.then(answer);
+  void settled.catch(() => undefined);
   return {
+    answer: settled,
     textStream: (async function* () {
       for await (const part of replay.iterable) {
         if (part.type === 'text') yield part.text;

@@ -1,7 +1,8 @@
 /** Run the real strategies and provider with scripted HTTP replies. */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { z } from 'zod';
 import { agency } from '../agency.js';
-import { agent } from '../agent.js';
+import { agent, type AgentOptions } from '../agent.js';
 import type { AgencyCallbacks, AgencySeatConfig, AgencyStreamPart, AgentCallRecord } from '../types.js';
 import { seatHealthId } from '../runtime/pool/resolve.js';
 import { globalLLMProviderHealth } from '../../core/safety/LLMProviderHealthRegistry.js';
@@ -336,4 +337,87 @@ describe('panel seats', () => {
     expect(requests.map(r => r.seat)).toEqual(['b']);
     expect(requests[0].tools).toContain('lookup');
   });
+});
+
+const output = z.object({ draft: z.number() });
+const first = '{"draft":1}';
+const last = '{"draft":2}';
+
+describe.each(['sequential', 'graph'] as const)('%s structured output', strategy => {
+  it('parses the last answer and keeps both seats in the stream', async () => {
+    answer = r => r.seat === 'a' ? first : last;
+    const team = agency({ ...base, strategy, agents: pair, output });
+    const whole = await team.generate(prompt);
+    expect(whole.parsed).toEqual({ draft: 2 });
+    const stream = team.stream(prompt);
+    const parts = await drain(stream.fullStream);
+    expect(await stream.text).toBe(first + last);
+    expect(await stream.parsed).toEqual(whole.parsed);
+    expect((await stream.result).parsed).toEqual(whole.parsed);
+    expect(parts.find(p => p.type === 'final-output')).toMatchObject({ text: first + last, parsed: { draft: 2 } });
+  });
+
+  it('parses a replacement from the final approval', async () => {
+    answer = r => r.seat === 'a' ? first : last;
+    const team = agency({
+      ...base, strategy, agents: pair, output,
+      hitl: { approvals: { beforeReturn: true }, handler: async () => ({
+        approved: true, modifications: { output: '{"draft":9}' },
+      }) },
+    });
+    expect(await team.stream(prompt).parsed).toEqual({ draft: 9 });
+  });
+
+  it('reads the last tool step even when an earlier step also wrote a draft', async () => {
+    answer = r => {
+      if (r.seat === 'a') return 'Notes';
+      if (r.messages.includes('"role":"tool"')) return last;
+      return streamedReply([
+        { role: 'assistant', content: first },
+        { tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'lookup', arguments: '' } }] },
+        { tool_calls: [{ index: 0, function: { arguments: '{}' } }] },
+      ], 'tool_calls');
+    };
+    const b: AgencySeatConfig = {
+      ...pair.b, tools: { lookup: { description: 'Read a page.', execute: async () => 'page' } },
+    };
+    const stream = agency({ ...base, strategy, agents: { ...pair, b }, output }).stream(prompt);
+    expect(await stream.parsed).toEqual({ draft: 2 });
+    expect((await stream.agentCalls)[1].output).toBe(first + last);
+    expect(requests.map(r => r.seat)).toEqual(['a', 'b', 'b']);
+  });
+
+  it('parses the answer rewritten by a seat hook while keeping its original parts', async () => {
+    answer = r => r.seat === 'a' ? 'Notes' : first;
+    const options: AgentOptions = {
+      ...base, instructions: 'You sit at desk b.', fallbackProviders: [],
+      onAfterGeneration: async step => ({ ...step, text: last }),
+    };
+    const b = Object.assign(agent(options), { dependsOn: ['a'] });
+    const stream = agency({ ...base, strategy, agents: { ...pair, b }, output }).stream(prompt);
+    expect(await stream.parsed).toEqual({ draft: 2 });
+    expect(await stream.text).toBe('Notes' + first);
+  });
+
+  it('leaves an invalid last answer unparsed without a retry or a return to the draft', async () => {
+    answer = r => r.seat === 'a' ? first : 'No draft.';
+    const stream = agency({ ...base, strategy, agents: pair, output }).stream(prompt);
+    expect(await stream.parsed).toBeUndefined();
+    expect(requests.map(r => r.seat)).toEqual(['a', 'b']);
+  });
+});
+
+it('uses the last saved answer when a streamed run resumes at final approval', async () => {
+  answer = r => r.seat === 'a' ? first : last;
+  const checkpointStore = new InMemoryCheckpointStore();
+  const options = { ...base, strategy: 'sequential' as const, agents: pair, output, checkpointStore };
+  const pause = new Error('approval unavailable');
+  const stream = agency({
+    ...options, hitl: { approvals: { beforeReturn: true }, handler: async () => { throw pause; } },
+  }).stream(prompt);
+  await expect(stream.result).rejects.toBe(pause);
+  const resumed = await agency(options).resume(stream.runId!);
+  expect(resumed.text).toBe(first + last);
+  expect(resumed.parsed).toEqual({ draft: 2 });
+  expect(requests.map(r => r.seat)).toEqual(['a', 'b']);
 });

@@ -31,12 +31,11 @@ Use the right one for the job:
 - `agentCalls`
   - Finalized per-agent ledger for the streamed run.
 - `parsed`
-  - Final structured payload when `output` is configured, parsed from the
-    finalized `text`: after a `beforeReturn` approval that replaces the text,
-    from the replacement, and `undefined` when that text does not match the
-    schema. A stream runs no validation retry: where `generate()` repeats a
-    run whose reply does not match, `stream()` finalizes the one run it
-    streamed.
+  - When `output` is configured, `sequential` and `graph` parse the last
+    agent's answer, as `generate()` does. Other strategies parse the finalized
+    `text`. If a `beforeReturn` approval replaces the text, every strategy
+    parses the replacement. A mismatch leaves `parsed` undefined. A stream
+    runs no validation retry.
 
 ## Recommended Usage
 
@@ -123,9 +122,9 @@ That means:
   hierarchical manager, so it streams this way too.
 
 In `sequential` and `graph`, `textStream` carries the text of every agent in
-turn, not only the last one, and the streamed `text` joins all of it in
-order. `generate()` returns the last agent's text instead (for `graph`, the
-last agent of the final tier).
+turn, and the streamed `text` joins all of it in order. `generate()` returns
+the last agent's answer (in tier order for `graph`). A stream reads `parsed`
+from that same answer unless a `beforeReturn` approval replaces the text.
 
 ## Guarantees
 

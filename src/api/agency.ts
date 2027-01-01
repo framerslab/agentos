@@ -555,7 +555,7 @@ export function agency(opts: AgencyOptions): AgencyInstance {
    * `agency_no_seat_answered` line when no seat answered), this agency's own
    * ledger, the pool's mask, the output guardrails, the usage bill and the
    * limit check, the `beforeReturn` approval, the mask over a replacement it
-   * carries, the output schema's parse of the text the caller receives, the
+   * carries, the output schema's parse of the approved answer, the
    * `final-output` part, `agentEnd` and the provenance record.
    * `generate()` and a session's `send()` call it once for each attempt of
    * the validation retry; `stream()` and a session's `stream()` call it once.
@@ -566,6 +566,7 @@ export function agency(opts: AgencyOptions): AgencyInstance {
    * @param streamPartBuffer - Under `stream()`, where the approval and final-output parts go.
    * @param seated - This call's seating, in an agency with a pool or a panel.
    * @param run - The saved run, if this agency uses a store.
+   * @param answer - The last seat's answer when the stream carries every seat's text.
    * @returns The finalized result; a new object when the approval carries a replacement.
    */
   const finalizeExecutionResult = async (
@@ -575,6 +576,7 @@ export function agency(opts: AgencyOptions): AgencyInstance {
     streamPartBuffer?: AgencyStreamPart[],
     seated?: SeatedRoster,
     run?: ReturnType<typeof openRun>,
+    answer?: string,
   ): Promise<FinalizedExecutionResult> => {
     const guardConfig = normalizeGuardrails(opts.guardrails);
     const outputGuards = guardConfig?.output ?? [];
@@ -650,9 +652,8 @@ export function agency(opts: AgencyOptions): AgencyInstance {
       approvedResult.text = mask.text(approvedResult.text);
     }
 
-    // The output schema is read from the text the caller receives: the
-    // approval's replacement when it carries one, else the strategy's text
-    // after the output guardrails. A text the approval replaced is marked
+    // An approval's replacement takes precedence over the last seat's answer
+    // even when the stream carries every seat's text. A replacement is marked
     // for the validation retry in generate(), which returns it as it is. A
     // replacement equal to the strategy's text (an approver that sends the
     // text back unedited; in a pooled agency, read after the mask above) is
@@ -662,7 +663,10 @@ export function agency(opts: AgencyOptions): AgencyInstance {
     const replacedText = approvedResult !== finalized && approvedResult.text !== finalized.text;
     if (replacedText) replacedByApproval.add(approvedResult);
     if (opts.output) {
-      approvedResult.parsed = parseStructuredOutput((approvedResult.text as string) ?? '', opts.output);
+      const text = answer !== undefined && !replacedText
+        ? (pooled ? mask.text(answer) : answer)
+        : (approvedResult.text as string) ?? '';
+      approvedResult.parsed = parseStructuredOutput(text, opts.output);
       // A replacement that does not match is returned with parsed undefined
       // and runs no validation retry; the line says why.
       if (replacedText && approvedResult.parsed === undefined) {
@@ -895,6 +899,7 @@ export function agency(opts: AgencyOptions): AgencyInstance {
       // through the parts. A strategy's whole result is read only by the
       // finalized result, after the parts.
       void Promise.resolve(streamResult.text).catch(() => undefined);
+      void Promise.resolve(streamResult.answer).catch(() => undefined);
       void Promise.resolve(streamResult.result).catch(() => undefined);
       return streamResult;
     })();
@@ -994,7 +999,8 @@ export function agency(opts: AgencyOptions): AgencyInstance {
           billUsage(result.usage, sessionId, run);
           throw slot.error;
         }
-        const finalized = await finalizeExecutionResult(result, start, sessionId, postStreamParts, seatedRef.seated, run);
+        const answer = streamResult.answer ? await streamResult.answer : undefined;
+        const finalized = await finalizeExecutionResult(result, start, sessionId, postStreamParts, seatedRef.seated, run, answer);
         if (run) await run.end();
         slot.settled = true;
         return finalized;

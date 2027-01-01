@@ -923,9 +923,9 @@ it. Knowing an id grants no permission.
 Pass the run id or its newest checkpoint id to `resume()`. It returns a result
 even for a run started with `stream()`. In that case the remaining seats stream
 and the result joins all the seats' text in order. For `generate()` it uses the
-last answer. A resume finishes one pass. If the text fails the current
-`output` schema, `parsed` is `undefined`. Only an initial call can retry the
-whole roster with a revised prompt.
+last answer. A resume finishes one pass. If the last seat's answer fails
+the current `output` schema, `parsed` is `undefined`. Only an initial call
+can retry the whole roster with a revised prompt.
 Before any callback runs, `resume()` rejects a record that lists a completed
 seat twice or has missing or nonnumeric usage counts.
 
@@ -1615,13 +1615,15 @@ a session's `stream()` finalize the one run they streamed and repeat nothing:
 a reply that does not match leaves `parsed` `undefined`. A member's own
 `output` is not read.
 
-The text parsed is the one the caller receives: the final text after the
-output guardrails and a `beforeReturn` approval. When the approval's
-`modifications.output` replaces the final text, `parsed` is read from the
-replacement. A replacement that does not match the schema is returned as it
-is, with `parsed` `undefined`, and `generate()` does not repeat the run: a
-retry would throw the approver's text away and ask for the approval again. A
-replacement equal to the strategy's text, an approver handing the text back
+The agency normally parses the final text after output guardrails and
+`beforeReturn` approval. A `sequential` or `graph` stream joins every agent's
+text but parses the last agent's answer, as `generate()` does. In every
+strategy, a replacement in `modifications.output` takes precedence. If the
+replacement fails the schema, the agency returns it with `parsed` set to
+`undefined`. `generate()` skips the retry because it would discard the
+approver's text and ask for approval again.
+
+A replacement equal to the strategy's text, an approver handing the text back
 unedited, replaces nothing and counts as an approval without modifications:
 under `generate()` a text that does not match is retried, and the approval is
 asked for the new attempt; under `stream()` it is returned with `parsed`

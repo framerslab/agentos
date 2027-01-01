@@ -123,13 +123,14 @@ export function compileSequential(
        */
       const startMs = Date.now();
       const ledger = newLedger(pass?.restored?.seats);
+      const last = ledger.agentCalls[ledger.agentCalls.length - 1];
+      let answer = last?.output ?? '';
 
       /**
        * Internal generator that drives the sequential run and yields
        * structured {@link AgencyStreamPart} events.
        */
       async function* streamGenerator(): AsyncGenerator<AgencyStreamPart> {
-        const last = ledger.agentCalls[ledger.agentCalls.length - 1];
         let currentPrompt = last ? nextInput(prompt, last.agent, last.output) : prompt;
         // The output the next agent's input writes after the task, as under execute().
         let previousOutput = last?.output ?? '';
@@ -145,6 +146,7 @@ export function compileSequential(
           });
           if (seat.ended) return;
           if (seat.status !== 'ran') continue;
+          answer = seat.answer;
           finalText = seat.text;
           currentPrompt = nextInput(prompt, name, seat.text);
           previousOutput = seat.text;
@@ -160,7 +162,7 @@ export function compileSequential(
         };
       }
 
-      return teamStream(streamGenerator(), ledger);
+      return teamStream(streamGenerator(), ledger, () => answer);
     },
   };
 }
