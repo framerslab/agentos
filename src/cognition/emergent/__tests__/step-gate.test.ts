@@ -194,7 +194,7 @@ describe('ComposableToolBuilder with a gate', () => {
     const tools = new Map<string, ITool>([['send', tool('send', true, sent)], ['read', tool('read', false)]]);
     const builder = new ComposableToolBuilder(createStepGate({
       resolve: (name) => tools.get(name),
-      permissionManager: { isExecutionAllowed: async ({ tool }) => ({ isAllowed: tool.name === 'send' }) },
+      permissionManager: { hasPersonaToolList: () => true, isExecutionAllowed: async ({ tool }) => ({ isAllowed: tool.name === 'send' }) },
     }));
     builder.bind({ sideEffectingTools: ['send'] });
     const result = await builder.build('t', 't', {}, spec).execute({ text: 'hi' }, ctx);

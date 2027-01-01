@@ -1360,6 +1360,7 @@ export class AgentOS implements IAgentOS {
         { builtInTools: false },
       );
       this.toolOrchestrator = new ToolOrchestrator();
+      this.toolOrchestrator.getPersonaCapabilities = (id) => this.gmiManager?.getPersonaDefinition(id)?.allowedCapabilities;
       // The emergent judge's provider: the default provider when each review request is sent. The request and the
       // provider its trace names both read it through this one function.
       const judgeProvider = () => this.modelProviderManager.getDefaultProvider();

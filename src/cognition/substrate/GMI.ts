@@ -211,6 +211,14 @@ function namedToolChoice(choice: unknown): string | undefined {
   return typeof name === 'string' ? name : undefined;
 }
 
+/** An allowed_tools choice can carry the function list directly or under allowed_tools. */
+function toolChoiceNames(choice: unknown): string[] {
+  const value = choice as { type?: string; allowed_tools?: { tools?: unknown }; tools?: unknown } | undefined;
+  const tools = value?.type === 'allowed_tools' ? value.allowed_tools?.tools ?? value.tools : undefined;
+  return (Array.isArray(tools) ? tools : [choice]).map(namedToolChoice)
+    .filter((name): name is string => name !== undefined);
+}
+
 /** Pick only the options this source sets so the provider can supply its defaults. */
 function pickCompletionOptions(source: Record<string, unknown> | undefined): Partial<ModelCompletionOptions> {
   const picked: Record<string, unknown> = {};
@@ -2897,13 +2905,8 @@ export class GMI implements IGMI {
         const completion = { ...pickCompletionOptions(personaOptions), ...pickCompletionOptions(turnOptions) };
         const choice = (turnOptions.toolChoice as ModelCompletionOptions['toolChoice'])
           ?? (personaOptions.toolChoice as ModelCompletionOptions['toolChoice']) ?? 'auto';
-        // The full runtime owns the tool catalog. The agent and gmi APIs use the completion gateway.
-        const forced = gateway ? [] : [namedToolChoice(choice), namedToolChoice(completion.customModelParams?.tool_choice)]
-          .filter((name): name is string => name !== undefined);
-        if (!gateway && completion.customModelParams && typeof completion.customModelParams === 'object' && 'tools' in completion.customModelParams) {
-          const { tools: _tools, ...params } = completion.customModelParams;
-          completion.customModelParams = params;
-        }
+        const restricted = !gateway && this.toolOrchestrator.hasPersonaToolList?.(this.activePersona.id);
+        const forced = restricted ? [choice, completion.customModelParams?.tool_choice].flatMap(toolChoiceNames) : [];
         const plannedToolFailureMode =
           turnInput.metadata?.executionPolicy?.toolFailureMode === 'fail_closed'
             ? 'fail_closed'
@@ -2914,11 +2917,12 @@ export class GMI implements IGMI {
             : 'all';
         const capabilityDiscoveryResult = turnInput.metadata?.capabilityDiscovery?.result;
 
-        let toolsForLLM = schemaRepairPrompt !== undefined ? [] : await this.toolOrchestrator.listAvailableTools({
+        const caller = {
           personaId: this.activePersona.id,
           personaCapabilities: this.activePersona.allowedCapabilities || [],
           userContext: this.currentUserContext,
-        });
+        };
+        let toolsForLLM = schemaRepairPrompt !== undefined ? [] : await this.toolOrchestrator.listAvailableTools(caller);
         if (
           schemaRepairPrompt === undefined &&
           forced.length === 0 &&
@@ -2928,11 +2932,7 @@ export class GMI implements IGMI {
         ) {
           const discoveredTools = await this.toolOrchestrator.listDiscoveredTools(
             capabilityDiscoveryResult,
-            {
-              personaId: this.activePersona.id,
-              personaCapabilities: this.activePersona.allowedCapabilities || [],
-              userContext: this.currentUserContext,
-            },
+            caller,
           );
           if (discoveredTools.length > 0) {
             toolsForLLM = discoveredTools;
@@ -2940,8 +2940,16 @@ export class GMI implements IGMI {
         }
 
         if (schemaRepairPrompt === undefined) {
+          let catalog: Set<string> | undefined;
           for (const name of forced) {
-            if (!toolsForLLM.some((tool) => tool.name === name)) {
+            if (toolsForLLM.some((tool) => tool.name === name)) continue;
+            // A seat can inherit a choice for a tool in the shared registry but outside its own catalog.
+            catalog ??= new Set((await this.toolOrchestrator.listAvailableTools()).map((tool) => tool.name));
+            if (!catalog.has(name)) continue;
+            const tool = await this.toolOrchestrator.getTool(name);
+            if (!tool) continue;
+            const permission = await this.toolOrchestrator.checkToolPermission?.({ ...caller, tool });
+            if (permission?.isAllowed === false && permission.details?.checkType === 'personaToolIds') {
               throw new GMIError(`Tool choice '${name}' is unavailable to persona '${this.activePersona.id}'.`, GMIErrorCode.PERMISSION_DENIED);
             }
           }
@@ -2972,6 +2980,13 @@ export class GMI implements IGMI {
           ...(providerUserId ? { userId: providerUserId } : {}),
           stream: true,
         };
+        // Only a restricted persona needs the runtime catalog to take precedence over the host's.
+        const custom = completion.customModelParams;
+        if (restricted && custom && typeof custom === 'object' && 'tools' in custom) {
+          const { tools: _tools, ...params } = custom;
+          if (!toolsForLLM.length) delete params.tool_choice;
+          llmOptions.customModelParams = params;
+        }
         // A schema travels to the gateway, which lowers it per hop; it is not a provider option.
         const responseSchema = (turnOptions.responseSchema as ZodType | undefined) ?? structuredReply?.zod;
         const schemaName = (turnOptions.schemaName as string | undefined) ?? (structuredReply && responseSchema === structuredReply.zod ? structuredReply.name : undefined);
@@ -3219,7 +3234,7 @@ export class GMI implements IGMI {
           stepMemoryContextText = hopMemoryText || undefined;
           // Asked per hop: a fallback hop to another provider or model rebuilds the prompt for its own target, and
           // with the options the gateway sends that hop (a fallback entry's own `cache` replaces the turn's there).
-          const systemCacheMarker = systemCacheMarkerFor(modelTargetInfo, hopOptions);
+          const systemCacheMarker = systemCacheMarkerFor(modelTargetInfo, restricted ? completion : hopOptions);
           const hopComponents: PromptComponents = {
             ...hopBase,
             ...(systemCacheMarker ? { systemCacheMarker } : {}),

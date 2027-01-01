@@ -3,6 +3,9 @@ import { processRequestWithRegisteredTools } from '../runtime/processRequestWith
 import { resumeExternalToolRequestWithRegisteredTools } from '../runtime/resumeExternalToolRequestWithRegisteredTools.js';
 import { AgentOSResponseChunkType, type AgentOSResponse } from '../types/AgentOSResponse.js';
 import { AgentOS, type AgentOSConfig } from '../AgentOS.js';
+import { ComposableToolBuilder } from '../../cognition/emergent/ComposableToolBuilder.js';
+import { createStepGate } from '../../cognition/emergent/StepGate.js';
+import { echoTool } from '../../cognition/emergent/__tests__/helpers/forge-host.js';
 import { reply, script, systemTextOf, type ProviderScript } from './helpers/stubProviders.js';
 import { APPROVED_JSON, sandboxArgs } from '../../cognition/emergent/__tests__/helpers/forge-trace-harness.js';
 
@@ -11,7 +14,15 @@ vi.mock('../../core/llm/providers/implementations/OpenAIProvider', async (import
   OpenAIProvider: (await import('./helpers/stubProviders.js')).stubProviderClass('openai'),
 }));
 
-vi.mock('@framers/agentos-extensions-registry', () => ({ TOOL_CATALOG: [] }));
+vi.mock('@framers/agentos-extensions-registry', () => ({
+  SECRET_ENV_MAP: {},
+  TOOL_CATALOG: [{
+    name: 'reports',
+    createPack: () => ({
+      descriptors: ['find_report', 'read_report'].map((id) => ({ kind: 'tool', id, payload: echoTool(id) })),
+    }),
+  }],
+}));
 
 let runtime: AgentOS | undefined;
 const exportReport = vi.fn(async () => 'Exported.');
@@ -98,6 +109,28 @@ describe('Persona tool lists', () => {
     expect(offered(first)).toEqual(['export_report', 'open_ticket', 'search_docs']);
   });
 
+  it.each([
+    { toolIds: undefined, allowed: true },
+    { toolIds: [], allowed: true },
+    { toolIds: ['research', 'search'], allowed: true },
+    { toolIds: ['research'], allowed: false },
+  ])('leaves step resolution to the host with toolIds $toolIds', async ({ toolIds, allowed }) => {
+    const search = echoTool('search');
+    const execute = vi.spyOn(search, 'execute');
+    const builder = new ComposableToolBuilder(createStepGate({ resolve: (name) => name === 'search' ? search : undefined }));
+    const research = builder.build('research', 'Research a topic.', search.inputSchema, {
+      mode: 'compose', steps: [{ name: 'lookup', tool: 'search', inputMapping: { text: '$input.text' } }],
+    });
+    const [first, next] = await turn(toolIds, [
+      reply.tools([{ id: 'run', name: 'research', args: { text: 'topic' } }]),
+      reply.text('Done.'),
+    ], { tools: { research } });
+    expect(offered(first)).toEqual(allowed ? ['research'] : []);
+    expect(execute).toHaveBeenCalledTimes(allowed ? 1 : 0);
+    expect(next.messages.find((message) => message.tool_call_id === 'run')?.content)
+      .toContain(allowed ? 'topic' : "'search' is not among them");
+  });
+
   it("uses the host's list when the host supplies one", async () => {
     const [first] = await turn(['open_ticket'], [reply.text('Done.')], {
       toolPermissionManagerConfig: { personaToolIds: (id) => id === 'support' ? ['search_docs'] : undefined },
@@ -142,21 +175,25 @@ describe('Persona tool lists', () => {
     expect(tools.map((tool) => tool.name)).toEqual(['search_docs']);
   });
 
-  it('returns refusals to both live and resumed registered tool calls under the current policy', async () => {
-    let allowed = ['export_report'];
-    await turn(undefined, [reply.text('Ready.')], {
-      toolPermissionManagerConfig: { personaToolIds: () => allowed },
-    });
+  it('keeps an omitted list unrestricted after a caller assigns one to a returned definition', async () => {
+    const model = await start(undefined, [reply.text('Done.')]);
+    const manager = runtime!.getGMIManager();
+    manager.getPersonaDefinition('support')!.toolIds = ['search_docs'];
+    expect(manager.personaToolIds('support')).toBeUndefined();
+    await consume(runtime!.processRequest(input));
+    expect(offered(model.seen.find((call) => call.streamed)!)).toEqual(['export_report', 'open_ticket', 'search_docs']);
+  });
+
+  function registeredCall() {
     const pending = {
       streamId: 'stream', sessionId: 'session', conversationId: 'conversation', userId: 'user',
       personaId: 'support', gmiInstanceId: 'gmi', requestedAt: new Date().toISOString(),
-      toolCalls: [{ id: 'call', name: 'export_report', arguments: {} }],
+      toolCalls: [{ id: 'call', name: 'export_report', arguments: { text: 'report' } }],
     };
     const handleToolResult = vi.fn(async function* () {});
     const resumeExternalToolRequest = vi.fn(async function* () {});
     const host = {
       getToolOrchestrator: () => runtime!.getToolOrchestrator(),
-      getGMIManager: () => runtime!.getGMIManager(),
       async *processRequest(): AsyncGenerator<AgentOSResponse, void, undefined> {
         yield {
           ...pending, type: AgentOSResponseChunkType.TOOL_CALL_REQUEST, timestamp: pending.requestedAt,
@@ -166,6 +203,46 @@ describe('Persona tool lists', () => {
       handleToolResult,
       resumeExternalToolRequest,
     };
+    return { host, pending, handleToolResult, resumeExternalToolRequest };
+  }
+
+  it.each([
+    { strictCapabilityChecking: true, allowedCapabilities: ['reading'], toolIds: [], allowed: true },
+    { strictCapabilityChecking: true, allowedCapabilities: [], toolIds: [], allowed: false },
+    { strictCapabilityChecking: false, allowedCapabilities: [], toolIds: [], allowed: true },
+    { strictCapabilityChecking: false, allowedCapabilities: [], toolIds: ['search_docs'], allowed: false },
+  ])('uses the persona capabilities for listings and registered calls with %j', async ({ strictCapabilityChecking, allowedCapabilities, toolIds, allowed }) => {
+    const report = { ...echoTool('export_report'), requiredCapabilities: ['reading'] };
+    const execute = vi.spyOn(report, 'execute');
+    await start(toolIds, [], {
+      personas: [{
+        id: 'support', name: 'Support', version: '1.0.0', description: 'Handles support requests.',
+        baseSystemPrompt: 'Help the customer.', allowedCapabilities, toolIds,
+      }],
+      tools: { export_report: report },
+      toolPermissionManagerConfig: { strictCapabilityChecking },
+    });
+    const orchestrator = runtime!.getToolOrchestrator();
+    const tools = await orchestrator.listAvailableTools({ personaId: 'support' });
+    expect(tools.map((tool) => tool.name)).toEqual(allowed ? ['export_report'] : []);
+    if (strictCapabilityChecking) {
+      expect(await orchestrator.listAvailableTools({ personaId: 'support', personaCapabilities: [] })).toEqual([]);
+    }
+    const { host, pending, handleToolResult, resumeExternalToolRequest } = registeredCall();
+    await consume(processRequestWithRegisteredTools(host, { ...pending, textInput: 'Please help.' }));
+    await consume(resumeExternalToolRequestWithRegisteredTools(host, pending));
+    expect(handleToolResult).toHaveBeenCalledWith('stream', 'call', 'export_report',
+      allowed ? { text: 'report' } : null, allowed, allowed ? undefined : expect.stringContaining(toolIds.length ? 'toolIds' : 'reading'));
+    expect(resumeExternalToolRequest).toHaveBeenCalledWith(pending, [expect.objectContaining({ isSuccess: allowed })], {});
+    expect(execute).toHaveBeenCalledTimes(allowed ? 2 : 0);
+  });
+
+  it('returns refusals to both live and resumed registered tool calls under the current policy', async () => {
+    let allowed = ['export_report'];
+    await turn(undefined, [reply.text('Ready.')], {
+      toolPermissionManagerConfig: { personaToolIds: () => allowed },
+    });
+    const { host, pending, handleToolResult, resumeExternalToolRequest } = registeredCall();
     allowed = ['search_docs'];
     await consume(processRequestWithRegisteredTools(host, { ...pending, textInput: 'Please help.' }));
     const refused = expect.stringContaining("persona 'support'");
@@ -222,15 +299,53 @@ describe('Persona tool lists', () => {
     expect(prompt).toContain('Search the docs.');
     expect(prompt).not.toMatch(/export_report|Export a report|open_ticket|ledger|load_capability_extension/);
     expect(offered(first)).toEqual(['discover_capabilities', 'search_docs']);
+    expect(JSON.stringify(first.options.tools)).not.toContain('load_capability_extension');
     const found = next.messages.find((message) => message.tool_call_id === 'find')?.content;
     expect(found).toContain('Search the docs.');
     expect(found).not.toMatch(/export_report|Export a report|open_ticket|ledger/);
+  });
+
+  it('shows only permitted names from a newly loaded pack', async () => {
+    const [first, next] = await turn(['load_capability_extension', 'find_report'], [
+      reply.tools([{ id: 'load', name: 'load_capability_extension', args: { extensionId: 'reports' } }]),
+      reply.text('Done.'),
+    ], { turnPlanning: { enabled: true, discovery: { enabled: true, registerMetaTool: true } } });
+    expect(JSON.stringify(first.options.tools)).not.toContain('discover_capabilities');
+    expect(await runtime!.getToolOrchestrator().getTool('read_report')).toBeDefined();
+    const result = next.messages.find((message) => message.tool_call_id === 'load')?.content;
+    expect(result).toContain('find_report');
+    expect(result).not.toContain('read_report');
+  });
+
+  it.each([{ toolIds: undefined }, { toolIds: [] }])('keeps the whole category summary with one match and toolIds $toolIds', async ({ toolIds }) => {
+    const [first] = await turn(toolIds, [reply.text('Done.')], {
+      tools: {
+        search_docs: { ...echoTool('search_docs'), category: 'manuals' },
+        open_ticket: { ...echoTool('open_ticket'), category: 'requests' },
+      },
+      turnPlanning: { enabled: true, discovery: {
+        enabled: true, registerMetaTool: true, defaultKind: 'tool',
+        config: { tier1MinRelevance: -1, tier1TopK: 1, tier2TopK: 1, useGraphReranking: false },
+      } },
+    });
+    expect(offered(first).filter((name) => ['search_docs', 'open_ticket'].includes(name))).toHaveLength(1);
+    const prompt = systemTextOf(first.messages);
+    expect(prompt).toContain('- Manuals: search_docs (1)');
+    expect(prompt).toContain('- Requests: open_ticket (1)');
+    expect(prompt).toContain('Use discover_capabilities tool to get details on any capability.');
+    expect(prompt).toContain('Use load_capability_extension to activate a loadable curated extension at runtime.');
+    expect(JSON.stringify(first.options.tools)).toContain('activated at runtime with load_capability_extension.');
+    expect(JSON.stringify(first.options.tools)).toContain('Use after discover_capabilities returns a loadable extension');
   });
 
   it.each([
     { toolChoice: { type: 'function', function: { name: 'export_report' } } },
     { toolChoice: { type: 'tool', name: 'export_report' } },
     { toolChoice: 'export_report' },
+    { toolChoice: { type: 'allowed_tools', allowed_tools: { mode: 'required', tools: [
+      { type: 'function', function: { name: 'search_docs' } },
+      { type: 'function', function: { name: 'export_report' } },
+    ] } } },
   ])('reports an unavailable forced tool $toolChoice before the model call', async ({ toolChoice }) => {
     const model = await start(['search_docs'], [reply.text('Done.')], {}, { toolChoice });
     const errors: string[] = [];
@@ -239,6 +354,46 @@ describe('Persona tool lists', () => {
     }
     expect(errors.join(' ')).toContain('export_report');
     expect(model.seen).toHaveLength(0);
+  });
+
+  it('checks the names in a flat allowed_tools choice in custom parameters', async () => {
+    const tool_choice = { type: 'allowed_tools', mode: 'required', tools: [{ type: 'function', name: 'export_report' }] };
+    const model = await start(['search_docs'], [], {}, { customModelParams: { tool_choice } });
+    const errors: string[] = [];
+    for await (const chunk of runtime!.processRequest(input)) {
+      if (chunk.type === AgentOSResponseChunkType.ERROR) errors.push(chunk.message);
+    }
+    expect(errors.join(' ')).toContain('export_report');
+    expect(model.seen).toHaveLength(0);
+  });
+
+  it.each([false, true])('omits the inherited choice on a tool-free seat with a host list of %s', async (restricted) => {
+    const toolChoice = { type: 'function', function: { name: 'launch_agency' } };
+    const [lead, writer, next] = await turn(undefined, [
+      reply.tools([{ id: 'launch', name: 'launch_agency', args: {
+        goal: 'Draft the reply.', seats: [{ role: 'writer', instructions: 'Write a reply.' }],
+      } }]),
+      reply.text('Drafted.'),
+      reply.text('Done.'),
+    ], {
+      agencies: { launch: true },
+      toolPermissionManagerConfig: { personaToolIds: (id) => restricted && id !== 'support' ? ['search_docs'] : undefined },
+      personas: [{
+        id: 'support', name: 'Support', version: '1.0.0', description: 'Handles support requests.',
+        baseSystemPrompt: 'Help the customer.', allowedCapabilities: ['agency:launch'],
+        defaultProviderId: 'openai', defaultModelId: 'stub-model', defaultModelCompletionOptions: { toolChoice },
+      }],
+    });
+    expect(lead.options.toolChoice).toEqual(toolChoice);
+    expect(writer.options.tools).toBeUndefined();
+    expect(writer.options.toolChoice).toBeUndefined();
+    expect(next.messages.find((message) => message.tool_call_id === 'launch')?.content).toContain('"status":"completed"');
+  });
+
+  it('omits a named choice that has no registration even when the persona has a list', async () => {
+    const model = await start(['search_docs'], [reply.text('Done.')], { tools: {} }, { toolChoice: 'launch_agency' });
+    await consume(runtime!.processRequest(input));
+    expect(model.seen.find((call) => call.streamed)!.options.toolChoice).toBeUndefined();
   });
 
   it('refuses a request choice when the persona has no available tools', async () => {
@@ -266,6 +421,21 @@ describe('Persona tool lists', () => {
     expect(offered(first)).toEqual(['search_docs']);
     expect(first.options.customModelParams).toEqual({ seed: 42 });
     expect(customModelParams.tools).toHaveLength(1);
+  });
+
+  it.each([
+    { toolIds: ['search_docs'], restricted: true },
+    { toolIds: [], restricted: false },
+    { toolIds: undefined, restricted: false },
+  ])('keeps the raw choice only with its tools for toolIds $toolIds', async ({ toolIds, restricted }) => {
+    const customModelParams = { seed: 42, tools: [{ type: 'function', function: { name: 'lookup' } }], tool_choice: 'auto' };
+    const model = await start(toolIds, [reply.text('Done.')], { tools: {} }, { customModelParams });
+    await consume(runtime!.processRequest(input));
+    const { options } = model.seen.find((call) => call.streamed)!;
+    expect(options.tools).toBeUndefined();
+    expect(options.toolChoice).toBeUndefined();
+    expect(options.customModelParams).toEqual(restricted ? { seed: 42 } : customModelParams);
+    expect(customModelParams.tool_choice).toBe('auto');
   });
 
   it.each([false, true])('checks personality adaptation during self evaluation with permission %s', async (permitted) => {

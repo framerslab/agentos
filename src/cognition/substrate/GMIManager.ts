@@ -202,6 +202,7 @@ export class GMIManager {
     Pick<GMIManagerConfig, 'defaultGMIBaseConfigDefaults' | 'personaValidationStrict' | 'cognitiveMemoryFactory' | 'learningLayer' | 'agencySeatPromptEngineConfig'>;
   private personaLoader: IPersonaLoader;
   private allPersonaDefinitions: Map<string, IPersonaDefinition>;
+  private readonly loadedToolIds = new Map<string, readonly string[] | undefined>();
   private allPersonaRecords: Map<string, LoadedPersonaRecord>;
   public activeGMIs: Map<string, IGMI>;
   public gmiSessionMap: Map<string, string>;
@@ -426,6 +427,7 @@ export class GMIManager {
     try {
       const loadedDefs = await this.personaLoader.loadAllPersonaDefinitions();
       this.allPersonaDefinitions.clear();
+      this.loadedToolIds.clear();
       loadedDefs.forEach(persona => {
         if (persona && persona.id) {
           // Every loader's definitions are normalized here, a host's own IPersonaLoader included, so a stored
@@ -440,6 +442,8 @@ export class GMIManager {
             return;
           }
           this.allPersonaDefinitions.set(persona.id, normalized);
+          // A definition without a list can be shared with the host. Remember its absence too.
+          this.loadedToolIds.set(persona.id, Array.isArray(normalized.toolIds) ? [...normalized.toolIds] : normalized.toolIds);
         } else {
           console.warn(`GMIManager (ID: ${this.managerId}): Encountered an invalid persona definition (missing ID or null) during load. Skipping.`);
         }
@@ -547,7 +551,7 @@ export class GMIManager {
    * loaded no persona yet knows no list, which is no limit.
    */
   public personaToolIds(personaId: string): readonly string[] | undefined {
-    const ids = this.allPersonaDefinitions.get(personaId)?.toolIds;
+    const ids = this.loadedToolIds.get(personaId);
     return Array.isArray(ids) ? [...ids] : ids;
   }
 
@@ -1454,6 +1458,7 @@ export class GMIManager {
     this.gmiSessionMap.clear();
     this.agencySeatSessions.clear();
     this.allPersonaDefinitions.clear();
+    this.loadedToolIds.clear();
     console.log(`GMIManager (ID: ${this.managerId}): Shutdown complete.`);
   }
 

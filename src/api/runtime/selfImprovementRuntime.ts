@@ -211,7 +211,7 @@ export async function discoveryForCaller(
   orchestrator: IToolOrchestrator | undefined,
   caller: Omit<PermissionCheckContext, 'tool'>,
 ): Promise<CapabilityDiscoveryResult> {
-  if (!orchestrator?.checkToolPermission) return result;
+  if (!orchestrator?.checkToolPermission || !orchestrator.hasPersonaToolList?.(caller.personaId)) return result;
   const offered = await orchestrator.listAvailableTools(caller);
   const names = new Set(offered.map((tool) => tool.name));
   // An extension may be indexed before it is loaded. Ask about its catalog entry only until it is registered.

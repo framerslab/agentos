@@ -38,7 +38,7 @@ The runtime matches a list entry or subscription gate against each tool's ID fir
 
 Validation knows the names in `externalTools` supplied at construction. For tools supplied per request or registered after startup, put their names in the list returned by `toolPermissionManagerConfig.personaToolIds`. Keep names unknown at startup out of the definition because validation still checks it. The function replaces the definition's list entirely for every persona. Return the complete list for each restricted persona. Returning `undefined` or `[]` adds no limit, even when the definition lists tools.
 
-The runtime refuses a named `toolChoice` that the persona cannot use before sending the model request. It drops the `customModelParams.tools` override on a persona or request and sends its own permitted catalog.
+For a persona with a non-empty list, the runtime checks each name in `toolChoice` and `customModelParams.tool_choice`, including an `allowed_tools` choice. If the list excludes a registered tool the choice names, the runtime reports its name before sending the model request. It drops `customModelParams.tools` and sends the permitted catalog. If that catalog is empty, it drops the override's `tool_choice` too. An empty or omitted list leaves the host's parameters alone.
 
 To find the first missing tool, look for a `ToolPermissionManager` warning containing `may use only the tools its toolIds name`. It names the persona and the excluded tool, even with `logToolCalls` off. The manager remembers up to 1,024 warned persona IDs. After the oldest ID leaves that set, it can trigger another warning.
 

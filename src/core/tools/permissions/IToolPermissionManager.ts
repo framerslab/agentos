@@ -114,6 +114,9 @@ export interface ToolPermissionManagerConfig {
  * features, and any other custom authorization rules before a tool is allowed to execute.
  */
 export interface IToolPermissionManager {
+  /** Whether this persona's tool list restricts the catalog. */
+  hasPersonaToolList?(personaId: string): boolean;
+
   /**
    * Initializes the ToolPermissionManager with its specific configuration and any
    * necessary service dependencies (like authentication or subscription services).

@@ -133,7 +133,7 @@ export interface StepGateOptions {
   /** Tools the host has switched off; a step naming one is refused. */
   isDisabled?: (tool: ITool) => boolean;
   /** When given, every step is checked with the caller's capabilities. */
-  permissionManager?: Pick<IToolPermissionManager, 'isExecutionAllowed'>;
+  permissionManager?: Pick<IToolPermissionManager, 'isExecutionAllowed' | 'hasPersonaToolList'>;
   /**
    * When given with `hitl.enabled`, a side-effecting step asks approval; a
    * step that is itself a composition does not, its own steps do.
@@ -149,32 +149,31 @@ export interface StepGateOptions {
   };
 }
 
-/** Resolve each distinct step once. A nested composition requires permission for its own steps too. */
+/** Check each distinct step for a persona with a tool list, including steps of nested compositions. */
 export async function checkStepPermissions(
   options: StepGateOptions,
   names: readonly string[],
   caller: Omit<PermissionCheckContext, 'tool'>,
-  missing?: (parent?: ITool) => Promise<void>,
 ): Promise<PermissionCheckResult> {
-  const pending = new Map<string, ITool | undefined>();
-  for (const name of names) pending.set(name, undefined);
-  for (const [name, parent] of pending) {
+  const manager = options.permissionManager;
+  if (!manager?.hasPersonaToolList?.(caller.personaId)) return { isAllowed: true };
+  const pending = new Set(names);
+  for (const name of pending) {
     const tool = options.resolve(name);
-    if (!tool) {
-      await missing?.(parent);
-      return { isAllowed: false, reason: `step_missing: step tool "${name}" is not registered` };
-    }
-    if (options.isDisabled?.(tool)) {
+    if (tool && options.isDisabled?.(tool)) {
       return { isAllowed: false, reason: `Step tool '${name}' is disabled.` };
     }
-    if (options.permissionManager) {
-      const result = await options.permissionManager.isExecutionAllowed({ ...caller, tool });
-      if (!result.isAllowed) return result;
-    }
-    const nested = (tool as ITool & { stepTools?: readonly string[] }).stepTools;
-    for (const step of nested ?? []) {
-      if (!pending.has(step)) pending.set(step, tool);
-    }
+    // A host's own gate can resolve a step that this registry knows only by name.
+    const result = await manager.isExecutionAllowed({
+      ...caller,
+      tool: tool ?? {
+        id: name, name, displayName: name, description: name, inputSchema: { type: 'object' },
+        execute: async () => ({ success: false, error: 'Only the host can run this step.' }),
+      },
+    });
+    if (!result.isAllowed) return result;
+    const nested = (tool as { stepTools?: readonly string[] } | undefined)?.stepTools;
+    for (const step of nested ?? []) pending.add(step);
   }
   return { isAllowed: true };
 }

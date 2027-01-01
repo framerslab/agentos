@@ -563,6 +563,14 @@ export class ToolOrchestrator implements IToolOrchestrator {
     return this.toolExecutor.getTool(toolName);
   }
 
+  /** @inheritdoc */
+  public hasPersonaToolList(personaId: string): boolean {
+    return this.permissionManager.hasPersonaToolList?.(personaId) ?? false;
+  }
+
+  /** @inheritdoc */
+  public getPersonaCapabilities?(personaId: string): string[] | undefined;
+
   /** Check the exact registration the caller will use, including any nested steps. */
   public async checkToolPermission(context: PermissionCheckContext): Promise<PermissionCheckResult> {
     this.ensureInitialized();
@@ -570,14 +578,13 @@ export class ToolOrchestrator implements IToolOrchestrator {
     const result = await this.permissionManager.isExecutionAllowed(context);
     if (!result.isAllowed) return result;
     const steps = (tool as EmergentExecutableTool).stepTools;
-    return steps?.length ? this.checkStepPermissions(steps, context, tool) : result;
+    return steps?.length ? this.checkStepPermissions(steps, context) : result;
   }
 
-  /** Resolve steps in the same registry as a direct call. Only an attempted run suspends a missing step's parent. */
+  /** A host can resolve a composition's steps in its own registry. */
   private checkStepPermissions(
     names: readonly string[],
     caller: Omit<PermissionCheckContext, 'tool'>,
-    parent?: ITool,
   ): Promise<PermissionCheckResult> {
     return checkStepPermissions({
       resolve: (name) => this.toolExecutor.getTool(name),
@@ -585,11 +592,7 @@ export class ToolOrchestrator implements IToolOrchestrator {
       isDisabled: (tool) => Boolean(
         this.config.globalDisabledTools?.includes(tool.name) || this.config.globalDisabledTools?.includes(tool.id)
       ),
-    }, names, caller, async (nested) => {
-      if (!parent || !caller.gmiId) return;
-      const id = this.emergentExecutables.get((nested ?? parent).name);
-      if (id) await this.emergentEngine?.suspendForMissingStep(id);
-    });
+    }, names, caller);
   }
 
   /**
@@ -603,6 +606,8 @@ export class ToolOrchestrator implements IToolOrchestrator {
     this.ensureInitialized();
     const availableToolsLLM: ToolDefinitionForLLM[] = [];
     const activeTools = this.toolExecutor.listAvailableTools();
+    const capabilities = context?.personaCapabilities ??
+      (context?.personaId !== undefined ? this.getPersonaCapabilities?.(context.personaId) : undefined);
 
     for (const toolSummary of activeTools) {
       const tool = await this.getTool(toolSummary.name);
@@ -626,7 +631,7 @@ export class ToolOrchestrator implements IToolOrchestrator {
         const permissionContext: PermissionCheckContext = {
           tool,
           personaId: context.personaId,
-          personaCapabilities: context.personaCapabilities ?? [],
+          personaCapabilities: capabilities ?? [],
           userContext: context.userContext ?? { userId: 'anonymous_user' },
         };
         try {
@@ -648,9 +653,13 @@ export class ToolOrchestrator implements IToolOrchestrator {
         }
       }
 
+      // Discovery tools have shorter descriptions that do not recommend another tool.
+      const description = 'restrictedDescription' in tool && typeof tool.restrictedDescription === 'string' &&
+        context?.personaId !== undefined && this.hasPersonaToolList(context.personaId)
+        ? tool.restrictedDescription : tool.description;
       availableToolsLLM.push({
         name: tool.name,
-        description: tool.description,
+        description,
         inputSchema: tool.inputSchema as JSONSchemaObject,
         outputSchema: tool.outputSchema as JSONSchemaObject | undefined,
       });

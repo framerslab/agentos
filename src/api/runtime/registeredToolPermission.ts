@@ -26,7 +26,9 @@ export async function registeredToolRefusal(
       execute: typeof entry === 'function' ? entry : entry.execute.bind(entry),
     });
   }
-  context.personaCapabilities = runtime.getGMIManager?.().getPersonaDefinition(context.personaId)?.allowedCapabilities ?? [];
+  context.personaCapabilities ??= (runtime.getGMIManager
+    ? runtime.getGMIManager().getPersonaDefinition(context.personaId)?.allowedCapabilities
+    : orchestrator.getPersonaCapabilities?.(context.personaId)) ?? [];
   const permission = await orchestrator.checkToolPermission({
     tool,
     personaId: context.personaId,

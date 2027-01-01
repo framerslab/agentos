@@ -225,6 +225,12 @@ export class ToolPermissionManager implements IToolPermissionManager {
     }
   }
 
+  /** A missing or empty list leaves the host's catalog alone. Malformed lists deny all tools. */
+  public hasPersonaToolList(personaId: string): boolean {
+    const ids = this.config.personaToolIds(personaId);
+    return ids !== undefined && (!Array.isArray(ids) || ids.length > 0);
+  }
+
   /**
    * Checks if a Persona possesses all capabilities explicitly required by a tool.
    * This is a fundamental building block for the overall permission decision in `isExecutionAllowed`.

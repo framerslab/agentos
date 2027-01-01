@@ -96,6 +96,7 @@ describe('compositions and workflows: one gate, one rule', () => {
     const ids = ['forge_tool', 'send-message-v1'];
     const permissions = new ToolPermissionManager();
     await permissions.initialize({ personaToolIds: () => ids });
+    host.permissionManager.hasPersonaToolList = permissions.hasPersonaToolList.bind(permissions);
     host.permissionManager.isExecutionAllowed.mockImplementation(permissions.isExecutionAllowed.bind(permissions));
     const caller = { personaCapabilities: ['messaging'] };
     const denied = await callTool(host.orchestrator, 'forge_tool', spec, caller);
@@ -552,6 +553,7 @@ describe('compositions and workflows: one gate, one rule', () => {
     );
     expect(outer.isError).toBeFalsy();
 
+    host.permissionManager.hasPersonaToolList = () => true;
     host.permissionManager.isExecutionAllowed.mockImplementation(async (ctx: PermissionCheckContext) =>
       ctx.tool.name === 'base' ? { isAllowed: false, reason: 'base refused' } : { isAllowed: true },
     );
@@ -561,6 +563,7 @@ describe('compositions and workflows: one gate, one rule', () => {
     expect(names.map((tool) => tool.name)).not.toContain('outer_echo');
 
     // The inner composition's own step tool goes away.
+    host.permissionManager.hasPersonaToolList = () => false;
     await host.orchestrator.unregisterTool('base');
     const called = await callTool(host.orchestrator, 'outer_echo', { text: 'x' });
 
@@ -828,13 +831,12 @@ describe('compositions and workflows: one gate, one rule', () => {
       }),
     );
 
-    // The caller needs permission for every step before testing and judging begin.
+    // Without a list the test step checks the capability and the judge sees the refusal.
     host.judge.mockClear();
-    const denied = await callTool(host.orchestrator, 'forge_tool', composeOver('read_again', 'read_it'), {
+    await callTool(host.orchestrator, 'forge_tool', composeOver('read_again', 'read_it'), {
       personaCapabilities: [],
     });
-    expect(denied.errorDetails?.message).toContain('missing capability: reading');
-    expect(host.judge).not.toHaveBeenCalled();
+    expect(String(host.judge.mock.calls[0][1])).toContain('missing capability: reading');
 
     // An engine built directly, forging without the caller, asks for it.
     const config: EmergentConfig = { ...DEFAULT_EMERGENT_CONFIG, enabled: true };
@@ -842,7 +844,9 @@ describe('compositions and workflows: one gate, one rule', () => {
     const direct = new EmergentCapabilityEngine({
       config,
       composableBuilder: new ComposableToolBuilder(
-        createStepGate({ resolve: (name) => tools.get(name), permissionManager: { isExecutionAllowed: capabilityCheck } }),
+        createStepGate({ resolve: (name) => tools.get(name), permissionManager: {
+          hasPersonaToolList: () => true, isExecutionAllowed: capabilityCheck,
+        } }),
       ),
       sandboxForge: new SandboxedToolForge(),
       judge: new EmergentJudge({ judgeModel: 'judge', promotionModel: 'judge', generateText: async () => APPROVED_VERDICT }),

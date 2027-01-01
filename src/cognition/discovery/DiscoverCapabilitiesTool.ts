@@ -163,15 +163,17 @@ export function createDiscoverCapabilitiesTool(
   discoveryEngine: ICapabilityDiscoveryEngine,
   toolOrchestrator?: IToolOrchestrator,
 ): ITool<DiscoverCapabilitiesInput, DiscoverCapabilitiesOutput> {
-  return {
+  const description =
+    'Search for available tools, skills, extensions, and channels by describing what you need. ' +
+    'Use when you need a capability not already visible in your context. ' +
+    'Returns matched capabilities with relevance scores. ' +
+    'Capabilities marked loadable=true can be activated at runtime';
+  const tool = {
     id: 'agentos-discover-capabilities',
     name: 'discover_capabilities',
     displayName: 'Discover Capabilities',
-    description:
-      'Search for available tools, skills, extensions, and channels by describing what you need. ' +
-      'Use when you need a capability not already visible in your context. ' +
-      'Returns matched capabilities with relevance scores. ' +
-      'Capabilities marked loadable=true can be activated at runtime.',
+    description: description + ' with load_capability_extension.',
+    restrictedDescription: description + '.',
     inputSchema: INPUT_SCHEMA,
     outputSchema: OUTPUT_SCHEMA,
     category: 'meta',
@@ -266,4 +268,5 @@ export function createDiscoverCapabilitiesTool(
       }
     },
   };
+  return tool;
 }

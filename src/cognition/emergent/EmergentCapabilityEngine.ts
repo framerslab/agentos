@@ -2376,16 +2376,6 @@ export class EmergentCapabilityEngine {
     return implementation?.mode === 'compose' ? implementation.steps : undefined;
   }
 
-  /** Keep the usual suspension when the caller learns of a missing step before the pipeline starts. */
-  public async suspendForMissingStep(toolId: string): Promise<void> {
-    const tool = this.registry.get(toolId);
-    if (!tool || this.refusalFor(tool.implementation, tool.name) !== 'step_missing') return;
-    const suspended = await this.suspendAsLibrary(toolId, 'step_missing');
-    if (suspended && this.refusalFor(tool.implementation, tool.name) === null) {
-      await this.recheck(toolId, false);
-    }
-  }
-
   /**
    * A suspension the library sets from a run or a promotion check: written as
    * the library's (so a later load, or a registration of the missing step
