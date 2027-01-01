@@ -108,7 +108,7 @@ export class InMemoryVectorStore implements IVectorStore {
   public async initialize(config: VectorStoreProviderConfig): Promise<void> {
     if (this.isInitialized) {
       console.warn(
-        `InMemoryVectorStore (ID: ${this.providerId}, Config ID: ${config.id}) already initialized. Re-initializing.`,
+        `InMemoryVectorStore (ID: ${this.providerId}) already initialized. Re-initializing.`,
       );
       // Potentially clear state or handle re-initialization logic
       this.collections.clear();
@@ -142,7 +142,7 @@ export class InMemoryVectorStore implements IVectorStore {
 
     this.isInitialized = true;
     console.log(
-      `InMemoryVectorStore (ID: ${this.providerId}, Config ID: ${this.config.id}) initialized successfully.`,
+      `InMemoryVectorStore (ID: ${this.providerId}) initialized successfully.`,
     );
   }
 

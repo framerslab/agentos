@@ -317,7 +317,7 @@ export class SqlVectorStore implements IVectorStore {
     this.hnswSidecarClass = undefined;
 
     this.isInitialized = true;
-    console.log(`SqlVectorStore (ID: ${this.providerId}, Config ID: ${this.config.id}) initialized successfully.`);
+    console.log(`SqlVectorStore (ID: ${this.providerId}) initialized successfully.`);
   }
 
   /**
