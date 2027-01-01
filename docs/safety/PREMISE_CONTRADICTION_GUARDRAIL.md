@@ -226,6 +226,12 @@ import { createPremiseGuard } from '@framers/agentos/safety/guardrails';
 
 const verifier = new ChatAnthropic({ model: 'claude-haiku-4-5', temperature: 0 });
 const chatModel = new ChatAnthropic({ model: 'claude-sonnet-5-5' });
+const extractLangChainText = (content: unknown): string =>
+  typeof content === 'string'
+    ? content
+    : Array.isArray(content)
+      ? content.map((b) => (typeof b === 'object' && b && 'text' in b ? String(b.text) : '')).join('')
+      : '';
 
 const guard = createPremiseGuard({
   llm: async ({ system, prompt, signal }) => {
@@ -233,9 +239,7 @@ const guard = createPremiseGuard({
       [new SystemMessage(system), new HumanMessage(prompt)],
       { signal },
     );
-    return typeof res.content === 'string'
-      ? res.content
-      : res.content.map((b) => ('text' in b ? b.text : '')).join('');
+    return extractLangChainText(res.content);
   },
 });
 
@@ -250,8 +254,16 @@ const checked = await guard.check({
     content: typeof m.content === 'string' ? m.content : JSON.stringify(m.content),
   })),
   generateDraft: async (signal) => {
-    const reply = await chatModel.invoke([...priorTurns, new HumanMessage(userMessage)], { signal });
-    return typeof reply.content === 'string' ? reply.content : '';
+    const context = recalledDocs.map((doc) => doc.pageContent).join('\n\n');
+    const reply = await chatModel.invoke(
+      [
+        new SystemMessage(`Answer from these records when relevant:\n${context}`),
+        ...priorTurns,
+        new HumanMessage(userMessage),
+      ],
+      { signal },
+    );
+    return extractLangChainText(reply.content);
   },
 });
 
@@ -301,11 +313,12 @@ const checked = await guard.check({
     content: typeof m.content === 'string' ? m.content : JSON.stringify(m.content),
   })),
   generateDraft: async (signal) => {
+    const notesContext = recalledNotes.map((note) => note.text).join('\n');
     const draft = await anthropic.messages.create(
       {
         model: 'claude-sonnet-5-5',
         max_tokens: 1024,
-        system: 'You are an operations specialist.',
+        system: `You are an operations specialist.\nSaved account notes:\n${notesContext}`,
         messages: [...threadMessages, { role: 'user', content: userMessage }],
       },
       { signal },
