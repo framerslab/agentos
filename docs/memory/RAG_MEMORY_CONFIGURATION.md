@@ -500,6 +500,20 @@ have different limits, the largest limit sets the maximum number of results afte
 
 File persistence failures in `InMemoryVectorStore` log the error type and supported filesystem codes without logging the path or exception message.
 
+Every key in a metadata filter must match, and every operator on the same key must match. See the [operator table](./POSTGRES_BACKEND.md#filters-on-array-fields) for list membership. For example, `{ aclGroups: { $in: ['legal', 'sales'] } }` accepts a passage filed with either group. An empty `$in` matches nothing.
+
+Local checks treat a missing, undefined or null field as absent. Only `$exists: false` matches it by default. Neo4j, HNSW and Qdrant searches also accept an absent field under `$ne` and `$nin`. HNSW requires a metadata object for that exception. A filter key set to `undefined` matches nothing locally. Pinecone rejects it, as do Qdrant searches and deletes.
+
+A filter with no keys selects nothing by itself. With no ids it still allows an explicit `deleteAll` where supported. Inherited enumerable keys count too. HNSW honours explicit ids and nonempty filters before `deleteAll`. SQL and Neo4j skip a document whose metadata changed between the filter check and the delete.
+
+A delete by `{ tags: { $all: [] } }` alone removes every document with a tag list, even an empty one. Qdrant and Pinecone remove nothing for this filter.
+
+For a list, the local check treats a plain value as membership and `$eq` as strict equality. It compares a stored string with the text of a range bound and distinguishes booleans, numbers and strings for `$ne` and `$nin`.
+
+Native Postgres queries and deletes compare a plain value with the whole field as text. Use `$in` for list membership. They compare scalar membership as text and cast fields to numbers for numeric bounds. On strings, `$contains` uses `LIKE`, so `_` and `%` act as wildcards and can widen a delete.
+
+On [Pinecone](./PINECONE_BACKEND.md), lists hold text. `$contains` and `$all` compare each value as text, so one value can also match an equal text field. Use strings or numbers in `$in` and `$nin`. An empty `$in` sends no request. An empty `$nin` or `$all` adds no condition. A filter with keys still conflicts with ids or `deleteAll` even if no conditions remain.
+
 `SqlVectorStore` uses the SQLite file as the base for per-collection HNSW files. With an in-memory or remote database it searches SQL rows directly. Set `hnswIndexPath` to supply an explicit base path for the local index files.
 
 Collection and document timestamps are stored as 64-bit milliseconds. Opening the store widens 32-bit PostgreSQL timestamp columns in the current schema and preserves their existing values.
@@ -509,6 +523,16 @@ Set `persistHnswInAdapter: true` to store the binary HNSW index and its label ma
 ### Qdrant Provider (Remote or Self-Hosted)
 
 [`QdrantVectorStore`](https://github.com/framerslab/agentos/blob/master/src/cognition/rag/vector_stores/QdrantVectorStore.ts) lets you point AgentOS at a Qdrant instance (local Docker or managed cloud) without changing any higher-level RAG code.
+
+[Qdrant datetime searches](https://qdrant.tech/documentation/search/filtering/) require server version 1.8.0 or later. The server compares instants and the local scan compares text. Write dates and bounds in UTC with the same format and precision.
+
+Searches let missing fields pass `$ne` and `$nin` and count empty lists as absent. A list element can satisfy `$eq` or a range. A single value in `$all` can match a scalar, and `$contains` on text requires equality.
+
+Scans check each row locally, including literal keys with dots or brackets, text searches, substrings and text bounds. They count empty lists as present and require the field for `$ne` and `$nin`, even for `$nin: []`. Searches and deletes reject `$textSearch` and string bounds other than ISO dates or instants.
+
+Only plain values and `$in` can delete directly. Other accepted filters scan first. Non-empty ids restrict both the scan and the delete. An empty `ids` array counts as absent, so the filter alone selects the documents to delete. Each batch sends the matching ids and repeats the server conditions, so a replacement that fails those conditions survives. The server cannot recheck conditions evaluated only locally.
+
+An empty `$in` matches nothing and sends no request. An empty `$all` or `$nin` adds no server condition. With no ids or other conditions, a delete removes nothing.
 
 Example `VectorStoreManager` provider config:
 
