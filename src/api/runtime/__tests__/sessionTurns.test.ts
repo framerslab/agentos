@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { SessionTurn, SessionTurns } from '../sessionTurns.js';
+import { asRequest, onBehalfOf, requestHere, SessionTurn, SessionTurns } from '../sessionTurns.js';
 
 /** The turn of a request that is let in. */
 async function entered(entry: Promise<SessionTurn | 'busy' | 'in_flight'>): Promise<SessionTurn> {
@@ -79,6 +79,18 @@ describe('the turns of a session', () => {
     one.close();
     expect(await asked).toBe('busy');
     expect(await answer).toBeInstanceOf(SessionTurn);
+  });
+
+  it('know the request they answer, and a request that a function of its host makes as another one', async () => {
+    const turns = new SessionTurns();
+    const request = {};
+    const own = await asRequest(request, () => entered(turns.enter('one')));
+    expect(own.drive(requestHere)).toBe(request);
+    expect(onBehalfOf(request, requestHere)).toBe(request);
+    for (const made of [
+      onBehalfOf(request, () => entered(turns.enter('two'))),
+      own.drive(() => entered(turns.enter('three'))),
+    ]) expect((await made).drive(requestHere)).toBeUndefined();
   });
 
   it('start again after a shutdown, which refuses the line, and the end of an old turn leaves them alone', async () => {

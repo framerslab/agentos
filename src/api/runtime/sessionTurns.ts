@@ -28,12 +28,59 @@ interface Place {
   waitsFor: Session[];
 }
 
-/** The place of the turn whose code runs in the current async context. */
-const places = new AsyncLocalStorage<Place>();
+/** What the running code belongs to. */
+interface Frame {
+  /** The place of the turn whose code runs. */
+  place?: Place;
+  /** The request that turn answers, when {@link asRequest} named it. */
+  answering?: object;
+  /** The request that is being made or continued here. */
+  making?: object;
+}
+
+/** The frame of the current async context. */
+const frames = new AsyncLocalStorage<Frame>();
+
+/** The request that the running code makes, continues or answers, when {@link asRequest} named it. */
+export function requestHere(): object | undefined {
+  const frame = frames.getStore();
+  return frame?.making ?? frame?.answering;
+}
+
+/**
+ * Runs code that makes or continues `request`, which {@link requestHere} then names in the code of its turn. A request
+ * that this turn's code makes is another one.
+ */
+export function asRequest<T>(request: object, run: () => T): T {
+  return frames.run({ ...frames.getStore(), making: request }, run);
+}
+
+/**
+ * Runs a function of the host for `request`, outside of its turn. It finds the tools of `request`, as the turn's code
+ * does, and a request that it makes is another one.
+ */
+export function onBehalfOf<T>(request: object, run: () => T): T {
+  return frames.run({ place: frames.getStore()?.place, answering: request }, run);
+}
+
+/** Reads the stream of a request as {@link asRequest} runs its code. */
+export async function* readAs<T>(request: object, stream: AsyncIterable<T>): AsyncGenerator<T, void, undefined> {
+  const reader = stream[Symbol.asyncIterator]();
+  try {
+    for (;;) {
+      const next = await asRequest(request, () => reader.next());
+      if (next.done) return;
+      yield next.value;
+    }
+  } finally {
+    await asRequest(request, () => reader.return?.());
+  }
+}
 
 /** A request's turn on its session, until it gives its place to the next one. */
 export class SessionTurn {
   private readonly place: Place;
+  private readonly frame: Frame;
   private followed = false;
   /** The turn's work has ended, and its place waits for the caller to read the reply. */
   private unread = false;
@@ -49,16 +96,18 @@ export class SessionTurn {
     private operationId: string | undefined,
     private readonly leave: () => void,
   ) {
-    let outer = places.getStore();
+    const caller = frames.getStore();
+    let outer = caller?.place;
     // A turn that has ended holds nothing back. Skipping it keeps a tool that schedules its next request from growing a chain.
     while (outer && !outer.holding) outer = outer.outer;
     this.place = { session, holding: true, outer, waitsFor: [] };
+    this.frame = { place: this.place, answering: caller?.making };
     session.holder = this.place;
   }
 
   /** Runs code of the turn, so that a request it makes on its own session is known as one. */
   drive<T>(run: () => T): T {
-    return places.run(this.place, run);
+    return frames.run(this.frame, run);
   }
 
   /** Reads a stream that runs code of the turn, such as the output guards, as {@link drive} runs it. */
@@ -199,7 +248,7 @@ export class SessionTurns {
 /** The places of the turns whose code is calling, the innermost first. */
 function callingTurns(): Place[] {
   const calling: Place[] = [];
-  for (let place = places.getStore(); place; place = place.outer) if (place.holding) calling.push(place);
+  for (let place = frames.getStore()?.place; place; place = place.outer) if (place.holding) calling.push(place);
   return calling;
 }
 

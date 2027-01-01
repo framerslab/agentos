@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { describe, expect, it, vi } from 'vitest';
 
 const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value));
@@ -170,6 +171,31 @@ describe('WorkflowRuntime', () => {
       await vi.waitFor(async () => expect((await engine.getWorkflow('next'))?.status).toBe(WorkflowStatus.COMPLETED));
       expect((await engine.getWorkflow('held'))?.status).toBe(WorkflowStatus.CANCELLED);
     } finally {
+      await runtime.stop();
+    }
+  });
+
+  it('runs a step that waited for a slot in the async context that added it', async () => {
+    const whose = new AsyncLocalStorage<string>();
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const seen: Array<[string, string | undefined]> = [];
+    const tasks = ['a', 'b', 'c', 'd'].map((id) => ({ ...check, id }));
+    const { engine, start, runtime } = await startExtensions(tasks, async ({ workflow }) => {
+      seen.push([workflow.workflowId, whose.getStore()]);
+      if (workflow.workflowId === 'first') await held;
+      return { output: 'Done.' };
+    });
+    try {
+      await whose.run('first', () => start('first'));
+      await vi.waitFor(() => expect(seen).toHaveLength(4));
+      await whose.run('second', () => start('second'));
+      release();
+      await vi.waitFor(async () => expect((await engine.getWorkflow('second'))?.status).toBe(WorkflowStatus.COMPLETED));
+      expect(seen).toHaveLength(8);
+      for (const [workflowId, context] of seen) expect(context).toBe(workflowId);
+    } finally {
+      release();
       await runtime.stop();
     }
   });

@@ -19,6 +19,7 @@ import {
   type ExternalToolRegistry,
 } from './externalToolRegistry';
 import type { AgentOSExternalToolHandlerResult } from './processRequestWithExternalTools';
+import { onBehalfOf, readAs } from './sessionTurns';
 
 function buildResumeOptions(
   options: ResumeExternalToolRequestWithRegisteredToolsOptions
@@ -263,21 +264,23 @@ export async function* resumeExternalToolRequestWithRegisteredTools(
   options: ResumeExternalToolRequestWithRegisteredToolsOptions = {}
 ): AsyncGenerator<AgentOSResponse, void, undefined> {
   const externalTools = resolveExternalToolsForRuntime(agentos, options.externalTools);
-  const toolResults = await executePendingExternalToolCalls(agentos, pendingRequest, {
+  const request = {};
+  const toolResults = await onBehalfOf(request, () => executePendingExternalToolCalls(agentos, pendingRequest, {
     ...options,
     externalTools,
-  });
+  }));
   const cleanup = await registerTemporaryExternalTools(
     agentos.getToolOrchestrator(),
-    externalTools
+    externalTools,
+    request
   );
 
   try {
-    yield* agentos.resumeExternalToolRequest(
+    yield* readAs(request, agentos.resumeExternalToolRequest(
       pendingRequest,
       toolResults,
       buildResumeOptions(options)
-    );
+    ));
   } finally {
     await cleanup();
   }
