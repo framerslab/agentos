@@ -4,7 +4,7 @@ import { AgencyConfigError, type AgentCallRecord, type ApprovalRequest } from '.
 import type { ApprovalSlot } from './approval-gate.js';
 
 type Mode = 'generate' | 'stream';
-type PassRecord = { mode: Mode; seats: AgentCallRecord[]; next: string | null };
+type PassRecord = { mode: Mode; seats: AgentCallRecord[]; next: string | null; answer?: string };
 type AgencyRunRecord = { v: 1 } & (PassRecord | { ended: true });
 
 /** A private copy of the newest open checkpoint. @internal */
@@ -15,9 +15,9 @@ export interface SavedPass {
   /** A stopped call must not start another seat or wait on its stream. */
   readonly signal?: AbortSignal;
   /** Where to continue, absent on the first call. */
-  readonly restored?: { readonly runId: string; readonly seats: readonly AgentCallRecord[]; readonly next: string | null };
+  readonly restored?: { readonly runId: string; readonly seats: readonly AgentCallRecord[]; readonly next: string | null; readonly answer?: string };
   /** Save a completed seat, or return false to settle a failed tool approval with its usage. */
-  save(call: AgentCallRecord, next: string | null): Promise<boolean>;
+  save(call: AgentCallRecord, next: string | null, answer: string): Promise<boolean>;
   /** Advance past trailing seats that gave no answer. */
   passed(): Promise<void>;
 }
@@ -41,8 +41,9 @@ export async function loadRun(store: ICheckpointStore, id: string): Promise<Load
     if (record.ended !== true) throw unreadable;
     throw new AgencyConfigError(`agency(): run "${runId}" has ended: its text was returned or refused. To ask again, fork the checkpoint before its last one and resume the fork`);
   }
-  const { mode, seats, next } = record;
+  const { mode, seats, next, answer } = record;
   if (typeof input !== 'string' || (mode !== 'generate' && mode !== 'stream') ||
+      ('answer' in record && typeof answer !== 'string') ||
       (next !== null && typeof next !== 'string') || !Array.isArray(seats) || !seats.length) {
     throw unreadable;
   }
@@ -54,7 +55,7 @@ export async function loadRun(store: ICheckpointStore, id: string): Promise<Load
         !Object.values(seat.usage).every(Number.isFinite)) throw unreadable;
     names.add(seat.agent);
   }
-  return { runId, graphId, timestamp, prompt: input, mode, seats: seats.map(savedCall), next };
+  return { runId, graphId, timestamp, prompt: input, mode, seats: seats.map(savedCall), next, answer };
 }
 
 /** Keep independently writable fields even when a sibling is cyclic or holds a BigInt. */
@@ -139,30 +140,36 @@ export function openRun(
     /** Keep the writer's records independent of the live result and the store. */
     pass(prompt: string): SavedPass {
       /** The pool is seated now. Keep the original names for matching the roster on any later resume. */
-      function snapshot(seats: AgentCallRecord[]) {
-        const copy = { text: prompt, agentCalls: structuredClone(seats) };
+      function snapshot(seats: AgentCallRecord[], answer?: string) {
+        const copy = { text: prompt, agentCalls: structuredClone(seats), answer };
         if (mask) {
           mask(copy);
           copy.agentCalls.forEach((call, i) => { call.agent = seats[i].agent; });
         }
         return copy;
       }
-      if (restored && mask) restored.seats = snapshot(restored.seats).agentCalls;
+      if (restored && mask) {
+        const copy = snapshot(restored.seats, restored.answer);
+        restored.seats = copy.agentCalls;
+        restored.answer = copy.answer;
+      }
       const seats = restored ? structuredClone(restored.seats) : [];
+      let answer = restored?.answer;
       let next = restored?.next ?? null;
       /** A stop prevents another seat save. A final decision always gets its end. */
       async function writePass(nextSeat: string | null) {
         signal?.throwIfAborted();
-        const copy = snapshot(seats);
+        const copy = snapshot(seats, answer);
         await write(seats[seats.length - 1].agent, copy.text, {
           v: 1, mode, seats: copy.agentCalls, next: nextSeat,
+          ...(copy.answer !== undefined && copy.answer !== copy.agentCalls[seats.length - 1].output && { answer: copy.answer }),
         });
         next = nextSeat;
       }
       return {
         restored, signal,
         /** Keep a failed tool approval out of the snapshot while the caller bills the seat. */
-        async save(call, nextSeat) {
+        async save(call, nextSeat, finalAnswer) {
           signal?.throwIfAborted();
           if (slot.error !== undefined) return false;
           if (call.finishReason === 'error') {
@@ -173,6 +180,7 @@ export function openRun(
           }
           const saved = savedCall(call);
           seats.push(saved);
+          answer = finalAnswer;
           // Counted before the write: a store that refuses the save still leaves a seat that was paid for.
           unbilled.push(saved.usage);
           await writePass(nextSeat);
