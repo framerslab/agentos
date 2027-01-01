@@ -31,7 +31,7 @@ import {
 } from './IRetrievalAugmentor';
 import { searchForPerson } from './filedTurns.js';
 import { scopeToMetadataFilter, mergeMetadataFilters } from './scopeFilter.js';
-import { RetrievalAugmentorServiceConfig } from '../../core/config/RetrievalAugmentorConfiguration';
+import { type RagCategoryBehavior, RetrievalAugmentorServiceConfig } from '../../core/config/RetrievalAugmentorConfiguration';
 import { IEmbeddingManager } from './IEmbeddingManager';
 import { IVectorStoreManager } from './IVectorStoreManager';
 import { VectorDocument, QueryOptions as VectorStoreQueryOptions, MetadataValue, type MetadataFilter } from './IVectorStore';
@@ -952,14 +952,15 @@ export class RetrievalAugmentor implements IRetrievalAugmentor {
 
     // 3. Determine Target Data Sources
     const effectiveDataSourceIds = new Set<string>();
+    const requestedCategories: RagCategoryBehavior[] = [];
     if (options?.targetDataSourceIds && options.targetDataSourceIds.length > 0) {
       options.targetDataSourceIds.forEach((id: string) => effectiveDataSourceIds.add(id));
     }
-    if (options?.targetMemoryCategories && options.targetMemoryCategories.length > 0) {
-      options.targetMemoryCategories.forEach((category: string) => {
-        const behavior = this.config.categoryBehaviors.find((b: any) => b.category === category);
-        behavior?.targetDataSourceIds.forEach((id: string) => effectiveDataSourceIds.add(id));
-      });
+    for (const category of options?.targetMemoryCategories ?? []) {
+      const behavior = this.config.categoryBehaviors.find(b => b.category === category);
+      if (!behavior) continue;
+      requestedCategories.push(behavior);
+      behavior.targetDataSourceIds.forEach(id => effectiveDataSourceIds.add(id));
     }
     if (effectiveDataSourceIds.size === 0) {
       // Fallback to default data source if specified in general config, or all if none
@@ -1000,7 +1001,9 @@ export class RetrievalAugmentor implements IRetrievalAugmentor {
             continue;
         }
 
-        const categoryBehavior = this.config.categoryBehaviors.find((b: any) => b.targetDataSourceIds.includes(dsId));
+        const firstMapping = this.config.categoryBehaviors.find(b => b.targetDataSourceIds.includes(dsId));
+        const requested = requestedCategories.filter(b => b.targetDataSourceIds.includes(dsId));
+        const categoryBehavior = requested[0] ?? firstMapping;
         const retrievalOptsFromCat = categoryBehavior?.defaultRetrievalOptions || {};
         const globalRetrievalOpts = this.config.globalDefaultRetrievalOptions || {};
 
@@ -1020,7 +1023,9 @@ export class RetrievalAugmentor implements IRetrievalAugmentor {
 
         const includeEmbeddingsRequested =
           options?.includeEmbeddings ?? retrievalOptsFromCat.includeEmbeddings ?? globalRetrievalOpts.includeEmbeddings;
-        const includeEmbeddingsForRetrieval = Boolean(includeEmbeddingsRequested) || effectiveStrategy === 'mmr';
+        // A merge of different strategies can still use MMR across all sources.
+        const includeEmbeddingsForRetrieval = Boolean(includeEmbeddingsRequested) ||
+          effectiveStrategy === 'mmr' || (options?.strategy ?? globalRetrievalOpts.strategy) === 'mmr';
 
         // Compose the final metadata filter:
         //   1. Start with whichever caller-supplied filter wins
@@ -1082,7 +1087,7 @@ export class RetrievalAugmentor implements IRetrievalAugmentor {
           search,
           finalQueryOptions.topK ?? topKRequested,
           mergedFilter,
-          categoryBehavior?.isUserSpecific,
+          firstMapping?.isUserSpecific || requested.some(b => b.isUserSpecific),
         );
         diagnostics.retrievalTimeMs += (Date.now() - dsQueryStartTime);
 

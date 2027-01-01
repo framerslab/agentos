@@ -54,16 +54,18 @@ function labelToEdgeType(label: string, properties?: Record<string, unknown>): M
   return LABEL_TO_EDGE_TYPE[label] ?? 'SHARED_ENTITY';
 }
 
+function isSymmetric(type: MemoryEdgeType): boolean {
+  return type === 'SHARED_ENTITY' || type === 'SAME_TOPIC' || type === 'CO_ACTIVATED';
+}
+
 function orderedEdge(edge: MemoryEdge): MemoryEdge {
-  const symmetric = edge.type === 'SHARED_ENTITY' || edge.type === 'SAME_TOPIC' || edge.type === 'CO_ACTIVATED';
-  return symmetric && edge.sourceId > edge.targetId
+  return isSymmetric(edge.type) && edge.sourceId > edge.targetId
     ? { ...edge, sourceId: edge.targetId, targetId: edge.sourceId }
     : edge;
 }
 
-async function relationId(edge: MemoryEdge): Promise<string> {
-  const { type, sourceId, targetId } = orderedEdge(edge);
-  return (await sha256(`mem_link:${type}:${sourceId}:${targetId}`)).slice(0, 32);
+async function relationId({ type, sourceId, targetId }: MemoryEdge): Promise<string> {
+  return (await sha256(JSON.stringify(['mem_link', type, sourceId, targetId]))).slice(0, 32);
 }
 
 function connects(edge: Pick<MemoryEdge, 'sourceId' | 'targetId'>, a: string, b: string): boolean {
@@ -139,9 +141,20 @@ export class KnowledgeGraphMemoryGraph implements IMemoryGraph {
     if (edge.sourceId === edge.targetId) return;
 
     edge = orderedEdge(edge);
+    const id = await relationId(edge);
+    const relations = await this.kg.getRelations(edge.sourceId, { direction: 'outgoing' });
+    const stored = relations.find(rel => rel.id === id);
+    if (stored && stored.weight >= edge.weight) {
+      this.cacheEdge({ ...edge, weight: stored.weight, createdAt: Date.parse(stored.source.timestamp) });
+      return;
+    }
+    await this.writeEdge(edge, id);
+  }
+
+  private async writeEdge(edge: MemoryEdge, id: string): Promise<void> {
     const relationType = EDGE_TYPE_TO_LABEL[edge.type] as KnowledgeRelation['type'];
     await this.kg.upsertRelation({
-      id: await relationId(edge),
+      id,
       sourceId: edge.sourceId,
       targetId: edge.targetId,
       type: relationType,
@@ -219,63 +232,45 @@ export class KnowledgeGraphMemoryGraph implements IMemoryGraph {
   // --- Co-activation (Hebbian learning) ---
 
   async recordCoActivation(memoryIds: string[], learningRate: number = 0.1): Promise<void> {
-    const validIds = memoryIds.filter((id) => this.nodeCache.has(id));
+    const validIds = [...new Set(memoryIds.filter((id) => this.nodeCache.has(id)))];
     const now = Date.now();
 
-    for (let i = 0; i < validIds.length; i++) {
+    for (let i = 0; i < validIds.length - 1; i++) {
+      const idA = validIds[i]!;
+      let relations: KnowledgeRelation[];
+      try {
+        relations = await this.kg.getRelations(idA, { direction: 'both' });
+      } catch {
+        // A failed read can hide a stronger link or a conflict.
+        continue;
+      }
       for (let j = i + 1; j < validIds.length; j++) {
-        const idA = validIds[i]!;
         const idB = validIds[j]!;
-        if (idA === idB) continue;
+        const between = relations.filter(rel => connects(rel, idA, idB));
+        if (between.some(rel => {
+          const type = labelToEdgeType(rel.label || rel.type, rel.properties);
+          return type === 'SUPERSEDES' || type === 'CONTRADICTS' || rel.type === 'opposite_of';
+        })) continue;
 
-        let existingEdges = this.getEdges(idA).filter(e => connects(e, idA, idB));
-        let between: KnowledgeRelation[] = [];
-
-        // If `edgeCache` is cold (e.g. after process restart), inspect persisted relations before writing
-        // so co-activation never creates a `CO_ACTIVATED` bypass across a durable `SUPERSEDES` / `CONTRADICTS` pair.
-        if (existingEdges.length === 0) {
-          try {
-            const persisted = await this.kg.getRelations(idA, { direction: 'both' });
-            between = persisted.filter(rel => connects(rel, idA, idB));
-            if (between.some(rel => rel.type === 'opposite_of')) continue;
-            existingEdges = between.map((rel) => ({
-              sourceId: rel.sourceId,
-              targetId: rel.targetId,
-              type: labelToEdgeType(rel.label || rel.type, rel.properties),
-              weight: rel.weight,
-              createdAt: now,
-            }));
-          } catch {
-            // Fall through if backend relation lookup is unavailable.
+        const strongest = between.length
+          ? between.reduce((best, next) => next.weight > best.weight ? next : best)
+          : undefined;
+        const edge = orderedEdge({
+          sourceId: strongest?.sourceId ?? idA,
+          targetId: strongest?.targetId ?? idB,
+          type: strongest ? labelToEdgeType(strongest.label || strongest.type, strongest.properties) : 'CO_ACTIVATED',
+          weight: strongest ? Math.min(1, strongest.weight + learningRate) : learningRate,
+          createdAt: now,
+        });
+        const id = await relationId(edge);
+        await this.writeEdge(edge, id);
+        for (const rel of between) {
+          if (
+            rel.id !== id && isMemoryRelation(rel) && rel.properties?.memoryEdgeType === edge.type &&
+            (isSymmetric(edge.type) || rel.sourceId === edge.sourceId)
+          ) {
+            await this.kg.deleteRelation(rel.id);
           }
-        }
-
-        if (
-          existingEdges.some((e) => e.type === 'SUPERSEDES' || e.type === 'CONTRADICTS')
-        ) {
-          continue;
-        }
-
-        if (existingEdges.length > 0) {
-          const edge = existingEdges.reduce((best, next) => next.weight > best.weight ? next : best);
-          const newWeight = Math.min(1.0, edge.weight + learningRate);
-          await this.addEdge({ ...edge, weight: newWeight });
-          if (between.length) {
-            const keepId = await relationId(edge);
-            for (const rel of between) {
-              if (rel.id !== keepId && isMemoryRelation(rel) && rel.properties?.memoryEdgeType === edge.type) {
-                await this.kg.deleteRelation(rel.id);
-              }
-            }
-          }
-        } else {
-          await this.addEdge({
-            sourceId: idA,
-            targetId: idB,
-            type: 'CO_ACTIVATED',
-            weight: learningRate,
-            createdAt: now,
-          });
         }
       }
     }

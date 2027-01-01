@@ -911,16 +911,21 @@ describe(`one person's export of memory filed by the mind, on runtime ${JOINED_R
     await link(a, own(inside.sourceId), own(inside.targetId), 0.3);
     // Both graphs link the first message to the agent's first reply by the same type, each with a weight of its own.
     const [firstReply] = saidOf(keyOf(alice)).filter((trace) => trace.content.startsWith('Noted '));
-    await link(a, own(inside.sourceId), own(firstReply.id), 0.6);
+    // The live graph sorts the ends of a symmetric link. Give the store the same direction.
+    const [from, to] = [inside.sourceId, firstReply.id].sort();
+    await link(a, own(from), own(to), 0.6);
     await graph.addEdge({ sourceId: inside.sourceId, targetId: firstReply.id, type: 'SAME_TOPIC', weight: 0.95, createdAt: Date.now() });
 
     const links = (await exportOf(a, alice.id)).held.graphLinks;
     expect(links).toContainEqual({ from: inside.sourceId, to: inside.targetId, type: 'SAME_TOPIC', weight: 0.3 });
     expect(links).toContainEqual({ from: inside.sourceId, to: inside.targetId, type: inside.type, weight: inside.weight });
     // The store's record of a link the live graph holds too is the one listed.
-    expect(links.filter((one) => one.from === inside.sourceId && one.to === firstReply.id)).toEqual([
-      { from: inside.sourceId, to: firstReply.id, type: 'SAME_TOPIC', weight: 0.6 },
-    ]);
+    const pair = links.filter(one =>
+      (one.from === from && one.to === to) || (one.from === to && one.to === from),
+    );
+    expect(pair).toHaveLength(2);
+    expect(pair).toContainEqual({ from, to, type: 'SAME_TOPIC', weight: 0.6 });
+    expect(pair).toContainEqual({ from, to, type: 'CO_ACTIVATED', weight: 0.1 });
   });
 
   it("excludes another person's traces, archived text and page, and the operator's page", async () => {

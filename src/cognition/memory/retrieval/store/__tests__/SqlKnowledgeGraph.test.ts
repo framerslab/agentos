@@ -338,6 +338,27 @@ describe('SqlKnowledgeGraph', () => {
       expect(relation.confidence).toBe(0.9);
     });
 
+    it('preserves the creation time on upsert when the adapter returns milliseconds as text', async () => {
+      const { graph, brain } = await createGraph();
+      await graph.initialize();
+      const node = { type: 'concept' as const, properties: {}, confidence: 1, source: defaultSource() };
+      const a = await graph.upsertEntity({ ...node, label: 'A' });
+      const b = await graph.upsertEntity({ ...node, label: 'B' });
+      const link = await graph.upsertRelation({
+        sourceId: a.id, targetId: b.id, type: 'related_to', label: 'related_to',
+        weight: 0.5, bidirectional: true, confidence: 1, source: defaultSource(),
+      });
+      const get = brain.get.bind(brain);
+      vi.spyOn(brain, 'get').mockImplementationOnce(async (sql, params) => {
+        const row = await get<{ created_at: number }>(sql, params);
+        if (!row) throw new Error('Missing stored relation');
+        return { ...row, created_at: String(row.created_at) };
+      });
+      const updated = await graph.upsertRelation({ ...link, weight: 0.8 });
+      expect(updated.createdAt).toBe(link.createdAt);
+      expect(await graph.getRelations(a.id)).toMatchObject([{ createdAt: link.createdAt, weight: 0.8 }]);
+    });
+
     it('gets relations by entity (outgoing)', async () => {
       const { graph } = await createGraph();
       await graph.initialize();

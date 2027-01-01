@@ -222,6 +222,16 @@ describe('RetrievalAugmentor with in-memory sources', () => {
     return (await store.scanByMetadata!(collectionName, { includeTextContent: true })).documents;
   }
 
+  async function retrieveWith(config: RetrievalAugmentorServiceConfig, options: RagRetrievalOptions) {
+    const reader = new RetrievalAugmentor();
+    await reader.initialize(config, mockEmbeddingManager, manager);
+    try {
+      return await reader.retrieveContext('passage', options);
+    } finally {
+      await reader.shutdown();
+    }
+  }
+
   it('writes each document to its own source and isolates queries', async () => {
     const result = await augmentor.ingestDocuments(documents);
     expect(result.effectiveDataSourceIds).toEqual(['public', 'restricted']);
@@ -311,6 +321,53 @@ describe('RetrievalAugmentor with in-memory sources', () => {
     expect(result.retrievedChunks.map(c => c.dataSourceId)).toEqual(['public', 'restricted']);
     expect(result.retrievedChunks[0]).not.toHaveProperty('embedding');
     expect(result.retrievedChunks[1].embedding).toEqual([0.6, 0.8, 0]);
+  });
+
+  it('uses vectors from a similarity category when global MMR merges two sources', async () => {
+    const store = manager.getProvider('memory');
+    await store.upsert('public', [
+      { id: 'first', embedding: [0.1, 0.2, 0.3] },
+      { id: 'different', embedding: [1, 0, 0] },
+    ]);
+    await store.upsert('restricted', [{ id: 'duplicate', embedding: [0.1, 0.2, 0.301] }]);
+    const result = await retrieveWith({
+      ...mockConfig,
+      globalDefaultRetrievalOptions: { topK: 2, strategy: 'mmr', strategyParams: { mmrLambda: 0.2 } },
+      categoryBehaviors: [{
+        category: RagMemoryCategory.USER_EXPLICIT_MEMORY,
+        targetDataSourceIds: ['restricted'],
+        defaultRetrievalOptions: { strategy: 'similarity' },
+      }],
+    }, { targetDataSourceIds: ['public', 'restricted'] });
+    expect(result.diagnostics).toMatchObject({ strategyUsed: 'mmr' });
+    expect(result.retrievedChunks.map(chunk => chunk.id)).toEqual(['first', 'different']);
+    for (const chunk of result.retrievedChunks) expect(chunk).not.toHaveProperty('embedding');
+  });
+
+  it.each([true, false])('uses the requested defaults and respects either user restriction (first is %s)', async firstPersonal => {
+    await manager.getProvider('memory').upsert('restricted', [
+      { id: 'other-topic', embedding: [0.1, 0.2, 0.3], metadata: { topic: 'other' } },
+      { id: 'other-user', embedding: [0.1, 0.2, 0.3], metadata: { topic: 'notes', userId: 'u2' } },
+      { id: 'own', embedding: [0.1, 0.2, 0.2], metadata: { topic: 'notes', userId: 'u1' } },
+      { id: 'shared', embedding: [1, 0, 0], metadata: { topic: 'notes' } },
+    ]);
+    const result = await retrieveWith({
+      ...mockConfig,
+      categoryBehaviors: [
+        {
+          category: RagMemoryCategory.SHARED_KNOWLEDGE_BASE, targetDataSourceIds: ['restricted'],
+          isUserSpecific: firstPersonal,
+          defaultRetrievalOptions: { topK: 3, strategy: 'similarity', metadataFilter: { topic: 'other' } },
+        },
+        {
+          category: RagMemoryCategory.USER_EXPLICIT_MEMORY, targetDataSourceIds: ['restricted'],
+          isUserSpecific: !firstPersonal,
+          defaultRetrievalOptions: { topK: 1, strategy: 'mmr', metadataFilter: { topic: 'notes' } },
+        },
+      ],
+    }, { targetMemoryCategories: [RagMemoryCategory.USER_EXPLICIT_MEMORY], forUserId: 'u1' });
+    expect(result.diagnostics).toMatchObject({ strategyUsed: 'mmr' });
+    expect(result.retrievedChunks.map(chunk => chunk.id)).toEqual(['own']);
   });
 });
 

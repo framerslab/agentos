@@ -14,6 +14,13 @@ describe.each(['memory', 'sqlite'])('memory links on %s', backend => {
   let brain: Brain | undefined;
   let kg: IKnowledgeGraph;
   let graph: KnowledgeGraphMemoryGraph;
+  const meta = { type: 'semantic', scope: 'user', scopeId: 'test', strength: 1, createdAt: Date.now() };
+
+  async function restart() {
+    await graph.shutdown();
+    graph = new KnowledgeGraphMemoryGraph(kg);
+    await graph.initialize();
+  }
 
   beforeEach(async () => {
     if (backend === 'sqlite') {
@@ -25,7 +32,6 @@ describe.each(['memory', 'sqlite'])('memory links on %s', backend => {
     }
     graph = new KnowledgeGraphMemoryGraph(kg);
     await graph.initialize();
-    const meta = { type: 'semantic', scope: 'user', scopeId: 'test', strength: 1, createdAt: Date.now() };
     await graph.addNode('a', meta);
     await graph.addNode('b', meta);
   });
@@ -43,7 +49,7 @@ describe.each(['memory', 'sqlite'])('memory links on %s', backend => {
     const links = await kg.getRelations('a');
     expect(links).toHaveLength(1);
     expect(links[0]).toMatchObject({
-      id: (await sha256('mem_link:CO_ACTIVATED:a:b')).slice(0, 32),
+      id: (await sha256(JSON.stringify(['mem_link', 'CO_ACTIVATED', 'a', 'b']))).slice(0, 32),
       sourceId: 'a', targetId: 'b', label: 'CO_ACTIVATED',
     });
     expect(links[0].weight).toBeCloseTo(0.6);
@@ -55,6 +61,59 @@ describe.each(['memory', 'sqlite'])('memory links on %s', backend => {
     expect(activated[0].activation).toBeCloseTo(0.3);
   });
 
+  it('keeps distinct pairs when the endpoint IDs contain colons', async () => {
+    for (const id of ['b:c', 'a:b', 'c']) await graph.addNode(id, meta);
+    await graph.recordCoActivation(['a', 'b:c']);
+    await graph.recordCoActivation(['a:b', 'c']);
+    expect(await kg.getRelations('a')).toMatchObject([{ targetId: 'b:c' }]);
+    expect(await kg.getRelations('c')).toMatchObject([{ sourceId: 'a:b' }]);
+  });
+
+  it('keeps both directions of a causal link when strengthening the heavier one after restart', async () => {
+    const edge = { type: 'CAUSED_BY' as const, createdAt: Date.now() };
+    await graph.addEdge({ ...edge, sourceId: 'a', targetId: 'b', weight: 0.4 });
+    await graph.addEdge({ ...edge, sourceId: 'b', targetId: 'a', weight: 0.7 });
+    await restart();
+    await graph.recordCoActivation(['a', 'b']);
+    expect(await kg.getRelations('a', { direction: 'outgoing' })).toMatchObject([{ targetId: 'b', weight: 0.4 }]);
+    const incoming = await kg.getRelations('a', { direction: 'incoming' });
+    expect(incoming).toMatchObject([{ sourceId: 'b', label: 'CAUSED_BY' }]);
+    expect(incoming[0].weight).toBeCloseTo(0.8);
+  });
+
+  it('skips all pairs for a failed read and reads once for each remaining group of pairs', async () => {
+    await graph.addNode('c', meta);
+    await graph.addEdge({ sourceId: 'a', targetId: 'b', type: 'CO_ACTIVATED', weight: 0.9, createdAt: Date.now() });
+    await restart();
+    const read = vi.spyOn(kg, 'getRelations').mockRejectedValueOnce(new Error('read failed'));
+    const write = vi.spyOn(kg, 'upsertRelation');
+    await graph.recordCoActivation(['a', 'b', 'c']);
+    expect(read.mock.calls).toEqual([['a', { direction: 'both' }], ['b', { direction: 'both' }]]);
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(await kg.getRelations('a')).toMatchObject([{ targetId: 'b', weight: 0.9 }]);
+    expect(await kg.getRelations('c')).toMatchObject([{ sourceId: 'b', weight: 0.1 }]);
+  });
+
+  it('checks stored supersession even when another type is in the cache', async () => {
+    const edge = { sourceId: 'a', targetId: 'b', createdAt: Date.now() };
+    await graph.addEdge({ ...edge, type: 'SUPERSEDES', weight: 1 });
+    await restart();
+    await graph.addEdge({ ...edge, type: 'SHARED_ENTITY', weight: 0.5 });
+    await graph.recordCoActivation(['b', 'a']);
+    const links = await kg.getRelations('a');
+    expect(links).toHaveLength(2);
+    expect(links).toContainEqual(expect.objectContaining({ label: 'SHARED_ENTITY', weight: 0.5 }));
+  });
+
+  it('keeps a learned weight when consolidation adds the same link after restart', async () => {
+    const edge = { type: 'SHARED_ENTITY' as const, createdAt: Date.now() };
+    await graph.addEdge({ ...edge, sourceId: 'a', targetId: 'b', weight: 0.8 });
+    await restart();
+    await graph.addEdge({ ...edge, sourceId: 'b', targetId: 'a', weight: 0.5 });
+    expect(await kg.getRelations('a')).toMatchObject([{ weight: 0.8 }]);
+    expect(graph.getEdges('b')).toMatchObject([{ weight: 0.8 }]);
+  });
+
   it('counts old copies once and replaces them on recall without removing host relations', async () => {
     const relation = {
       sourceId: 'a', targetId: 'b', type: 'related_to' as const, label: 'CO_ACTIVATED',
@@ -64,9 +123,7 @@ describe.each(['memory', 'sqlite'])('memory links on %s', backend => {
     for (let i = 1; i <= 6; i++) {
       await kg.upsertRelation({ ...relation, weight: i / 10, confidence: i / 10 });
     }
-    await graph.shutdown();
-    graph = new KnowledgeGraphMemoryGraph(kg);
-    await graph.initialize();
+    await restart();
     expect((await graph.spreadingActivation(['a']))[0].activation).toBeCloseTo(0.3);
 
     const host = await kg.upsertRelation({

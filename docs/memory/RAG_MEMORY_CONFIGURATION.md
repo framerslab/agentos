@@ -538,10 +538,22 @@ const vsmConfig: VectorStoreManagerConfig = {
 A persistent graph logs one warning per engine when it uses the generic `graphrag_` prefix or the empty prefix. Set `tablePrefix` to give the graph its own tables in a shared database.
 
 Give each table prefix to one process. Each save replaces the whole graph, so if two processes
-share a prefix, the last save wins. When the adapter supports transactions, a save or `clear()`
-holds the write lock until it commits or rolls back. Without transactions, an interrupted save
-can leave a partial graph. The engine lists documents only after writing the graph, so it can
-read unlisted documents again when you resubmit them.
+share a prefix, the last save wins. A save or `clear()` inside a tracked transaction uses a
+savepoint. The caller decides when to commit or roll back.
+
+- With `better-sqlite3` or a PostgreSQL adapter, the engine opens a transaction for a standalone
+  save or `clear()`. On `better-sqlite3`, other statements on the connection wait for it to finish.
+- On sql.js, a standalone save runs without a transaction. During a save inside a caller's
+  transaction, other writes through the brain wait. A write sent straight to the shared adapter
+  while the savepoint is open joins the save and can roll back with it.
+- Other adapters also run standalone saves without a transaction.
+
+Without a transaction, a save can leave a partial graph. The engine empties the document list
+first and writes it last. After an interruption, it recognizes unlisted documents from their
+contribution rows. They have no content hash, so you can remove them or send the same text
+again to replace their contributions. If the save stopped before those rows were complete,
+call `clear()` and send all documents again. The engine warns when it loads entities but
+cannot identify any documents.
 
 - If you use non-OpenAI embedding models (e.g., Ollama), set `GraphRAGConfig.embeddingDimension`, or provide an `embeddingManager` so the engine can probe the embedding dimension at runtime.
 - `GraphRAGEngine` can run without embeddings and/or without an LLM:

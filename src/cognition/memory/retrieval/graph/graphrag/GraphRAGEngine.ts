@@ -17,6 +17,7 @@
 
 import { bracedText } from '../../../../../safety/validation/jsonText.js';
 import { v4 as uuidv4 } from 'uuid';
+import type { StorageAdapter } from '@framers/sql-storage-adapter';
 import { contentSafeConsole } from '../../../../../core/logging/contentSafeConsole.js';
 
 /**
@@ -303,9 +304,10 @@ interface LLMProvider {
 
 interface PersistenceAdapter {
   transaction?<T>(fn: (trx: PersistenceAdapter) => Promise<T>): Promise<T>;
+  kind?: string;
   capabilities?: ReadonlySet<string>;
-  /** A brain exposes capabilities on its underlying adapter. */
-  adapter?: { capabilities?: ReadonlySet<string> };
+  /** A brain tracks transactions on its underlying adapter. */
+  adapter?: { kind?: string; capabilities?: ReadonlySet<string> };
   exec(script: string): Promise<void>;
   run(statement: string, parameters?: any[]): Promise<{ changes: number }>;
   all<T = unknown>(statement: string, parameters?: any[]): Promise<T[]>;
@@ -3052,6 +3054,10 @@ Provide a comprehensive answer based on the information above.`,
     this.rebuildEntityCommunityIndex();
 
     // Load ingested document IDs (and content hashes when available)
+    this.ingestedDocumentIds.clear();
+    this.ingestedDocumentHashes.clear();
+    this.documentEntityContributions.clear();
+    this.documentRelationshipContributions.clear();
     try {
       const docRows = await this.persistenceAdapter.all<any>(
         `SELECT document_id, content_hash FROM ${this.tablePrefix}ingested_documents`,
@@ -3113,6 +3119,14 @@ Provide a comprehensive answer based on the information above.`,
       // Older persistence states may not have these tables; updates will require a rebuild.
     }
 
+    // A save can stop after writing contributions but before listing the document.
+    // Without a hash, the next ingest replaces those contributions even for identical text.
+    for (const id of this.documentEntityContributions.keys()) this.ingestedDocumentIds.add(id);
+    for (const id of this.documentRelationshipContributions.keys()) this.ingestedDocumentIds.add(id);
+    if (this.entities.size && !this.ingestedDocumentIds.size) {
+      contentSafeConsole.warn('The saved graph is partial. Call clear() and send the documents again to rebuild it.');
+    }
+
     this.persistenceDirty = false;
     return loadedEntitiesWithEmbedding;
   }
@@ -3146,29 +3160,58 @@ Provide a comprehensive answer based on the information above.`,
     }
   }
 
-  private async replaceSnapshot(adapter: PersistenceAdapter): Promise<void> {
-    const capabilities = adapter.capabilities ?? adapter.adapter?.capabilities;
-    const writeSnapshot = this.writeSnapshot.bind(this);
-    if (typeof adapter.transaction === 'function' && capabilities?.has('transactions') !== false) {
-      await adapter.transaction(writeSnapshot);
-    } else {
-      await writeSnapshot(adapter);
-    }
+  private captureSnapshot() {
+    // Copy mutable rows before yielding. Embeddings are replaced as a whole and serialized one at a time.
+    const documents = Array.from(this.ingestedDocumentIds, id => [id, this.ingestedDocumentHashes.get(id)] as const);
+    const entities = Array.from(this.entities.values(), entity => ({
+      ...entity, sourceDocumentIds: [...entity.sourceDocumentIds],
+    }));
+    const relationships = Array.from(this.relationships.values(), rel => ({
+      ...rel, sourceDocumentIds: [...rel.sourceDocumentIds],
+    }));
+    // A pending rebuild means these communities are stale. Reload will detect them again.
+    const communities = this.communitiesDirty ? [] : Array.from(this.communities.values(), community => ({ ...community }));
+    const documentEntities = Array.from(this.documentEntityContributions, ([id, rows]) =>
+      [id, Array.from(rows.values(), row => ({ ...row }))] as const);
+    const documentRelationships = Array.from(this.documentRelationshipContributions, ([id, rows]) =>
+      [id, Array.from(rows.values(), row => ({ ...row }))] as const);
+    return { documents, entities, relationships, communities, documentEntities, documentRelationships };
   }
 
-  private async writeSnapshot(db: PersistenceAdapter): Promise<void> {
-    // A document added while the rows are being written belongs to the next save.
-    const documents = Array.from(this.ingestedDocumentIds, id => [id, this.ingestedDocumentHashes.get(id)] as const);
+  private async replaceSnapshot(adapter: PersistenceAdapter): Promise<void> {
+    const snapshot = this.captureSnapshot();
+    const storage = adapter.adapter ?? adapter;
+    const write = (trx: PersistenceAdapter) => this.writeSnapshot(trx, snapshot, true);
+    // Keep the transaction tracker's async hooks out of browser saves.
+    if (typeof process !== 'undefined' && process.versions?.node) {
+      const { activeTransactionOf, runWithSavepoint } = await import('../../store/adapterTransactionLock.js');
+      const active = activeTransactionOf(storage as StorageAdapter);
+      if (active) return runWithSavepoint(active, write);
+    }
 
+    // Only these adapters keep unrelated statements out of a new transaction.
+    const isolated = storage.kind === 'better-sqlite3' || storage.kind?.includes('postgres');
+    const capabilities = adapter.capabilities ?? storage.capabilities;
+    if (isolated && typeof adapter.transaction === 'function' && capabilities?.has('transactions') !== false) {
+      return adapter.transaction(write);
+    }
+    return this.writeSnapshot(adapter, snapshot, false);
+  }
+
+  private async writeSnapshot(
+    db: PersistenceAdapter,
+    snapshot: ReturnType<GraphRAGEngine['captureSnapshot']>,
+    inTransaction: boolean,
+  ): Promise<void> {
     // Without a transaction, a document must be unlisted until all its rows are in place.
-    await db.exec(`
-      DELETE FROM ${this.tablePrefix}ingested_documents;
-      DELETE FROM ${this.tablePrefix}document_relationships;
-      DELETE FROM ${this.tablePrefix}document_entities;
-      DELETE FROM ${this.tablePrefix}communities;
-      DELETE FROM ${this.tablePrefix}relationships;
-      DELETE FROM ${this.tablePrefix}entities;
-    `);
+    const deletes = [
+      'ingested_documents', 'document_relationships', 'document_entities', 'communities', 'relationships', 'entities',
+    ].map(table => `DELETE FROM ${this.tablePrefix}${table};`);
+    if (inTransaction) {
+      for (const sql of deletes) await db.run(sql);
+    } else {
+      await db.exec(deletes.join('\n'));
+    }
 
     // Persist entities.
     //
@@ -3181,7 +3224,7 @@ Provide a comprehensive answer based on the information above.`,
     // portable across Postgres + SQLite >= 3.24 (default since 2018),
     // and the `EXCLUDED.<col>` reference pulls the proposed insert
     // value without re-binding parameters.
-    for (const entity of this.entities.values()) {
+    for (const entity of snapshot.entities) {
       await db.run(
         `INSERT INTO ${this.tablePrefix}entities
          (id, name, type, description, properties_json, embedding_json, source_document_ids_json, frequency, created_at, updated_at)
@@ -3213,7 +3256,7 @@ Provide a comprehensive answer based on the information above.`,
 
     // Persist relationships (see entity comment above for the
     // INSERT OR REPLACE → ON CONFLICT migration rationale).
-    for (const rel of this.relationships.values()) {
+    for (const rel of snapshot.relationships) {
       await db.run(
         `INSERT INTO ${this.tablePrefix}relationships
          (id, source_entity_id, target_entity_id, type, description, weight, properties_json, source_document_ids_json, created_at)
@@ -3241,11 +3284,7 @@ Provide a comprehensive answer based on the information above.`,
       );
     }
 
-    // Persist communities (see entity comment above). While a rebuild is pending the
-    // in-memory set no longer matches the graph, so no community rows are written and
-    // the next initialize() re-detects communities from the restored graph.
-    const communitiesToPersist = this.communitiesDirty ? [] : Array.from(this.communities.values());
-    for (const community of communitiesToPersist) {
+    for (const community of snapshot.communities) {
       await db.run(
         `INSERT INTO ${this.tablePrefix}communities
          (id, level, parent_community_id, child_community_ids_json, entity_ids_json, relationship_ids_json, summary, findings_json, importance, title, created_at)
@@ -3278,8 +3317,8 @@ Provide a comprehensive answer based on the information above.`,
     }
 
     // Persist per-document contribution tables (used for safe re-ingest updates).
-    for (const [docId, entityMap] of this.documentEntityContributions) {
-      for (const contrib of entityMap.values()) {
+    for (const [docId, rows] of snapshot.documentEntities) {
+      for (const contrib of rows) {
         await db.run(
           `INSERT INTO ${this.tablePrefix}document_entities (document_id, entity_id, entity_name, entity_type, description, frequency)
            VALUES (?, ?, ?, ?, ?, ?)`,
@@ -3295,8 +3334,8 @@ Provide a comprehensive answer based on the information above.`,
       }
     }
 
-    for (const [docId, relMap] of this.documentRelationshipContributions) {
-      for (const contrib of relMap.values()) {
+    for (const [docId, rows] of snapshot.documentRelationships) {
+      for (const contrib of rows) {
         await db.run(
           `INSERT INTO ${this.tablePrefix}document_relationships (document_id, relationship_id, source_entity_id, target_entity_id, type, description, weight)
            VALUES (?, ?, ?, ?, ?, ?, ?)`,
@@ -3313,7 +3352,7 @@ Provide a comprehensive answer based on the information above.`,
       }
     }
 
-    for (const [docId, hash] of documents) {
+    for (const [docId, hash] of snapshot.documents) {
       await db.run(
         `INSERT INTO ${this.tablePrefix}ingested_documents (document_id, ingested_at, content_hash) VALUES (?, ?, ?)`,
         [docId, new Date().toISOString(), hash ?? null],
