@@ -386,7 +386,8 @@ export class ToolPermissionManager implements IToolPermissionManager {
     const valid = isToolIdList(toolIds);
     if (valid && (
       toolIds.length === 0 || toolIds.includes(tool.id) || toolIds.includes(tool.name) ||
-      ('emergentMode' in tool && (toolIds.includes(FORGE_TOOL_ID) || toolIds.includes('forge_tool')))
+      // The forge in a list permits what this persona forged. Another persona's tool has to be named.
+      ('forgedBy' in tool && tool.forgedBy === personaId && (toolIds.includes(FORGE_TOOL_ID) || toolIds.includes('forge_tool')))
     )) return { isAllowed: true };
 
     const reason = valid
