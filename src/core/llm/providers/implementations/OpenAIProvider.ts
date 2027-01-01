@@ -55,7 +55,7 @@ import { clampMaxOutputTokens } from '../model-output-limits.js';
 import { mapEffortToOpenAiReasoningEffortForModel, mapEffortToOpenAiResponsesEffort } from '../model-effort.js';
 import { computeRetryBackoffMs, isResendableStatus, waitForRetry } from './retry-backoff.js';
 import { operationIdHeaderNamed, operationIdHeaders, resolveOperationIdHeader, setOperationIdHeaders } from './operation-id.js';
-import { redactUrlSecrets } from '../url-secrets.js';
+import { baseUrlCredentials, maskStrings, redactUrlSecrets } from '../url-secrets.js';
 import {
   OPENAI_LONG_CONTEXT_INPUT_MULTIPLIER,
   OPENAI_LONG_CONTEXT_OUTPUT_MULTIPLIER,
@@ -182,6 +182,8 @@ namespace OpenAIAPITypes {
     index: number;
     /** Left out by some servers on the chunk that carries the finish reason. */
     delta?: StreamDelta;
+    /** Some gateways send the complete text only on the finish event. */
+    message?: { content?: string | null };
     finish_reason: string | null;
     logprobs?: unknown;
   }
@@ -1050,8 +1052,8 @@ function sumModelUsage(a: ModelUsage | undefined, b: ModelUsage | undefined): Mo
 const retriedResponsesUsage = new WeakMap<object, ModelUsage>();
 
 /**
- * The cost a gateway's response header reported for an answer read whole, keyed by the answer's parsed body
- * ({@link OpenAITransportIdentity.reportedCostHeader}).
+ * A gateway's reported cost, keyed by the parsed answer or stream. For Requesty this holds the charges
+ * from earlier sends alone, since a later event can still correct the successful send's cost.
  */
 const reportedCosts = new WeakMap<object, number>();
 
@@ -1188,11 +1190,19 @@ export class OpenAIProvider implements IProvider {
   /** @inheritdoc */
   public defaultModelId?: string;
 
-  private config!: OpenAIProviderConfig; // Asserted as initialized by `initialize`
+  protected config!: OpenAIProviderConfig;
+  /** Gateways with separate whole and stream deadlines also bound each read of the stream. */
+  protected streamRequestTimeout?: number;
+  /** A gateway that serves every completion on the chat route, including GPT-5 and GPT-6 tool calls. */
+  protected readonly chatCompletionsOnly: boolean = false;
+  /** The gateway bills the amount in `usage.cost` and supplies no price header. */
+  protected readonly costInUsage: boolean = false;
+  /** Record failures for every configured key, even a single key or one the caller selected. */
+  protected readonly trackConfiguredKeys: boolean = false;
   /** The provider this transport is served as, from the configuration; undefined for OpenAI's own. */
   private servedAs: OpenAITransportIdentity | undefined;
   private keyPool: ApiKeyPool | null = null;
-  private availableModelsCache: Map<string, ModelInfo> = new Map();
+  protected readonly availableModelsCache = new Map<string, ModelInfo>();
 
   // OpenAI's price table (USD per 1K tokens) lives in openaiPricing.ts, so a
   // caller can price a call before it is made without loading this provider.
@@ -1279,18 +1289,15 @@ export class OpenAIProvider implements IProvider {
     }
   }
 
-  /**
-   * Fetches the list of available models from OpenAI and updates the internal cache.
-   * @private
-   * @throws {OpenAIProviderError} If fetching or parsing models fails.
-   */
-  protected async refreshAvailableModels(): Promise<void> {
-    const apiKey = await this.getApiKey();
-    const response = await this.makeApiRequest<OpenAIAPITypes.ListModelsResponse>(
-      '/models',
-      'GET',
-      apiKey
-    );
+  /** Read the catalog with the same pool and cancellation as the call that needs it. */
+  protected async fetchModelList<T>(signal?: AbortSignal): Promise<T> {
+    const apiKey = await this.getApiKey(undefined, signal);
+    return this.makeApiRequest<T>('/models', 'GET', apiKey, undefined, false, undefined, signal);
+  }
+
+  /** Load the models this endpoint serves into the cache. */
+  protected async refreshAvailableModels(signal?: AbortSignal): Promise<void> {
+    const response = await this.fetchModelList<OpenAIAPITypes.ListModelsResponse>(signal);
 
     this.availableModelsCache.clear();
     const native = this.isNativeOpenAiEndpoint();
@@ -1448,7 +1455,7 @@ export class OpenAIProvider implements IProvider {
     );
   }
 
-  /** Where a request's key came from, for the pool's bookkeeping: an override or an OAuth token is never marked or hopped. */
+  /** Only a draw from the pool may switch to another key. */
   private keySourceOf(apiKeyOverride?: string): 'pool' | 'override' | 'oauth' {
     if (apiKeyOverride) return 'override';
     // `config` is optional here: the routing tests stub the request path and set no config.
@@ -1510,7 +1517,7 @@ export class OpenAIProvider implements IProvider {
       // A Responses-only model has no Chat Completions route: its probe goes to /responses, which takes a plain
       // string as input (https://developers.openai.com/api/reference/resources/responses/methods/create).
       const family = this.modelFamilyId(model, vendorPinnedModelIds);
-      const response = isOpenAIResponsesOnlyModel(family)
+      const response = !this.chatCompletionsOnly && isOpenAIResponsesOnlyModel(family)
         ? await fetch(`${baseURL}/responses`, {
             method: 'POST',
             headers: headers(),
@@ -1542,18 +1549,23 @@ export class OpenAIProvider implements IProvider {
 
   /**
    * The cost the provider's API reported for `answer`, for a transport served as a provider that reports one
-   * ({@link OpenAITransportIdentity.reportedCostHeader}, {@link OpenAITransportIdentity.reportsCostInBody}).
+   * in a response header or in the answer's body.
    *
    * @param answer A parsed response body, a stream chunk or a `/responses` result.
    * @returns The cost in USD; undefined for OpenAI's own transport and for an answer that reports none.
    */
   private reportedCostUSD(answer: unknown): number | undefined {
+    if (this.costInUsage) {
+      const cost = costFigure((answer as { usage?: { cost?: unknown } } | undefined)?.usage?.cost);
+      const previous = answer && typeof answer === 'object' ? reportedCosts.get(answer) : undefined;
+      return previous === undefined ? cost : previous + (cost ?? 0);
+    }
     return this.reportsOwnCost ? reportedCostOf(answer) : undefined;
   }
 
-  /** Whether the provider this transport is served as reports each call's cost, in a header or in the answer. */
+  /** Whether the provider behind this transport reports each call's cost, in a header or in the answer. */
   private get reportsOwnCost(): boolean {
-    return Boolean(this.servedAs?.reportedCostHeader || this.servedAs?.reportsCostInBody);
+    return Boolean(this.costInUsage || this.servedAs?.reportedCostHeader || this.servedAs?.reportsCostInBody);
   }
 
   /**
@@ -1568,6 +1580,7 @@ export class OpenAIProvider implements IProvider {
    */
   private withReportedCost(usage: ModelUsage, answer: unknown, fallbackCost?: number): ModelUsage {
     const reported = this.reportedCostUSD(answer) ?? fallbackCost;
+    if (this.costInUsage && reported === undefined) delete usage.costUSD;
     return reported === undefined ? usage : { ...usage, costUSD: reported };
   }
 
@@ -1580,7 +1593,7 @@ export class OpenAIProvider implements IProvider {
    * @param vendorPinned Whether the id may carry such a pin.
    * @returns The model name to classify.
    */
-  private modelFamilyId(modelId: string, vendorPinned = this.servedAs?.vendorPinnedModelIds): string {
+  protected modelFamilyId(modelId: string, vendorPinned = this.servedAs?.vendorPinnedModelIds): string {
     if (!vendorPinned) return modelId;
     const slash = modelId.indexOf('/');
     return slash > 0 && slash < modelId.length - 1 ? modelId.slice(slash + 1) : modelId;
@@ -1619,10 +1632,8 @@ export class OpenAIProvider implements IProvider {
     this.refuseRetiredModel(modelId);
     const apiKey = await this.getApiKey(options.apiKeyOverride, options.abortSignal);
 
-    // Responses-only models and GPT-5/6 tool calls go to /v1/responses;
-    // every other call takes the chat path. generateCompletionStream applies the same rule. On both paths the
-    // caller's signal aborts the request in flight and stops its retries.
-    if (shouldRouteToOpenAiResponsesApi(this.modelFamilyId(modelId), messages, options)) {
+    // A chat-only gateway handles even the models and tool calls that OpenAI routes to Responses.
+    if (!this.chatCompletionsOnly && shouldRouteToOpenAiResponsesApi(this.modelFamilyId(modelId), messages, options)) {
       const responsesBody = this.buildResponsesPayload(modelId, messages, options);
       const responsesApiResponse = await this.makeApiRequest<OpenAIAPITypes.ResponsesResponse>(
         '/responses',
@@ -1659,7 +1670,11 @@ export class OpenAIProvider implements IProvider {
         ? this.withReportedCost(this.calculateUsage(apiResponse.usage, apiResponse.model ?? modelId), apiResponse)
         : undefined);
     }
-    return this.mapApiToCompletionResponse(apiResponse);
+    const answer = this.mapApiToCompletionResponse(apiResponse);
+    if (this.costInUsage && !answer.usage && reportedCosts.has(apiResponse)) {
+      answer.usage = { totalTokens: 0, costUSD: reportedCosts.get(apiResponse) };
+    }
+    return answer;
   }
 
   /** @inheritdoc */
@@ -1693,11 +1708,12 @@ export class OpenAIProvider implements IProvider {
 
     // The routing rule generateCompletion uses, so a streamed call reaches the
     // same endpoint with the same effort as its non-streamed twin.
-    const viaResponses = shouldRouteToOpenAiResponsesApi(this.modelFamilyId(modelId), messages, options);
+    const viaResponses = !this.chatCompletionsOnly && shouldRouteToOpenAiResponsesApi(this.modelFamilyId(modelId), messages, options);
     const endpoint = viaResponses ? '/responses' : '/chat/completions';
     const requestBody = viaResponses
       ? this.buildResponsesPayload(modelId, messages, options, true)
       : this.buildChatCompletionPayload(modelId, messages, options, true);
+    const streamTimeout = options.requestTimeout ?? this.streamRequestTimeout;
 
     let stream: ReadableStream<Uint8Array>;
     try {
@@ -1707,7 +1723,7 @@ export class OpenAIProvider implements IProvider {
         apiKey,
         requestBody,
         true,
-        options.requestTimeout,
+        streamTimeout,
         abortSignal,
         { max: options.maxAttempts, onAttempt: options.onAttempt, operationId: options.operationId },
         this.keySourceOf(options.apiKeyOverride),
@@ -1725,7 +1741,7 @@ export class OpenAIProvider implements IProvider {
       yield* this.mapResponsesStream(stream, modelId, abortSignal);
       return;
     }
-    yield* this.mapChatStream(stream, modelId, abortSignal);
+    yield* this.mapChatStream(stream, modelId, abortSignal, apiKey, this.streamRequestTimeout === undefined ? undefined : streamTimeout);
   }
 
   /**
@@ -1786,6 +1802,8 @@ export class OpenAIProvider implements IProvider {
     stream: ReadableStream<Uint8Array>,
     modelId: string,
     abortSignal: AbortSignal | undefined,
+    apiKey: string,
+    idleMs?: number,
   ): AsyncGenerator<ModelCompletionResponse, void, undefined> {
     const accumulatedToolCalls: Map<number, { id?: string; type?: 'function'; function?: { name?: string; arguments?: string; }; thoughtSignature?: string }> = new Map();
     const accumulatedRefusal: ChatStreamRefusal = { text: '', seen: false, answered: false };
@@ -1794,6 +1812,7 @@ export class OpenAIProvider implements IProvider {
     let done = false;
     // Whether any text, refusal or tool call has gone out to the caller.
     let delivered = false;
+    let textSent = false;
     // Whether a chunk held a choice.
     let answering = false;
     // A read that failed mid-body (a dropped connection) ends the event loop as a body that ends there does.
@@ -1802,6 +1821,7 @@ export class OpenAIProvider implements IProvider {
     let answeredModel: string | undefined;
     // Response-header reported cost (e.g. X-BF16-Cost-USD), applied at most once on terminal usage.
     const streamReportedCost = this.servedAs?.reportedCostHeader ? reportedCosts.get(stream) : undefined;
+    const refusedCost = this.costInUsage ? reportedCosts.get(stream) : undefined;
     const headerUsage: ModelUsage | undefined =
       streamReportedCost !== undefined ? { totalTokens: 0, costUSD: streamReportedCost } : undefined;
     let usageEmitted = false;
@@ -1826,7 +1846,11 @@ export class OpenAIProvider implements IProvider {
     });
 
     // The answer is whole at its finish reason: a caller may leave there, before the usage and the end marker.
-    const events = readSse(stream, this.sseOptions(() => finished || done, abortSignal));
+    const options = this.sseOptions(() => finished || done, abortSignal);
+    if (idleMs && idleMs > 0) {
+      options.idle = { ms: idleMs, error: () => new OpenAIProviderError(`Stream idle for ${idleMs}ms.`, 'REQUEST_TIMEOUT') };
+    }
+    const events = readSse(stream, options);
     for await (const payload of untilReadFails(events, reading)) {
       if (abortSignal?.aborted) break;
       const data = payload.trim();
@@ -1847,9 +1871,18 @@ export class OpenAIProvider implements IProvider {
       if (failure && finished) {
         // The answer is whole once its finish reason has come: a failure after it takes nothing from the answer, and
         // the usage it reports is read as a usage-only chunk is.
-        if (!apiChunk.usage || usageEmitted) break;
+        const correctedCost = this.costInUsage && this.reportedCostUSD(apiChunk) !== undefined;
+        if (!apiChunk.usage || (usageEmitted && !correctedCost)) break;
         apiChunk = { ...apiChunk, model: apiChunk.model ?? answeredModel ?? modelId, choices: [] };
       } else if (failure) {
+        if (this.trackConfiguredKeys) {
+          const { mask } = this.errorMask(apiKey);
+          failure.message = mask(failure.message);
+          if (failure.type) failure.type = mask(failure.type);
+          if (typeof failure.code === 'string') failure.code = mask(failure.code);
+          failure.raw = maskStrings(failure.raw, mask);
+          if (apiChunk.usage) apiChunk.usage = maskStrings(apiChunk.usage, mask) as OpenAIAPITypes.Usage;
+        }
         const usage = apiChunk.usage
           ? this.withReportedCost(this.calculateUsage(apiChunk.usage, apiChunk.model ?? answeredModel ?? modelId), apiChunk, usageEmitted ? undefined : streamReportedCost)
           : usageEmitted ? undefined : headerUsage;
@@ -1861,6 +1894,12 @@ export class OpenAIProvider implements IProvider {
           details: failure.raw,
         }, usage);
         return;
+      }
+      // The final message can repeat all the deltas. Only a stream with no text yet needs it as a delta.
+      const choice = apiChunk?.choices?.[0];
+      if (this.chatCompletionsOnly && !textSent && choice?.finish_reason && !choice.delta?.content &&
+          typeof choice.message?.content === 'string') {
+        choice.delta = { ...choice.delta, content: choice.message.content };
       }
       let mapped: ModelCompletionResponse;
       try {
@@ -1884,6 +1923,7 @@ export class OpenAIProvider implements IProvider {
         answeredModel = mapped.modelId;
       }
       // Pieces of a tool call are nothing a caller can use yet: a stream that fails after them alone still throws.
+      if (mapped.responseTextDelta) textSent = true;
       if (mapped.responseTextDelta || mapped.refusalDelta) delivered = true;
       if ((streamReportedCost !== undefined || this.servedAs?.reportsCostInBody) && mapped.isFinal && !mapped.usage && mapped.choices[0]?.finishReason) {
         if (pendingFinishChunk) {
@@ -1912,6 +1952,11 @@ export class OpenAIProvider implements IProvider {
         yield { ...pendingFinishChunk, isFinal: false };
         pendingFinishChunk = undefined;
       }
+      // A later price replaces the earlier price for this send. Each includes the same previous charges.
+      if (refusedCost !== undefined && mapped.isFinal && (!usageEmitted || mapped.usage?.costUSD !== undefined)) {
+        const usage = mapped.usage ?? { totalTokens: 0 };
+        mapped.usage = { ...usage, costUSD: refusedCost + (usage.costUSD ?? 0) };
+      }
       if (mapped.isFinal && mapped.usage) usageEmitted = true;
       yield mapped;
     }
@@ -1923,8 +1968,14 @@ export class OpenAIProvider implements IProvider {
       yield this.abortedStreamChunk(modelId, 'Stream aborted by caller', answeredModel);
       return;
     }
-    // The cost the headers reported, when no usage chunk has carried it.
-    const unreportedCost = usageEmitted ? undefined : headerUsage;
+    // A header or an earlier send can report a charge even when the stream ends without usage.
+    const fallbackUsage = refusedCost === undefined ? headerUsage : { totalTokens: 0, costUSD: refusedCost };
+    const unreportedCost = usageEmitted ? undefined : fallbackUsage;
+    if (!finished && idleMs && reading.failure instanceof OpenAIProviderError && reading.failure.code === 'REQUEST_TIMEOUT') {
+      if (!delivered) throw reading.failure;
+      yield failedChunk('error', { message: reading.failure.message, type: 'stream_error', code: reading.failure.code });
+      return;
+    }
     // A refusal message whose answer never finished was cut off, an empty one
     // included: it is not a refusal the caller can rely on, so the stream ends
     // on an error.
@@ -2402,27 +2453,35 @@ export class OpenAIProvider implements IProvider {
 
   /** @inheritdoc */
   public async getModelInfo(modelId: string): Promise<ModelInfo | undefined> {
+    return this.modelInfoForCall(modelId);
+  }
+
+  /** Refresh once on a miss. A failed refresh leaves the cache usable unless the caller cancelled the lookup. */
+  protected async modelInfoForCall(modelId: string, signal?: AbortSignal): Promise<ModelInfo | undefined> {
     this.ensureInitialized();
-    // Could implement a direct fetch if model not in cache, or rely on cached version.
-    // For now, uses cached version.
+    if (signal?.aborted) throw new OpenAIProviderError('Request aborted by caller.', 'REQUEST_ABORTED');
     if (!this.availableModelsCache.has(modelId)) {
-        // Attempt to refresh and check again, in case it's a new model
-        try {
-            await this.refreshAvailableModels();
-        } catch (error) {
-            log.warn('llm.models_failed', { provider: this.eventProvider, ...listedErrorFields(error) });
-        }
+      try {
+        await this.refreshAvailableModels(signal);
+      } catch (error) {
+        if (signal?.aborted) throw new OpenAIProviderError('Request aborted by caller.', 'REQUEST_ABORTED');
+        log.warn('llm.models_failed', { provider: this.eventProvider, ...listedErrorFields(error) });
+      }
     }
     return this.availableModelsCache.get(modelId);
   }
 
   /** @inheritdoc */
   public async checkHealth(): Promise<{ isHealthy: boolean; details?: unknown }> {
+    // Requesty's free listing says nothing about credit. Bound the draw and one send together.
+    const deadline = this.trackConfiguredKeys
+      ? startKeyProbeDeadline({ timeoutMs: Math.min(this.config?.requestTimeout ?? 10_000, 10_000) })
+      : undefined;
     try {
       // The key a request would send: the OAuth flow's token, or the next key
       // of the pool. The configured string can be a comma-separated key list,
       // which the API rejects as a bearer token.
-      const apiKey = await this.getApiKey();
+      const apiKey = await this.getApiKey(undefined, deadline?.signal);
       // One light call: the default model's record, or the model list when
       // no default is set. No model id is assumed, since OpenAI retires them
       // (gpt-3.5-turbo on 2026-10-23).
@@ -2432,12 +2491,20 @@ export class OpenAIProvider implements IProvider {
               ? `/models/${encodeURIComponent(this.defaultModelId)}`
               : '/models'),
           'GET',
-          apiKey
+          apiKey, undefined, false, undefined, deadline?.signal,
+          deadline ? { max: 1 } : undefined,
+          deadline ? 'health' : undefined,
       );
       return { isHealthy: true };
     } catch (error: unknown) {
+      if (deadline?.timedOut()) {
+        const message = 'Requesty health check timed out.';
+        return { isHealthy: false, details: { message, error: new OpenAIProviderError(message, 'REQUEST_TIMEOUT') } };
+      }
       const message = error instanceof Error ? error.message : 'Health check failed';
       return { isHealthy: false, details: { message, error } };
+    } finally {
+      deadline?.dispose();
     }
   }
 
@@ -3221,7 +3288,8 @@ export class OpenAIProvider implements IProvider {
             choice.delta.tool_calls.forEach(tcDelta => {
                 let currentToolCall = accumulatedToolCalls.get(tcDelta.index);
                 if (!currentToolCall) {
-                    currentToolCall = { function: {} }; // Initialize if new
+                    // Requesty keeps an unfinished argument string for the caller's JSON check.
+                    currentToolCall = { function: this.chatCompletionsOnly ? { arguments: '' } : {} };
                     if (tcDelta.id) currentToolCall.id = tcDelta.id;
                     if (tcDelta.type) currentToolCall.type = tcDelta.type;
                 }
@@ -3310,6 +3378,8 @@ export class OpenAIProvider implements IProvider {
   private mapApiToEmbeddingResponse(
     apiResponse: OpenAIAPITypes.EmbeddingResponse
   ): ProviderEmbeddingResponse {
+    const costUSD = this.reportedCostUSD(apiResponse) ??
+      this.calculateCost(apiResponse.usage.prompt_tokens, 0, apiResponse.model, true);
     return {
       object: 'list',
       data: apiResponse.data.map(d => ({
@@ -3321,12 +3391,7 @@ export class OpenAIProvider implements IProvider {
       usage: {
         prompt_tokens: apiResponse.usage.prompt_tokens,
         total_tokens: apiResponse.usage.total_tokens,
-        costUSD: this.reportedCostUSD(apiResponse) ?? this.calculateCost(
-          apiResponse.usage.prompt_tokens,
-          0, // No completion tokens for embeddings
-          apiResponse.model,
-          true // isEmbedding
-        ),
+        ...(this.costInUsage && costUSD === undefined ? {} : { costUSD }),
       },
     };
   }
@@ -3438,6 +3503,18 @@ export class OpenAIProvider implements IProvider {
     return estimateOpenAICostUSD(modelId, { promptTokens, completionTokens, ...cache });
   }
 
+  /** HTTP bodies and stream errors can both echo the selected key or any of the configured credentials. */
+  protected errorMask(apiKey: string) {
+    const { baseURL, apiKey: configured } = this.config;
+    const keys = [apiKey, configured, ...configured.split(',').map(key => key.trim()), baseUrlCredentials(baseURL) ?? ''];
+    return { keys, mask: (text: string) => redactUrlSecrets(text, baseURL, keys) };
+  }
+
+  /** Read a whole answer. Gateways can check their response shape before the shared mappers read it. */
+  protected async readJsonResponse(response: Response, _endpoint: string, _apiKey: string, _streamed = false): Promise<unknown> {
+    return response.json();
+  }
+
   /**
    * Makes an API request to OpenAI with error handling and retries.
    * @private
@@ -3469,7 +3546,7 @@ export class OpenAIProvider implements IProvider {
     requestTimeoutOverride?: number,
     abortSignal?: AbortSignal,
     attempts?: { max?: number; onAttempt?: (outcome: AttemptOutcome) => void; operationId?: string },
-    keySource?: 'pool' | 'override' | 'oauth',
+    keySource?: 'pool' | 'override' | 'oauth' | 'health',
   ): Promise<T>;
   private async makeApiRequest(
     endpoint: string,
@@ -3491,17 +3568,17 @@ export class OpenAIProvider implements IProvider {
     requestTimeoutOverride?: number,
     abortSignal?: AbortSignal,
     attempts?: { max?: number; onAttempt?: (outcome: AttemptOutcome) => void; operationId?: string },
-    keySource?: 'pool' | 'override' | 'oauth',
+    keySource?: 'pool' | 'override' | 'oauth' | 'health',
   ): Promise<T | ReadableStream<Uint8Array>> {
     const url = `${this.config.baseURL}${endpoint}`;
     // The key this request sends; a key-scoped failure swaps it for the next
     // usable key of the pool (never a per-request override or an OAuth
     // token, which the pool does not hold).
     let currentKey = apiKey;
-    // Only a key the pool handed out is marked or hopped: a per-request
-    // override (even one equal to a pool key) and an OAuth token are the
-    // caller's choice. Without the origin, membership decides.
+    // Only a draw can switch keys. Requesty also records an override's result when the pool holds that key.
     const fromPool = keySource === undefined ? (this.keyPool?.has(apiKey) ?? false) : keySource === 'pool';
+    const trackKey = fromPool || (this.trackConfiguredKeys && keySource === 'override');
+    const canHop = fromPool && (this.keyPool?.size ?? 0) > 1;
     const headers: Record<string, string> = {
       'Authorization': `Bearer ${currentKey}`,
       'User-Agent': 'AgentOS/1.0 (OpenAIProvider)',
@@ -3540,7 +3617,11 @@ export class OpenAIProvider implements IProvider {
     // answer, so they are added to the result the call returns or to the error it ends with.
     const requestModel = typeof body?.model === 'string' ? body.model : '';
     let retriedUsage: ModelUsage | undefined;
-    const ending = (error: Error): Error => this.withRetriedUsage(error, retriedUsage, requestModel);
+    let refusedCost: number | undefined;
+    const ending = (error: Error): Error => {
+      const ended = this.withRetriedUsage(error, retriedUsage, requestModel);
+      return this.costInUsage && refusedCost !== undefined ? this.withRefusedCost(ended, refusedCost, requestModel) : ended;
+    };
     for (let attempt = 0; ; attempt++) {
       if (abortSignal?.aborted) {
         throw ending(new OpenAIProviderError('Request aborted by caller.', 'REQUEST_ABORTED'));
@@ -3587,10 +3668,32 @@ export class OpenAIProvider implements IProvider {
         // spends none of the attempt budget; the attempt's timeout bounds
         // the hops together, and a pool of several keys hops at most once
         // per key.
+        const readError = async (): Promise<OpenAIAPITypes.APIErrorResponse> => {
+          const data = await this.readJsonResponse(response, endpoint, currentKey, expectStream).catch(() => null);
+          if (this.streamRequestTimeout !== undefined && !expectStream && controller.signal.aborted) {
+            report(attempt, response.status, false);
+            controller.signal.throwIfAborted();
+          }
+          const failure = (data ?? {}) as OpenAIAPITypes.APIErrorResponse;
+          // Read each refusal once, including a key hop that shares an attempt with the next send.
+          if (this.costInUsage && method === 'POST') {
+            const cost = this.reportedCostUSD(failure);
+            if (cost !== undefined) refusedCost = (refusedCost ?? 0) + cost;
+          }
+          return failure;
+        };
+        /** The health registry reads a bracketed status before httpStatus. Keep the HTTP status first. */
+        const statusMessage = (message?: string): string | undefined => {
+          if (this.trackConfiguredKeys && typeof message === 'string' && /^\[\d{3}\]/.test(message) &&
+              !message.startsWith(`[${response.status}]`)) return `[${response.status}] ${message}`;
+          return message;
+        };
         let keyErrorData: OpenAIAPITypes.APIErrorResponse | undefined;
         let keyHops = 0;
-        while (!response.ok && fromPool && this.keyPool && this.keyPool.size > 1 && this.keyPool.has(currentKey)) {
-          keyErrorData = ((await response.json().catch(() => null)) ?? {}) as OpenAIAPITypes.APIErrorResponse;
+        while (!response.ok && (canHop || (this.trackConfiguredKeys && trackKey)) && this.keyPool?.has(currentKey)) {
+          keyErrorData = await readError();
+          // Requesty keeps a key in rotation if the caller cancelled the error body before it could be classified.
+          if (this.trackConfiguredKeys) endUnread(response.status, keyErrorData.usage);
           const kind = classifyKeyFailure(response.status, JSON.stringify(keyErrorData));
           if (!kind) break;
           const serverRetryAfterMs = retryAfterMs(response.headers.get('retry-after'), undefined, this.config.keyPool?.maxRetryAfterMs);
@@ -3599,13 +3702,14 @@ export class OpenAIProvider implements IProvider {
             at: attemptStartedAt,
             ...(serverRetryAfterMs !== null ? { retryAfterMs: serverRetryAfterMs } : {}),
           });
-          endUnread(response.status, keyErrorData?.usage);
+          endUnread(response.status, keyErrorData.usage);
+          if (!canHop) break;
           if (this.keyPool.usable() === 0) {
             if (kind !== 'quota') {
               // Every send of this attempt answered: the attempt is reported with its last answer, not as one that
               // got none (the catch below reports only an attempt not reported yet).
               report(attempt, response.status, false, keyErrorData?.usage);
-              throw this.allKeysFailedError(keyErrorData?.error?.message, response.status, keyErrorData?.error?.type, keyErrorData?.error?.code ?? undefined);
+              throw this.allKeysFailedError(statusMessage(keyErrorData?.error?.message), response.status, keyErrorData?.error?.type, keyErrorData?.error?.code ?? undefined);
             }
             break;
           }
@@ -3621,15 +3725,16 @@ export class OpenAIProvider implements IProvider {
           keyErrorData = undefined;
           response = await fetch(url, { ...requestOptions, headers: { ...headers } });
         }
-        clearTimeout(timeoutId);
+        // With separate whole and stream deadlines the whole answer must arrive inside its deadline.
+        if (this.streamRequestTimeout === undefined || expectStream) clearTimeout(timeoutId);
         if (response.ok) report(attempt, response.status, true);
 
         if (!response.ok) {
-          const errorData = keyErrorData ?? (((await response.json().catch(() => null)) ?? {}) as OpenAIAPITypes.APIErrorResponse);
+          const errorData = keyErrorData ?? await readError();
           endUnread(response.status, errorData.usage);
           // Reported once its body is read, so the attempt carries the tokens the body says it billed.
           report(attempt, response.status, false, errorData.usage);
-          const errorMessage = errorData.error?.message || `HTTP error ${response.status}: ${response.statusText}`;
+          const errorMessage = statusMessage(errorData.error?.message) || `HTTP error ${response.status}: ${response.statusText}`;
           const errorType = errorData.error?.type;
           const errorCode = errorData.error?.code;
 
@@ -3644,7 +3749,7 @@ export class OpenAIProvider implements IProvider {
         }
 
         if (expectStream) {
-          if (fromPool && this.keyPool?.has(currentKey)) this.keyPool.markSuccess(currentKey, attemptStartedAt);
+          if (trackKey && this.keyPool?.has(currentKey)) this.keyPool.markSuccess(currentKey, attemptStartedAt);
           if (!response.body) {
             throw new OpenAIProviderError('Expected a stream response but body was null.', 'STREAM_BODY_NULL');
           }
@@ -3655,9 +3760,11 @@ export class OpenAIProvider implements IProvider {
             const reported = costFigure(response.headers?.get(costHeader));
             if (reported !== undefined) reportedCosts.set(response.body, reported);
           }
+          if (refusedCost !== undefined) reportedCosts.set(response.body, refusedCost);
           return response.body;
         }
-        const answer = (await response.json()) as T;
+        const answer = (await this.readJsonResponse(response, endpoint, currentKey)) as T;
+        clearTimeout(timeoutId);
         // A provider that reports the call's cost in a response header: the figure is kept beside the parsed body.
         const costHeader = this.servedAs?.reportedCostHeader;
         if (costHeader && answer && typeof answer === 'object') {
@@ -3669,7 +3776,7 @@ export class OpenAIProvider implements IProvider {
         // last one is returned, and the mapper throws its RESPONSES_FAILED. Its usage, priced as the request it was, is
         // added to what the call returns or ends with (`retriedUsage`).
         const failedStatus = endpoint === '/responses' ? retryableFailedResponseStatus(answer) : undefined;
-        const pooled = fromPool && this.keyPool?.has(currentKey) === true;
+        const pooled = trackKey && this.keyPool?.has(currentKey) === true;
         // A result throttled in its body is the key's 429: the key rests as a 429 rests it, and is never marked a
         // success. Any other answer marks its key a success once its body has been read.
         if (pooled && failedStatus === 429) {
@@ -3705,6 +3812,7 @@ export class OpenAIProvider implements IProvider {
           await waitForRetry(waitMs, abortSignal);
           continue;
         }
+        if (refusedCost !== undefined && answer && typeof answer === 'object') reportedCosts.set(answer, refusedCost);
         if (retriedUsage && answer && typeof answer === 'object') retriedResponsesUsage.set(answer, retriedUsage);
         return answer;
 
@@ -3718,7 +3826,7 @@ export class OpenAIProvider implements IProvider {
           throw ending(new OpenAIProviderError('Request aborted by caller.', 'REQUEST_ABORTED'));
         }
         if (error instanceof OpenAIProviderError) {
-          if (error.code === 'ALL_KEYS_FAILED') throw ending(error);
+          if (error.code === 'ALL_KEYS_FAILED' || error.code === 'API_RESPONSE_MALFORMED') throw ending(error);
           lastError = error;
         } else if (error instanceof Error && error.name === 'AbortError') {
           lastError = new OpenAIProviderError(`Request timed out after ${effectiveTimeout}ms.`, 'REQUEST_TIMEOUT', undefined, undefined, undefined, error);
@@ -3783,6 +3891,30 @@ export class OpenAIProvider implements IProvider {
   }
 
   /**
+   * `error` with what every refused send of the call reported as its cost, the last one's included, in
+   * `details.usage.costUSD`: a gateway that bills in the body bills a refusal too, and a call that ends in an error
+   * would otherwise report its last send alone.
+   * @private
+   */
+  private withRefusedCost(error: Error, costUSD: number, model: string): Error {
+    if (!(error instanceof OpenAIProviderError)) return error;
+    const details = error.details;
+    const plain = details !== null && typeof details === 'object' && !(details instanceof Error) && !Array.isArray(details);
+    const own = plain ? this.usageOfErrorBody((details as { usage?: unknown }).usage, model) : undefined;
+    const usage: ModelUsage = { ...(own ?? { totalTokens: 0 }), costUSD };
+    const withCost = new OpenAIProviderError(
+      error.message,
+      error.code,
+      error.openaiErrorCode,
+      error.openaiErrorType,
+      error.httpStatus,
+      plain ? { ...(details as Record<string, unknown>), usage } : details === undefined ? { usage } : { cause: details, usage },
+    );
+    withCost.stack = error.stack;
+    return withCost;
+  }
+
+  /**
    * An error body's usage priced as its request: the Responses spelling (`input_tokens`), the Chat Completions one
    * (`prompt_tokens`), or the provider's form as it is; undefined for anything else.
    * @private
@@ -3807,6 +3939,10 @@ export class OpenAIProvider implements IProvider {
         if (tail.trim()) log.warn('llm.stream_invalid', { provider: this.eventProvider, bytes: new TextEncoder().encode(tail).byteLength, reason: 'framing' });
       },
       onReadError: (error) => {
+        if (this.streamRequestTimeout !== undefined && error instanceof OpenAIProviderError && error.code === 'REQUEST_TIMEOUT') {
+          log.warn('llm.stream_failed', { provider: this.eventProvider, ...listedErrorFields(error) });
+          throw error;
+        }
         const message = error instanceof Error ? error.message : 'Stream parsing error';
         log.error('llm.stream_failed', { provider: this.eventProvider, ...listedErrorFields(error) });
         throw new OpenAIProviderError(message, 'STREAM_PARSING_ERROR', undefined, undefined, undefined, error);

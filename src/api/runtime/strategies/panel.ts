@@ -6,7 +6,6 @@
  * vendors; a chair synthesizes, or `chair: false` returns the seats'
  * outputs under their names. Compiled per call with the seating result.
  */
-import { agent as createAgent } from '../agent.js';
 import type {
   AgencyOptions,
   AgencyStreamPart,
@@ -20,14 +19,8 @@ import type {
 } from '../types.js';
 import { AgencyConfigError, AgencyPanelError, AgencyQuorumError } from '../types.js';
 import type { FallbackSignal } from '../generateText.js';
-import {
-  isAgent,
-  mergeDefaults,
-  checkBeforeAgentInput,
-  accumulateExtraUsage,
-  buildAgentCallUsage,
-  callRecordExtras,
-} from './shared.js';
+import { newLedger, runSeat, type SeatLedger } from './seat.js';
+import { addUsage, buildAgentCallUsage, callRecordExtras, isAgent } from './shared.js';
 import { lazyLogger } from '../lazyLogger.js';
 import { callAgencyCallback } from '../agencyLog.js';
 import type { SeatedRoster, SeatedConfig } from '../pool/seating.js';
@@ -45,18 +38,6 @@ import { globalLLMProviderHealth } from '../../../core/safety/LLMProviderHealthR
 
 const agencyLogger = lazyLogger('agency');
 
-type Usage = {
-  promptTokens: number;
-  completionTokens: number;
-  totalTokens: number;
-  costUSD?: number;
-  cacheReadTokens?: number;
-  cacheCreationTokens?: number;
-  cacheCreationExtendedTokens?: number;
-};
-
-type UsageSnapshot = Parameters<typeof buildAgentCallUsage>[0];
-
 type Callbacks = NonNullable<AgencyOptions['on']>;
 
 type Notify = (event: unknown) => void;
@@ -68,6 +49,12 @@ type Outcome =
   | { kind: 'timeout'; durationMs: number }
   | { kind: 'rejected'; reason: string; durationMs: number }
   | { kind: 'error'; message: string; durationMs: number };
+
+class SeatEnded extends Error {
+  constructor(readonly outcome: Outcome) {
+    super('seat ended');
+  }
+}
 
 /** What a call that returned says about who answered it, and with what. */
 interface Answered {
@@ -92,7 +79,8 @@ const textOf = (result: Record<string, unknown>): string => (typeof result.text 
 
 const nonWhitespace = (text: string): number => text.replace(/\s/g, '').length;
 
-const usageOf = (value: unknown): UsageSnapshot => (isRecord(value) ? (value as NonNullable<UsageSnapshot>) : undefined);
+const usageOf = (value: unknown): Partial<AgentCallRecord['usage']> | undefined =>
+  isRecord(value) ? value as Partial<AgentCallRecord['usage']> : undefined;
 
 const isFallbackSignal = (value: unknown): value is FallbackSignal =>
   isRecord(value) && typeof value.fired === 'boolean';
@@ -400,15 +388,7 @@ export function compilePanel(
     // in roster order after the fan-out, as parallel builds its records.
     const agentCalls: AgentCallRecord[] = [];
     const callRecords = new Map<string, AgentCallRecord>();
-    const usage: Usage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
-    const addUsage = (value: unknown): void => {
-      const call = usageOf(value);
-      if (!call) return;
-      usage.promptTokens += call.promptTokens ?? 0;
-      usage.completionTokens += call.completionTokens ?? 0;
-      usage.totalTokens += call.totalTokens ?? 0;
-      accumulateExtraUsage(usage, call);
-    };
+    const usage: AgentCallRecord['usage'] = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
     const ledger = (quorum?: PanelQuorumRecord): PanelLedger => ({
       seats: seatNames.map((n) => records.get(n)).filter((r): r is PanelSeatRecord => r !== undefined),
       seating: seating.record,
@@ -423,8 +403,8 @@ export function compilePanel(
         : received;
 
     /**
-     * Runs one seat or the chair: its `beforeAgent` gate, then its model call,
-     * under its deadline. The gate's post-approval check reads the input, the
+     * Calls {@link runSeat} for a seat or the chair under its deadline.
+     * The gate's post-approval check reads the input, the
      * input with the approver's instructions the seat is sent, and each of
      * `parts` on its own: the texts the chair's input is built from. The call
      * carries the seat's own stop, which its deadline aborts, so a call that
@@ -438,6 +418,7 @@ export function compilePanel(
       input: string,
       deadlineMs: number | undefined,
       slot: ApprovalSlot,
+      own: SeatLedger,
       parts: readonly string[] = [],
     ): Promise<Outcome> => {
       const started = Date.now();
@@ -453,24 +434,11 @@ export function compilePanel(
       // tool, and an approval that returns afterwards starts nothing.
       signal.addEventListener('abort', () => { slot.settled = true; }, { once: true });
       const unlink = linkAbort(callerSignal, stop);
-      // An async boundary of its own: a generate that throws synchronously
-      // rejects this promise, and cannot escape the seat or keep its slot.
-      const work = (async (): Promise<Outcome> => {
-        // A seat that takes its slot after the caller's abort asks no approval and sends nothing.
-        if (signal.aborted) return { kind: 'threw', error: signal.reason, durationMs: elapsed() };
-        const approval = await checkBeforeAgentInput(owner, input, agentCalls.slice(), { ...agencyConfig, on: ownerOn }, parts);
-        const decision = approval.decision;
-        // An abort that landed while the approval was pending: the seat sends nothing, whatever the handler said.
-        if (signal.aborted) return { kind: 'threw', error: signal.reason, durationMs: elapsed() };
-        if (decision && !decision.approved) {
-          return { kind: 'rejected', reason: decision.reason ?? 'rejected by HITL', durationMs: elapsed() };
-        }
-        // No model call starts after the seat has settled.
+      const cfg = isAgent(target) ? undefined : target;
+      // A seat stopped by its deadline or breaker must not consume tools during a build.
+      const callOptions = (): Record<string, unknown> => {
         const left = remaining();
-        if (slot.settled || left === 0) return { kind: 'timeout', durationMs: elapsed() };
-        // The input the check read, the approver's instructions included.
-        const effective = approval.input;
-        const cfg = isAgent(target) ? undefined : target;
+        if (slot.settled || left === 0) throw new SeatEnded({ kind: 'timeout', durationMs: elapsed() });
         // A call with no chain of its own cannot be answered while the
         // breaker its key records under is open (each key has its own, so a
         // sibling's 401 stops the seats on that key only). A chain walks past
@@ -480,12 +448,8 @@ export function compilePanel(
           !cfg.fallbackProviders?.length &&
           globalLLMProviderHealth.isOpen(seatHealthId({ provider: cfg.provider, model: cfg.model ?? '', apiKey: cfg.apiKey, baseUrl: cfg.baseUrl }))
         ) {
-          return { kind: 'error', message: 'circuit open', durationMs: elapsed() };
+          throw new SeatEnded({ kind: 'error', message: 'circuit open', durationMs: elapsed() });
         }
-        // Every seated config passes through mergeDefaults, the chair included:
-        // agency-level tools reach the seats, and the seated config's own
-        // provider, model, key and URL (undefined included) win the spread.
-        const instance: Agent = isAgent(target) ? target : createAgent({ ...mergeDefaults(target, agencyConfig) });
         const bounds = [left, cfg?.controls?.maxDurationMs, callTimeout].filter((b): b is number => typeof b === 'number');
         const requestTimeout = bounds.length > 0 ? Math.min(...bounds) : undefined;
         const agentOpts: Record<string, unknown> = { ...callOpts };
@@ -498,10 +462,20 @@ export function compilePanel(
         // rides on only with the received requestTimeout it was set for.
         if (left !== undefined && requestTimeout === left) agentOpts.__panelDeadline = true;
         else if (requestTimeout !== callTimeout) delete agentOpts.__panelDeadline;
-        on.agentStart?.({ agent: owner, input: effective, timestamp: Date.now() });
-        const result = await instance.generate(effective, agentOpts);
-        return { kind: 'returned', result: isRecord(result) ? result : {}, durationMs: elapsed(), input: effective };
-      })();
+        return agentOpts;
+      };
+      const work = runSeat(own, { ...agencyConfig, on: ownerOn }, {
+        name: owner, agent: target, input, parts, signal, opts: callOptions, unansweredIsEmpty: true,
+        calling: sent => on.agentStart?.({ agent: owner, input: sent, timestamp: Date.now() }),
+      }).then((seat): Outcome => {
+        if (seat.status === 'refused') {
+          return { kind: 'rejected', reason: seat.reason ?? 'rejected by HITL', durationMs: elapsed() };
+        }
+        return { kind: 'returned', result: seat.result, durationMs: elapsed(), input: seat.input };
+      }, (error: unknown): Outcome => {
+        if (error instanceof SeatEnded) return error.outcome;
+        throw error;
+      });
       work.catch(() => undefined);
       const raced = await withDeadline(work, remaining(), signal).finally(unlink);
       if (raced.timedOut) {
@@ -543,6 +517,7 @@ export function compilePanel(
       assigned: SeatingSeatRecord | undefined,
       outcome: Outcome,
       slot: ApprovalSlot,
+      own: SeatLedger,
     ): PanelSeatRecord => {
       const base = { seat: name, entry: assigned?.entry, provider: cfg?.provider, model: cfg?.model, vendor: cfg ? assigned?.vendor : undefined };
       const { durationMs } = outcome;
@@ -554,13 +529,11 @@ export function compilePanel(
         const failure = failed ? redacted(slot.error) : undefined;
         if (failure !== undefined) logSeatFailed(name, 'error', failure);
         const status: PanelSeatRecord['status'] = failed ? 'error' : nonWhitespace(answered.text) >= minChars ? 'ok' : 'empty';
-        addUsage(outcome.result.usage);
+        addUsage(usage, own.usage);
         callRecords.set(name, {
-          agent: name,
-          input: outcome.input,
+          ...own.agentCalls[0],
           output: answered.text,
           toolCalls: toolCallsOf(outcome.result.toolCalls),
-          usage: answered.usage,
           durationMs,
           ...callRecordExtras({ provider: answered.provider, model: answered.model, finishReason: answered.finishReason, fallback: outcome.result.fallback }),
         });
@@ -610,14 +583,15 @@ export function compilePanel(
         // given up when the seat settles, a timed-out call included.
         await sem.acquire();
         const slot = createApprovalSlot();
+        const own = newLedger();
         let outcome: Outcome;
         try {
-          outcome = await runAgent(name, seat, prompt, seatDeadlineMs, slot);
+          outcome = await runAgent(name, seat, prompt, seatDeadlineMs, slot, own);
         } finally {
           slot.settled = true;
           sem.release();
         }
-        records.set(name, settleSeat(name, isAgent(seat) ? undefined : seat, assigned, outcome, slot));
+        records.set(name, settleSeat(name, isAgent(seat) ? undefined : seat, assigned, outcome, slot, own));
       }),
     );
     for (const n of seatNames) {
@@ -673,11 +647,12 @@ export function compilePanel(
     // The task and the healthy seats' outputs under their names: no model or vendor name reaches the chair.
     const chairInput = `The task:\n"${prompt}"\n\n${block}`;
     const chairSlot = createApprovalSlot();
+    const chairLedger = newLedger(agentCalls);
     let chairOutcome: Outcome;
     try {
       // The chair's input writes more text after the task and after each output but the last, so its
       // check also reads the task and each output on its own.
-      chairOutcome = await runAgent('chair', chairCfg, chairInput, chairDeadlineMs, chairSlot, [prompt, ...healthy.map((s) => s.text)]);
+      chairOutcome = await runAgent('chair', chairCfg, chairInput, chairDeadlineMs, chairSlot, chairLedger, [prompt, ...healthy.map((s) => s.text)]);
     } finally {
       chairSlot.settled = true;
     }
@@ -690,7 +665,7 @@ export function compilePanel(
       throw new AgencyPanelError(`panel chair failed: ${reason}`, ledger(quorum));
     }
     // The chair's call returned, so its usage is billed even when it fails below.
-    addUsage(chairOutcome.result.usage);
+    addUsage(usage, chairLedger.usage);
     if (chairSlot.error !== undefined) {
       throw new AgencyPanelError(`panel chair failed: ${redacted(chairSlot.error)}`, ledger(quorum));
     }
@@ -764,7 +739,7 @@ export function compilePanel(
           yield { type: 'text', text: textOf(result) };
         })(),
         text: textPromise,
-        usage: handled(resultPromise.then((r) => r.usage as Usage)),
+        usage: handled(resultPromise.then((r) => r.usage as AgentCallRecord['usage'])),
         agentCalls: handled(resultPromise.then((r) => (Array.isArray(r.agentCalls) ? (r.agentCalls as AgentCallRecord[]) : []))),
         result: resultPromise,
       };

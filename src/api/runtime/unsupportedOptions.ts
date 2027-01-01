@@ -18,7 +18,7 @@ const REFUSED_ON_GMI: Record<'voice' | 'avatar' | 'channels', { supportedOn: Age
   },
   channels: {
     supportedOn: ['full'],
-    howTo: 'the full runtime (AgentOS.create()) wires channel adapters from its extension packs.',
+    howTo: 'the full runtime (AgentOS.create()) loads channel adapters from its extension packs, and the host routes their messages through a ChannelRouter.',
   },
 };
 

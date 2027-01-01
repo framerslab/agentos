@@ -21,6 +21,7 @@ import type {
 } from '../../core/tools/ITool.js';
 import type { ForgeToolRequest, ForgeResult, ForgeTestResponse } from './types.js';
 import type { EmergentCapabilityEngine } from './EmergentCapabilityEngine.js';
+import { FORGE_TOOL_ID } from './emergentTooling.js';
 import { InvalidToolNameError, forgedToolNameProblem } from './ToolName.js';
 import { refusedSelfChange, selfChangeRefusal } from '../learning/toolContext.js';
 import {
@@ -186,10 +187,15 @@ function forgingAgentAuthor(
  */
 export class ForgeToolMetaTool implements ITool<ForgeToolInput, ForgeResult> {
   /** @inheritdoc */
-  readonly id = 'com.framers.emergent.forge-tool';
+  readonly id = FORGE_TOOL_ID;
 
   /** @inheritdoc */
   readonly name = 'forge_tool';
+  /**
+   * No limit of the host's: a forge that was cut could still register its tool after the model read that it failed. The
+   * sandbox has a limit of its own (`sandboxTimeoutMs`), and the judge's call the provider's.
+   */
+  readonly executionTimeoutMs = 0;
 
   /** @inheritdoc */
   readonly displayName = 'Forge Tool';

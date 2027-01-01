@@ -69,24 +69,24 @@ describe('evaluateTaskOutcome', () => {
     expect(result.reason).toContain('error payload');
   });
 
-  it('returns partial for a short response text (> 0, < 48 chars)', () => {
+  it('scores a short reply as a success', () => {
     const result = evaluateTaskOutcome({
       finalOutput: { ...baseFinalOutput, responseText: 'Short.' },
       didForceTerminate: false,
       degraded: false,
     });
-    expect(result.status).toBe('partial');
-    expect(result.score).toBe(0.6);
+    expect(result.status).toBe('success');
+    expect(result.score).toBe(0.95);
   });
 
-  it('returns partial (degraded) for a short response when degraded', () => {
+  it('scores a short reply on a fallback as a success', () => {
     const result = evaluateTaskOutcome({
       finalOutput: { ...baseFinalOutput, responseText: 'Short.' },
       didForceTerminate: false,
       degraded: true,
     });
-    expect(result.status).toBe('partial');
-    expect(result.score).toBe(0.5);
+    expect(result.status).toBe('success');
+    expect(result.score).toBe(0.85);
   });
 
   it('returns partial when response is empty but tool calls exist', () => {
@@ -136,6 +136,15 @@ describe('evaluateTaskOutcome', () => {
     expect(result.status).toBe('failed');
     expect(result.score).toBe(0);
     expect(result.source).toBe('request_override');
+  });
+
+  it('reads taskSuccess after both spellings of taskOutcome', () => {
+    const score = (customFlags: Record<string, boolean>) => evaluateTaskOutcome({
+      finalOutput: baseFinalOutput, didForceTerminate: false, degraded: false, customFlags,
+    }).score;
+    expect(score({ taskSuccess: true })).toBe(1);
+    expect(score({ taskOutcome: false, taskSuccess: true })).toBe(0);
+    expect(score({ task_outcome: false, taskSuccess: true })).toBe(0);
   });
 
   it('override via customFlags numeric score', () => {
@@ -319,7 +328,7 @@ describe('resolveAdaptiveExecutionConfig', () => {
     expect(resolved.minSamples).toBe(5);
     expect(resolved.minWeightedSuccessRate).toBeCloseTo(0.7);
     expect(resolved.forceAllToolsWhenDegraded).toBe(true);
-    expect(resolved.forceFailOpenWhenDegraded).toBe(true);
+    expect(resolved.forceFailOpenWhenDegraded).toBe(false);
   });
 
   it('respects explicit overrides', () => {

@@ -16,6 +16,7 @@ import {
   type AgentOSUICommandChunk,
   type AgentOSMetadataUpdateChunk,
   type AgentOSWorkflowUpdateChunk,
+  type AgentOSAgencyUpdateChunk,
 } from '../types/AgentOSResponse';
 import { GMIErrorCode } from '../../core/utils/errors.js';
 import { normalizeUsage } from '../../orchestration/turn-planner/helpers';
@@ -133,6 +134,7 @@ export class StreamChunkEmitter {
         chunk = {
           ...baseChunk,
           finalResponseText: data.finalResponseText,
+          finishReason: data.finishReason,
           finalResponseTextPlain: data.finalResponseTextPlain,
           finalToolCalls: data.finalToolCalls,
           finalUiCommands: data.finalUiCommands,
@@ -151,6 +153,9 @@ export class StreamChunkEmitter {
         break;
       case AgentOSResponseChunkType.WORKFLOW_UPDATE:
         chunk = { ...baseChunk, workflow: data.workflow } as AgentOSWorkflowUpdateChunk;
+        break;
+      case AgentOSResponseChunkType.AGENCY_UPDATE:
+        chunk = { ...baseChunk, agency: data.agency } as AgentOSAgencyUpdateChunk;
         break;
       case AgentOSResponseChunkType.METADATA_UPDATE:
         chunk = { ...baseChunk, updates: data.updates } as AgentOSMetadataUpdateChunk;

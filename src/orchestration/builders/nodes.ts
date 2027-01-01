@@ -92,9 +92,17 @@ export function humanNode(config: {
   autoAccept?: boolean;
   /** Auto-reject without human input. */
   autoReject?: boolean | string;
-  /** Delegate to LLM judge instead of human (default model via the central judge resolver). */
+  /**
+   * Sends the question and the run's full input, results and notes to the judge's provider, or to
+   * a fallback provider when that one fails. Results and notes omit top-level keys starting with `_`. If the judge cannot decide,
+   * the node suspends for a person.
+   */
   judge?: JudgeNodeConfig;
-  /** What to do when timeout expires. @default 'error' */
+  /**
+   * Decides what happens if the judge takes longer than `timeout`.
+   * A node waiting for a person suspends at once without a deadline.
+   * @default 'error'
+   */
   onTimeout?: 'accept' | 'reject' | 'error';
   /**
    * Run guardrails AFTER approval to catch destructive actions.
@@ -165,13 +173,14 @@ export function guardrailNode(guardrailIds: string[], config: {
 }
 
 /**
- * Creates an LLM-as-judge evaluation node with structured rubric output.
- * The judge is a gmiNode that enforces single_turn execution and structured JSON output.
+ * Ask the judge to score the content against a rubric and reply with JSON.
+ * The node returns text without checking it against the schema. The next node
+ * must parse and validate the reply before using the scores.
  *
  * @param config.rubric - Evaluation criteria description
  * @param config.schema - Zod schema for structured score output
  * @param config.threshold - Optional minimum passing score per dimension
- * @param config.model - Optional model override for the judge LLM
+ * @param config.model - Optional model id, which may include a provider prefix
  */
 export function judgeNode(config: {
   rubric: string;
@@ -179,16 +188,20 @@ export function judgeNode(config: {
   threshold?: number;
   model?: string;
 }, policies?: NodePolicies): GraphNode {
+  const outputSchema = lowerZodToJsonSchema(config.schema);
   const instructions = [
     'You are an evaluation judge. Your task is to score content against a rubric.',
     '',
     '## Rubric',
     config.rubric,
     '',
+    '## Schema',
+    JSON.stringify(lowerZodToJsonSchema(config.schema, { sizeConstraints: true })),
+    '',
     '## Instructions',
     '1. Read the content in the conversation carefully.',
-    '2. Score each dimension in the rubric on a scale of 1-10.',
-    '3. Respond with ONLY a JSON object matching the required schema.',
+    '2. Score each dimension in the rubric on a scale of 1-10, or within the limits the schema sets.',
+    '3. Respond with ONLY a JSON object matching the schema above.',
     '4. Do not include any other text, explanation, or commentary.',
     config.threshold
       ? `\n## Pass Threshold\nA score of ${config.threshold} or higher on each dimension is required to pass.`
@@ -200,7 +213,8 @@ export function judgeNode(config: {
   return {
     ...base,
     id: nextId('judge'),
-    outputSchema: lowerZodToJsonSchema(config.schema),
+    outputSchema,
+    ...(config.model ? { llm: { providerId: '', model: config.model } } : {}),
   };
 }
 

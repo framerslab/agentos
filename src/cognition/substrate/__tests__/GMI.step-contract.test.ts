@@ -31,7 +31,27 @@ describe('GMI step contract (runtime path)', () => {
     ]);
     const steps = of(chunks, GMIOutputChunkType.STEP_FINISHED).map((c) => c.content);
     expect(steps.map((s) => [s.stepIndex, s.text, s.finishReason])).toEqual([[0, 'Let me check.', 'tool_calls'], [1, '', 'tool_calls'], [2, 'Found it.', 'stop']]);
-    expect(output.responseText).toBe('Let me check.Found it.');
+    expect(output.responseText).toBe('Let me check.\n\nFound it.');
+  });
+
+  it('a turn stopped after its last text leaves no reply for the next turn to read', async () => {
+    const { provider, received } = scriptedProvider([textReply('Draft.'), textReply('Ready.')]);
+    const { gmi } = await createScriptedGmi({ provider });
+    const caller = new AbortController();
+    const stream = gmi.processTurnStream(textTurn('t1', 'Hi.', { options: { abortSignal: caller.signal } }));
+    for (let next = await stream.next(); !next.done; next = await stream.next()) {
+      if (next.value.type === GMIOutputChunkType.STEP_FINISHED) caller.abort();
+    }
+    const { output } = await runTurn(gmi, textTurn('t2', 'And now?'));
+    expect(output.responseText).toBe('Ready.');
+    expect(JSON.stringify(received[1])).not.toContain('Draft.');
+  });
+
+  it.each([0, 1, 2])('keeps a limit of %s model steps given to the GMI itself', async (maxToolLoopIterations) => {
+    const { provider, received } = scriptedProvider(Array.from({ length: 5 }, (_, i) => toolCallReply([{ id: `call_${i}`, name: 'lookup', args: {} }])));
+    const { gmi } = await createScriptedGmi({ provider, config: { maxToolLoopIterations } });
+    await runTurn(gmi, textTurn('t1', 'Look it up.'));
+    expect(received).toHaveLength(maxToolLoopIterations);
   });
 
   it('a provider that sends no deltas gets its final content emitted once', async () => {

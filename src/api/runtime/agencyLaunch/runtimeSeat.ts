@@ -21,7 +21,7 @@ import {
   type ToolCallRequest,
   type ToolResultChunkPayload,
 } from '../../../cognition/substrate/IGMI.js';
-import { GMIError, GMIErrorCode } from '../../../core/utils/errors.js';
+import { readGmiTurn } from '../../../cognition/substrate/readTurn.js';
 import { composeReceivedGate, type ApprovalGateFn } from '../approval-gate.js';
 import { TurnLock } from '../gmiSession.js';
 import { gmiTurnFinishReason } from '../gmiResults.js';
@@ -103,25 +103,6 @@ function seatError(name: string, code: string | undefined): Error {
   return error;
 }
 
-/**
- * The error a failed turn reported, whole, for the launch's `logError`: its ERROR chunk's details (a GMIError's plain
- * form: name, message, code, details, stack), else its output's error.
- */
-function turnError(details: Record<string, unknown> | undefined, output: GMIOutput['error'], content: unknown): GMIError {
-  const text = (key: 'name' | 'message' | 'code' | 'stack'): string | undefined => {
-    const value = details?.[key];
-    return typeof value === 'string' ? value : undefined;
-  };
-  const code = text('code') ?? output?.code ?? GMIErrorCode.GMI_PROCESSING_ERROR;
-  const message = text('message') ?? output?.message ?? (typeof content === 'string' ? content : 'The turn failed.');
-  const error = new GMIError(message, code, output?.details ?? details?.details);
-  const name = text('name');
-  if (name) error.name = name;
-  const stack = text('stack');
-  if (stack) error.stack = stack;
-  return error;
-}
-
 /** The code of a thrown error, when it carries a string or numeric one. */
 function codeOf(error: unknown): string | undefined {
   const code = (error as { code?: unknown } | null | undefined)?.code;
@@ -189,12 +170,10 @@ export function runtimeSeat(options: RuntimeSeatOptions): RuntimeSeatHandle {
   /** One turn of the seat's GMI, under the call's stop. */
   const runTurn = async (prompt: string, signal: AbortSignal | undefined): Promise<GenerateTextResult> => {
     const calls = new Map<string, ToolCallRecord>();
-    let output: GMIOutput | undefined;
-    let failure: { details?: Record<string, unknown>; content: unknown } | undefined;
+    let read: Awaited<ReturnType<typeof readGmiTurn>>;
     let lastStep: StepFinishedChunkPayload | undefined;
     let calledTools = false;
     let lastStepCalledTools = false;
-    let streamed = '';
     try {
       const turn = options.gmi.processTurnStream({
         interactionId: `turn-${randomUUID()}`,
@@ -211,16 +190,8 @@ export function runtimeSeat(options: RuntimeSeatOptions): RuntimeSeatHandle {
           ...(options.toolCallGate ? { toolCallGate: options.toolCallGate } : {}),
         },
       });
-      for (;;) {
-        const next = await turn.next();
-        if (next.done) {
-          output = next.value;
-          break;
-        }
-        const chunk = next.value;
-        if (chunk.type === GMIOutputChunkType.TEXT_DELTA && typeof chunk.content === 'string') {
-          streamed += chunk.content;
-        } else if (chunk.type === GMIOutputChunkType.STEP_FINISHED) {
+      read = await readGmiTurn(turn, (chunk) => {
+        if (chunk.type === GMIOutputChunkType.STEP_FINISHED) {
           lastStep = chunk.content as StepFinishedChunkPayload;
           lastStepCalledTools = calledTools;
           calledTools = false;
@@ -233,19 +204,16 @@ export function runtimeSeat(options: RuntimeSeatOptions): RuntimeSeatHandle {
           // A tool's error stays out of the record: its message can carry what the seat's model must not echo.
           if (call && result.isError) call.error = 'the tool failed';
           else if (call) call.result = result.result;
-        } else if (chunk.type === GMIOutputChunkType.ERROR) {
-          failure = { details: chunk.errorDetails as Record<string, unknown> | undefined, content: chunk.content };
         }
-      }
+      });
     } catch (thrown) {
       throw failed(thrown, signal);
     }
-    // A failed turn does not throw: it yields an ERROR chunk and returns its error with the usage of the steps it made.
-    if (failure || output?.error) {
+    const { text, output, failure } = read;
+    if (failure) {
       addUsage(usageOf(output));
-      throw failed(turnError(failure?.details, output?.error, failure?.content), signal);
+      throw failed(failure, signal);
     }
-    const text = output?.responseText ?? streamed;
     const usage = usageOf(output);
     addUsage(usage);
     record.status = 'completed';

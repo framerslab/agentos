@@ -77,9 +77,9 @@ export interface PermissionCheckResult {
  * capabilities listed in the `tool.requiredCapabilities` array. If `false`, this check might be bypassed
  * or handled with more leniency (though generally not recommended for tools accessing sensitive resources).
  * @property {Record<string, FeatureFlag[]>} [toolToSubscriptionFeatures] - Optional. A mapping where keys are
- * tool IDs (`ITool.id`) or tool names (`ITool.name`), and values are arrays of `FeatureFlag` objects (or their string identifiers).
- * This allows linking specific tools to subscription features, meaning a user must have the corresponding
- * features enabled via their subscription tier to use the tool.
+ * tool IDs (`ITool.id`) or tool names (`ITool.name`), and values are arrays of `FeatureFlag` objects.
+ * The first non-empty list wins, checking the ID before the name. With a subscription service,
+ * the user's tier must include every feature on that list.
  * @property {boolean} [logToolCalls=false] - If true, detailed information about permission checks for tool calls will be logged. Defaults to false.
  * @example
  * // Example: Only users with "AdvancedAnalysisTools" and "PremiumSupport" features can use "financial_data_analyzer_v2"
@@ -95,6 +95,11 @@ export interface PermissionCheckResult {
  * };
  */
 export interface ToolPermissionManagerConfig {
+  /**
+   * Replaces the definition's list entirely. An empty array, null or undefined imposes no limit.
+   * A malformed answer permits no tools. Entries match a tool's ID first, then its name.
+   */
+  personaToolIds?: (personaId: string) => readonly string[] | null | undefined;
   strictCapabilityChecking?: boolean;
   toolToSubscriptionFeatures?: Record<string, FeatureFlag[]>;
   logToolCalls?: boolean; // Added this line
@@ -109,6 +114,12 @@ export interface ToolPermissionManagerConfig {
  * features, and any other custom authorization rules before a tool is allowed to execute.
  */
 export interface IToolPermissionManager {
+  /** Whether this persona's tool list restricts the catalog. */
+  hasPersonaToolList?(personaId: string): boolean;
+
+  /** Check only the persona's list against the tool's ID and name. */
+  checkPersonaToolList?(personaId: string, tool: Pick<ITool, 'id' | 'name'>): PermissionCheckResult;
+
   /**
    * Initializes the ToolPermissionManager with its specific configuration and any
    * necessary service dependencies (like authentication or subscription services).
@@ -189,9 +200,8 @@ export interface IToolPermissionManager {
    * @returns {Promise<{isAllowed: boolean, missingFeatures?: FeatureFlag[], reason?: string}>}
    * An object indicating if access is allowed by subscription. If `isAllowed` is `false`,
    * `missingFeatures` (if applicable) will list the specific subscription features the user lacks,
-   * and `reason` may provide additional context.
-   * @throws {GMIError} If the `ISubscriptionService` is not configured but this check is invoked
-   * for a tool that has required features (`GMIErrorCode.CONFIGURATION_ERROR` or `EXTERNAL_SERVICE_ERROR`).
+   * and `reason` may provide additional context. Access is allowed without an `ISubscriptionService`.
+   * @throws {GMIError} If the subscription service fails.
    */
   checkToolSubscriptionAccess(
     userId: string,

@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import type { ITool, ToolExecutionContext } from '../../../core/tools/ITool.js';
+import { ToolPermissionManager } from '../../../core/tools/permissions/ToolPermissionManager.js';
 import type { PermissionCheckContext } from '../../../core/tools/permissions/IToolPermissionManager.js';
 import type { IHumanInteractionManager, PendingAction } from '../../../orchestration/hitl/IHumanInteractionManager.js';
 import { ExtensionRegistry, EXTENSION_KIND_TOOL } from '../../../extensions/index.js';
@@ -79,6 +80,49 @@ function composeOver(name: string, tool: string, extra: Record<string, unknown> 
 }
 
 describe('compositions and workflows: one gate, one rule', () => {
+  it('requires permission for every step before forging, offering or starting a composition', async () => {
+    const sent: Array<Record<string, unknown>> = [];
+    const host = await makeForgeHost({
+      tools: [sendMessageTool(sent), { ...echoTool(), hasSideEffects: true }],
+      config: { compose: { sideEffectingTools: ['send_message', 'echo'] } },
+    });
+    const spec = {
+      ...NOTIFY_AND_ECHO,
+      testCases: [{
+        input: { text: 'hi' }, expectedOutput: { text: 'sent: hi' },
+        stepOutputs: { send: { text: 'sent: hi' }, echo: { text: 'sent: hi' } },
+      }],
+    };
+    const ids = ['forge_tool', 'send-message-v1'];
+    const permissions = new ToolPermissionManager();
+    await permissions.initialize({ personaToolIds: () => ids });
+    host.permissionManager.hasPersonaToolList = permissions.hasPersonaToolList.bind(permissions);
+    host.permissionManager.isExecutionAllowed.mockImplementation(permissions.isExecutionAllowed.bind(permissions));
+    const caller = { personaCapabilities: ['messaging'] };
+    const denied = await callTool(host.orchestrator, 'forge_tool', spec, caller);
+    expect(denied.errorDetails?.message).toContain("'echo' is not among them");
+    expect(host.judge).not.toHaveBeenCalled();
+
+    ids.push('echo');
+    host.judge.mockImplementationOnce(async () => {
+      ids.pop();
+      return APPROVED_VERDICT;
+    });
+    const changed = await callTool(host.orchestrator, 'forge_tool', spec, caller);
+    expect(changed.errorDetails?.message).toContain("'echo' is not among them");
+    expect(await host.orchestrator.getTool(spec.name)).toBeUndefined();
+
+    ids.push('echo');
+    expect((await callTool(host.orchestrator, 'forge_tool', spec, caller)).isError).toBeFalsy();
+    const context = { ...caller, personaId: 'persona-test', userContext: { userId: 'user-test' } };
+    expect(await host.orchestrator.listAvailableTools(context)).toContainEqual(expect.objectContaining({ name: spec.name }));
+    ids.pop();
+    expect(await host.orchestrator.listAvailableTools(context)).not.toContainEqual(expect.objectContaining({ name: spec.name }));
+    const refused = await callTool(host.orchestrator, spec.name, { text: 'hi' }, caller);
+    expect(refused.errorDetails?.message).toContain("'echo' is not among them");
+    expect(sent).toEqual([]);
+  });
+
   it('refuses to chain a tool with side effects that the host has not listed, before any test case runs', async () => {
     const sent: Array<Record<string, unknown>> = [];
     const host = await makeForgeHost({ tools: [sendMessageTool(sent), echoTool()] });
@@ -509,7 +553,19 @@ describe('compositions and workflows: one gate, one rule', () => {
     );
     expect(outer.isError).toBeFalsy();
 
+    host.permissionManager.hasPersonaToolList = () => true;
+    host.permissionManager.isExecutionAllowed.mockImplementation(async (ctx: PermissionCheckContext) =>
+      ctx.tool.name === 'base' ? { isAllowed: false, reason: 'base refused' } : { isAllowed: true },
+    );
+    const nested = await callTool(host.orchestrator, 'outer_echo', { text: 'x' });
+    expect(nested.errorDetails?.message).toContain('base refused');
+    const names = await host.orchestrator.listAvailableTools({
+      personaId: 'persona-test', personaCapabilities: [], userContext: { userId: 'user-test' },
+    });
+    expect(names.map((tool) => tool.name)).not.toContain('outer_echo');
+
     // The inner composition's own step tool goes away.
+    host.permissionManager.hasPersonaToolList = () => false;
     await host.orchestrator.unregisterTool('base');
     const called = await callTool(host.orchestrator, 'outer_echo', { text: 'x' });
 
@@ -777,7 +833,7 @@ describe('compositions and workflows: one gate, one rule', () => {
       }),
     );
 
-    // Without the capability the test step is refused, and the judge sees why.
+    // Without a list the test step checks the capability and the judge sees the refusal.
     host.judge.mockClear();
     await callTool(host.orchestrator, 'forge_tool', composeOver('read_again', 'read_it'), {
       personaCapabilities: [],
@@ -790,12 +846,22 @@ describe('compositions and workflows: one gate, one rule', () => {
     const direct = new EmergentCapabilityEngine({
       config,
       composableBuilder: new ComposableToolBuilder(
-        createStepGate({ resolve: (name) => tools.get(name), permissionManager: { isExecutionAllowed: capabilityCheck } }),
+        createStepGate({ resolve: (name) => tools.get(name), permissionManager: {
+          hasPersonaToolList: () => true, isExecutionAllowed: capabilityCheck,
+        } }),
       ),
       sandboxForge: new SandboxedToolForge(),
       judge: new EmergentJudge({ judgeModel: 'judge', promotionModel: 'judge', generateText: async () => APPROVED_VERDICT }),
       registry: new EmergentToolRegistry(config),
     });
+    const refused = await direct.forge(
+      composeOver('read_direct', 'read_it') as unknown as ForgeToolRequest,
+      {
+        agentId: 'agent-1', sessionId: 'sess-1',
+        caller: { gmiId: 'gmi', personaId: 'writer', personaCapabilities: [], userContext: { userId: 'user' } },
+      },
+    );
+    expect(refused.error).toContain('missing capability: reading');
     const withoutCaller = await direct.forge(
       composeOver('read_direct', 'read_it') as unknown as ForgeToolRequest,
       { agentId: 'agent-1', sessionId: 'sess-1' },
@@ -804,9 +870,9 @@ describe('compositions and workflows: one gate, one rule', () => {
     expect(withoutCaller.error).toContain('caller_context_required');
   });
 
-  it('a direct forge without a caller is asked for the caller when the executor, not the permission manager, refuses a capability', async () => {
-    // The permission manager lets every call through (as one that does not
-    // check capabilities does); the executor's own check refuses the step.
+  it('a direct forge without a caller is not asked for one when the permission manager does not check capabilities', async () => {
+    // The permission manager lets every call through (as one with strictCapabilityChecking off does), and the
+    // executor does not check a call the manager allowed: the step runs for a caller with no capabilities.
     const host = await makeForgeHost({ tools: [readTool()] });
 
     const withoutCaller = await host.engine.forge(composeOver('read_direct', 'read_it') as unknown as ForgeToolRequest, {
@@ -814,9 +880,9 @@ describe('compositions and workflows: one gate, one rule', () => {
       sessionId: 'sess-1',
     });
 
-    expect(withoutCaller.success).toBe(false);
-    expect(withoutCaller.error).toContain('caller_context_required');
-    expect(host.judge).not.toHaveBeenCalled();
+    expect(withoutCaller.error).toBeUndefined();
+    expect(withoutCaller.success).toBe(true);
+    expect(host.judge).toHaveBeenCalled();
   });
 
   it("a composed step that is another agent's tool is refused as the caller", async () => {

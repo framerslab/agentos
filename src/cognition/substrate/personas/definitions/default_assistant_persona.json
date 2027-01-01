@@ -98,15 +98,6 @@
     "capability:multilingual_support",
     "capability:context_awareness"
   ],
-  "toolIds": [
-    "voice-command-processor-v2",
-    "code-executor-sandbox-v1",
-    "diagram-generator-mermaid-v1",
-    "web-search-advanced-v1",
-    "file-manager-secure-v1",
-    "ui-component-generator-v1",
-    "speech-synthesis-controller-v1"
-  ],
   "embeddedTools": [
     {
       "id": "voice_response_optimizer",

@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 360" width="360" height="360" role="img" aria-labelledby="title desc">
+  <title id="title">AgentOS memory pipeline (mobile): batch ingestion, hybrid retrieval, and pooled local ONNX reranking</title>
+  <desc id="desc">Stacked three-stage pipeline for narrow screens: batch ingestion, BM25 plus vector hybrid retrieval, and pooled local MiniLM-L6 ONNX reranking.</desc>
+  <rect width="360" height="360" rx="14" fill="#0D1117" stroke="#30363D" stroke-width="1.5"/>
+  <text x="20" y="36" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="20" font-weight="700" fill="#F8FAFC">Fast, persistent memory</text>
+  <text x="20" y="58" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="16" font-weight="500" fill="#DBE4F0">SQLite / Postgres · $0 API rerank</text>
+
+  <!-- Stage 1 -->
+  <rect x="20" y="76" width="320" height="76" rx="10" fill="#161B22" stroke="#484F58" stroke-width="1.5"/>
+  <text x="36" y="103" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="16" font-weight="700" fill="#5EEAD4">01</text>
+  <text x="68" y="103" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="20" font-weight="700" fill="#F8FAFC">Batch ingestion</text>
+  <text x="36" y="131" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="16" fill="#DBE4F0">Encode exchanges &amp; link ±1 turns</text>
+
+  <line x1="180" y1="154" x2="180" y2="165" stroke="#5EEAD4" stroke-width="2.2"/>
+  <polygon points="180,171 174,163 186,163" fill="#5EEAD4"/>
+
+  <!-- Stage 2 -->
+  <rect x="20" y="173" width="320" height="76" rx="10" fill="#161B22" stroke="#484F58" stroke-width="1.5"/>
+  <text x="36" y="200" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="16" font-weight="700" fill="#5EEAD4">02</text>
+  <text x="68" y="200" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="20" font-weight="700" fill="#F8FAFC">Hybrid retrieval</text>
+  <text x="36" y="228" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="16" fill="#DBE4F0">BM25 + dense vectors via RRF</text>
+
+  <line x1="180" y1="251" x2="180" y2="262" stroke="#5EEAD4" stroke-width="2.2"/>
+  <polygon points="180,268 174,260 186,260" fill="#5EEAD4"/>
+
+  <!-- Stage 3 -->
+  <rect x="20" y="270" width="320" height="76" rx="10" fill="#112228" stroke="#5EEAD4" stroke-width="2"/>
+  <text x="36" y="297" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="16" font-weight="700" fill="#5EEAD4">03</text>
+  <text x="68" y="297" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="20" font-weight="700" fill="#F8FAFC">Local reranking</text>
+  <text x="36" y="325" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="16" fill="#F8FAFC">Pooled MiniLM-L6 ONNX</text>
+</svg>

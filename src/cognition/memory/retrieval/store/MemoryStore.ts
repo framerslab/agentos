@@ -64,13 +64,19 @@ import type { SpreadingActivationConfig } from '../graph/IMemoryGraph.js';
 import {
   collectSlotOwnershipFromMetadata,
   deleteTraceRows,
+  isStoredProvenance,
+  isTrustPolicy,
   parseTraceMetadata,
   readPersistedDecayFields,
+  rowScopeId,
+  rowStatementOf,
   scrubSupersessionFromMetadataObject,
   traceNamesUser,
+  traceUsersOf,
   withPersistedDecayState,
   type DeleteTraceRowsScrubReport,
   type PersistedDecayState,
+  type RowStatement,
 } from './tracePersistence.js';
 import { fillScopeIds } from './migrations/v2-to-v3.js';
 import { encodePlainScopeId, onBrainRefiled, refileBrainScopeIds, type RefiledTrace } from './scopeIdForm.js';
@@ -287,16 +293,6 @@ function filedElsewhere(trace: MemoryTrace, scope: MemoryScope, scopeId: string)
 }
 
 /**
- * The scope id a trace's Brain row is filed under: its `scope_id`, or, for a row that holds `''` there (a release
- * older than the column wrote it), its metadata's `scopeId`; `''` for a row that names none.
- */
-function rowScopeId(row: Pick<MemoryTraceRow, 'scope_id' | 'metadata'>): string {
-  if (row.scope_id) return row.scope_id;
-  const { scopeId } = parseTraceMetadata(row.metadata);
-  return typeof scopeId === 'string' ? scopeId : '';
-}
-
-/**
  * Whether a trace's Brain row is filed under another scope than the one a read reaches the trace under: a row a move
  * filed under another scope id (a Brain's re-file or `refileScope`, in this process or another) while this store holds
  * the trace, or its vector document sits, under the old one, or a trace stored again under another scope. The read
@@ -350,13 +346,21 @@ function traceToMetadata(trace: MemoryTrace, accessState: boolean): Record<strin
     ...(trace.structuredData?.premiseGuard
       ? { premiseGuardJson: JSON.stringify(trace.structuredData.premiseGuard) }
       : {}),
+    ...(trace.structuredData?.exchange
+      ? { exchangeJson: JSON.stringify(trace.structuredData.exchange) }
+      : {}),
+    ...(Array.isArray(trace.structuredData?.temporalAnnotations) &&
+    trace.structuredData.temporalAnnotations.length > 0
+      ? { temporalAnnotationsJson: JSON.stringify(trace.structuredData.temporalAnnotations) }
+      : {}),
     policyJson: trace.policy ? JSON.stringify(trace.policy) : undefined,
     createdAt: trace.createdAt,
     isActive: trace.isActive ? 1 : 0,
     tags: trace.tags.join(','),
     entities: trace.entities.join(','),
-    // With no Brain the index is the trace's only record, so `deleteScope` with `turnUserId` reads the user here.
-    ...(trace.turnUserId ? { turnUserId: trace.turnUserId } : {}),
+    // With no Brain the index is the only record of a summary's owner and sources.
+    ...traceUsersOf(trace),
+    ...(trace.associatedTraceIds?.length ? { associatedTraceIds: trace.associatedTraceIds } : {}),
     // A mind-filed trace's filing, as a JSON string for the reason the policy is one; read back with the trace.
     ...(isMindFiling(trace.filing) ? { filingJson: JSON.stringify(filingMetadataOf(trace)) } : {}),
     // B1 supersession state & canonical fact slots.
@@ -377,16 +381,6 @@ function traceToMetadata(trace: MemoryTrace, accessState: boolean): Record<strin
   };
 }
 
-/** Whether a row's metadata holds a trust policy ({@link MemoryTrace.policy}) of the shape `store()` writes. */
-function isTrustPolicy(value: unknown): value is NonNullable<MemoryTrace['policy']> {
-  if (!isJsonObject(value)) return false;
-  return (
-    typeof value.usableForAuthorization === 'boolean' &&
-    typeof value.usableForPersonalization === 'boolean' &&
-    typeof value.usableForFactClaim === 'boolean'
-  );
-}
-
 /** Whether two trust policies allow the same uses. */
 function sameTrustPolicy(a: MemoryTrace['policy'], b: MemoryTrace['policy']): boolean {
   if (!a || !b) return a === b;
@@ -396,12 +390,6 @@ function sameTrustPolicy(a: MemoryTrace['policy'], b: MemoryTrace['policy']): bo
     a.usableForFactClaim === b.usableForFactClaim &&
     a.requiresReverificationAfterMs === b.requiresReverificationAfterMs
   );
-}
-
-/** Whether a row's metadata holds a provenance ({@link MemoryTrace.provenance}) of the shape `store()` writes. */
-function isStoredProvenance(value: unknown): value is MemoryTrace['provenance'] {
-  if (!isJsonObject(value)) return false;
-  return typeof value.sourceType === 'string' && typeof value.sourceTimestamp === 'number' && typeof value.confidence === 'number';
 }
 
 /**
@@ -416,20 +404,6 @@ function sameStatement(a: MemoryTrace['provenance'], b: MemoryTrace['provenance'
     a.confidence === b.confidence &&
     (a.verificationCount ?? 0) === (b.verificationCount ?? 0)
   );
-}
-
-/** The trust policy and provenance a Brain row's metadata holds, each where it has the shape `store()` writes. */
-interface RowStatement {
-  policy?: NonNullable<MemoryTrace['policy']>;
-  provenance?: MemoryTrace['provenance'];
-}
-
-function rowStatementOf(row: Pick<MemoryTraceRow, 'metadata'>): RowStatement {
-  const { policy, provenance } = parseTraceMetadata(row.metadata);
-  return {
-    policy: isTrustPolicy(policy) ? policy : undefined,
-    provenance: isStoredProvenance(provenance) ? provenance : undefined,
-  };
 }
 
 /**
@@ -451,9 +425,10 @@ interface RowFields {
   createdAt: number;
 }
 
-/** What a row held for a trace when a store last wrote or read it: its words, type, creation time, policy, statement and supersession digest, copied. */
+/** What a row held for a trace when a store last wrote or read it: its words, type, creation time, policy, statement, supersession digest, and structuredData digest, copied. */
 interface SeenRow extends RowStatement, RowFields {
   supersessionDigest: string;
+  structuredDataDigest: string;
 }
 
 function isSupersessionRecord(value: unknown): value is TraceSupersessionRecord {
@@ -592,6 +567,33 @@ function supersessionDigestOfRow(row: Pick<MemoryTraceRow, 'metadata'>): string 
   return supersessionDigestFromFields(parseSupersessionMetadata(parseTraceMetadata(row.metadata)));
 }
 
+function structuredDataDigestFromObject(sd: unknown): string {
+  if (!isJsonObject(sd)) return '';
+  const premiseGuard = sd.premiseGuard;
+  const exchange = sd.exchange;
+  const temporalAnnotations = sd.temporalAnnotations;
+  if (
+    premiseGuard === undefined &&
+    exchange === undefined &&
+    temporalAnnotations === undefined
+  ) {
+    return '';
+  }
+  return JSON.stringify({
+    ...(premiseGuard !== undefined ? { premiseGuard } : {}),
+    ...(exchange !== undefined ? { exchange } : {}),
+    ...(temporalAnnotations !== undefined ? { temporalAnnotations } : {}),
+  });
+}
+
+function structuredDataDigestOfTrace(trace: Pick<MemoryTrace, 'structuredData'>): string {
+  return structuredDataDigestFromObject(trace.structuredData);
+}
+
+function structuredDataDigestOfRow(row: Pick<MemoryTraceRow, 'metadata'>): string {
+  return structuredDataDigestFromObject(parseTraceMetadata(row.metadata).structuredData);
+}
+
 function applySupersessionFieldsToTrace(target: MemoryTrace, fields: ParsedSupersessionFields): void {
   if (fields.supersededBy !== undefined) target.supersededBy = fields.supersededBy;
   else delete target.supersededBy;
@@ -660,7 +662,7 @@ function writeSupersessionFieldsToMetadata(
 }
 
 function rowFieldsOf(row: Pick<MemoryTraceRow, 'content' | 'type' | 'created_at'>): RowFields {
-  return { content: row.content, type: row.type, createdAt: row.created_at };
+  return { content: row.content, type: row.type, createdAt: Number(row.created_at) };
 }
 
 /** Whether two rows hold the same words, type and creation time. */
@@ -668,7 +670,12 @@ function sameRowFields(a: RowFields, b: RowFields): boolean {
   return a.content === b.content && a.type === b.type && a.createdAt === b.createdAt;
 }
 
-function seenRowOf(fields: RowFields, statement: RowStatement, supersessionDigest = ''): SeenRow {
+function seenRowOf(
+  fields: RowFields,
+  statement: RowStatement,
+  supersessionDigest = '',
+  structuredDataDigest = '',
+): SeenRow {
   return {
     content: fields.content,
     type: fields.type,
@@ -676,16 +683,18 @@ function seenRowOf(fields: RowFields, statement: RowStatement, supersessionDiges
     ...(statement.policy ? { policy: { ...statement.policy } } : {}),
     ...(statement.provenance ? { provenance: { ...statement.provenance } } : {}),
     supersessionDigest,
+    structuredDataDigest,
   };
 }
 
-/** Whether two rows hold the same words, type, creation time, policy, statement, and supersession state. */
+/** Whether two rows hold the same words, type, creation time, policy, statement, supersession state, and structuredData. */
 function sameSeenRow(a: SeenRow, b: SeenRow): boolean {
   return (
     sameRowFields(a, b) &&
     (a.policy && b.policy ? sameTrustPolicy(a.policy, b.policy) : !a.policy && !b.policy) &&
     (a.provenance && b.provenance ? sameStatement(a.provenance, b.provenance) : !a.provenance && !b.provenance) &&
-    a.supersessionDigest === b.supersessionDigest
+    a.supersessionDigest === b.supersessionDigest &&
+    a.structuredDataDigest === b.structuredDataDigest
   );
 }
 
@@ -920,8 +929,26 @@ function metadataToTracePartial(metadata: Record<string, any>, accessState: bool
   const premiseGuard = typeof metadata.premiseGuardJson === 'string'
     ? safeParseJson<Record<string, unknown>>(metadata.premiseGuardJson)
     : undefined;
+  const exchange = typeof metadata.exchangeJson === 'string'
+    ? safeParseJson<Record<string, unknown>>(metadata.exchangeJson)
+    : undefined;
+  const temporalAnnotations = typeof metadata.temporalAnnotationsJson === 'string'
+    ? safeParseJson<unknown[]>(metadata.temporalAnnotationsJson)
+    : undefined;
+  const structuredData =
+    premiseGuard ||
+    exchange ||
+    (Array.isArray(temporalAnnotations) && temporalAnnotations.length > 0)
+      ? {
+          ...(premiseGuard ? { premiseGuard } : {}),
+          ...(exchange ? { exchange } : {}),
+          ...(Array.isArray(temporalAnnotations) && temporalAnnotations.length > 0
+            ? { temporalAnnotations }
+            : {}),
+        }
+      : undefined;
   return {
-    ...(premiseGuard ? { structuredData: { premiseGuard } } : {}),
+    ...(structuredData ? { structuredData } : {}),
     ...(accessState ? reinforcementSchedule(metadata) : {}),
     type: metadata.type as MemoryType,
     scope: metadata.scope as MemoryScope,
@@ -958,7 +985,8 @@ function metadataToTracePartial(metadata: Record<string, any>, accessState: bool
     tags: typeof metadata.tags === 'string' ? metadata.tags.split(',').filter(Boolean) : [],
     entities:
       typeof metadata.entities === 'string' ? metadata.entities.split(',').filter(Boolean) : [],
-    ...(typeof metadata.turnUserId === 'string' && metadata.turnUserId ? { turnUserId: metadata.turnUserId } : {}),
+    ...traceUsersOf(metadata),
+    ...(Array.isArray(metadata.associatedTraceIds) ? { associatedTraceIds: metadata.associatedTraceIds } : {}),
     ...filingOfDocument(metadata.filingJson),
     ...parseSupersessionMetadata({
       supersededBy: metadata.supersededBy,
@@ -1018,6 +1046,11 @@ interface DurableTraceStates {
   ok: boolean;
   /** Each checked trace's row by trace id, as the check first read it: none for a trace with no row, or with no Brain. */
   rows: Map<string, MemoryTraceRow>;
+  /**
+   * Whether `rows.get(traceId)` was read with no concurrent or subsequent in-process mutation on `traceId`,
+   * so reconciling a warm cached trace against `rows.get(traceId)` cannot roll back a newer committed write.
+   */
+  isRowFresh?: (traceId: string, trace?: MemoryTrace) => boolean;
 }
 
 /**
@@ -1128,6 +1161,8 @@ interface NamespaceCoordinator {
    * changed since its read.
    */
   refileEpoch: number;
+  /** Counts in-process durable trace row/metadata writes so unlocked bulk reads never clobber newer cached mutations. */
+  metadataEpoch: number;
   pendingOperations: number;
   operations: Map<string, TraceOperationState>;
   stores: Set<ReferenceLike<StoreCoordinationTarget>>;
@@ -1154,6 +1189,7 @@ function getNamespaceCoordinator(namespace: object): NamespaceCoordinator {
     coordinator = {
       deleteEpoch: 0,
       refileEpoch: 0,
+      metadataEpoch: 0,
       pendingOperations: 0,
       operations: new Map(),
       stores: new Set(),
@@ -1784,6 +1820,8 @@ export class MemoryStore {
    * a gist of its words), stands.
    */
   private readonly rowSeen = new WeakMap<MemoryTrace, SeenRow>();
+  /** Monotonic namespace `metadataEpoch` recorded when this store last mutated `trace` in process. */
+  private readonly localMutationEpoch = new WeakMap<MemoryTrace, number>();
   /** Reverse lookup `loserId -> Set<winnerId>` for fast O(1) GDPR supersession scrubbing on `deleteTraces`. */
   private readonly supersededByWinners = new Map<string, Set<string>>();
   /** The callers told when this store files or stops serving a trace ({@link addTraceListener}). */
@@ -2077,22 +2115,148 @@ export class MemoryStore {
    * `supersedes`, `factSlots`) from a Brain row onto a warm cached trace when another store/process
    * updated supersession metadata without rewriting the trace's words, type, or creation time.
    */
+  /**
+   * Reconciles durable `structuredData` (such as `exchange` neighbor pointers, `temporalAnnotations`,
+   * and `premiseGuard`) from a Brain row onto a hydrated or cached trace while preserving any
+   * in-memory `mechanismMetadata` fields and any unpersisted local edits relative to `seenStructuredDataDigest`.
+   */
+  private applyDurableStructuredData(
+    trace: MemoryTrace,
+    row: MemoryTraceRow | undefined,
+    basis: RowFields = trace,
+    seenStructuredDataDigest?: string,
+  ): void {
+    if (row && Number(row.deleted ?? 0) === 0 && sameRowFields(rowFieldsOf(row), basis)) {
+      const rowMeta = parseTraceMetadata(row.metadata);
+      const existingSd = isJsonObject(trace.structuredData) ? trace.structuredData : undefined;
+      const existingMechanism = existingSd?.mechanismMetadata;
+      const preservePremiseGuard =
+        isQuarantinedFromSemanticPromotion(row) && isJsonObject(existingSd?.premiseGuard)
+          ? existingSd.premiseGuard
+          : undefined;
+
+      if (seenStructuredDataDigest !== undefined) {
+        const seenSd = seenStructuredDataDigest
+          ? parseTraceMetadata(seenStructuredDataDigest)
+          : {};
+        const rowSd = isJsonObject(rowMeta.structuredData) ? rowMeta.structuredData : {};
+        const localSd = existingSd ?? {};
+        const merged: Record<string, unknown> = { ...localSd };
+        delete merged.mechanismMetadata;
+        const candidateKeys = new Set<string>([
+          ...Object.keys(seenSd),
+          ...Object.keys(rowSd),
+          ...Object.keys(localSd),
+        ]);
+        for (const key of candidateKeys) {
+          if (
+            key === 'mechanismMetadata' ||
+            key === '__proto__' ||
+            key === 'constructor' ||
+            key === 'prototype'
+          ) {
+            continue;
+          }
+          const seenValJson =
+            seenSd[key] !== undefined ? JSON.stringify(seenSd[key]) : undefined;
+          const rowValJson =
+            rowSd[key] !== undefined ? JSON.stringify(rowSd[key]) : undefined;
+          const localValJson =
+            localSd[key] !== undefined ? JSON.stringify(localSd[key]) : undefined;
+          if (rowValJson !== seenValJson) {
+            if (
+              localValJson !== seenValJson &&
+              isJsonObject(rowSd[key]) &&
+              isJsonObject(localSd[key])
+            ) {
+              const seenSub = isJsonObject(seenSd[key]) ? seenSd[key] : {};
+              const rowSub = rowSd[key];
+              const subMerged: Record<string, unknown> = { ...localSd[key] };
+              for (const subKey of new Set([
+                ...Object.keys(seenSub),
+                ...Object.keys(rowSub),
+              ])) {
+                if (
+                  subKey === '__proto__' ||
+                  subKey === 'constructor' ||
+                  subKey === 'prototype'
+                ) {
+                  continue;
+                }
+                const prevSub =
+                  seenSub[subKey] !== undefined ? JSON.stringify(seenSub[subKey]) : undefined;
+                const nextSub =
+                  rowSub[subKey] !== undefined ? JSON.stringify(rowSub[subKey]) : undefined;
+                if (nextSub !== prevSub) {
+                  if (rowSub[subKey] === undefined) delete subMerged[subKey];
+                  else subMerged[subKey] = rowSub[subKey];
+                }
+              }
+              merged[key] = subMerged;
+            } else if (rowSd[key] === undefined) {
+              delete merged[key];
+            } else {
+              merged[key] = rowSd[key];
+            }
+          }
+        }
+        if (preservePremiseGuard !== undefined && merged.premiseGuard === undefined) {
+          merged.premiseGuard = preservePremiseGuard;
+        }
+        if (existingMechanism !== undefined && merged.mechanismMetadata === undefined) {
+          merged.mechanismMetadata = existingMechanism;
+        }
+        trace.structuredData = Object.keys(merged).length > 0 ? merged : undefined;
+      } else if (isJsonObject(rowMeta.structuredData)) {
+        trace.structuredData = {
+          ...rowMeta.structuredData,
+          ...(preservePremiseGuard !== undefined &&
+          rowMeta.structuredData.premiseGuard === undefined
+            ? { premiseGuard: preservePremiseGuard }
+            : {}),
+          ...(existingMechanism !== undefined &&
+          rowMeta.structuredData.mechanismMetadata === undefined
+            ? { mechanismMetadata: existingMechanism }
+            : {}),
+        };
+      } else {
+        const retained: Record<string, unknown> = {};
+        if (preservePremiseGuard !== undefined) retained.premiseGuard = preservePremiseGuard;
+        if (existingMechanism !== undefined) retained.mechanismMetadata = existingMechanism;
+        trace.structuredData = Object.keys(retained).length > 0 ? retained : undefined;
+      }
+    }
+    this.applyDurableQuarantine(trace, row);
+  }
+
   private reconcileCachedState(trace: MemoryTrace, row: MemoryTraceRow): void {
     this.applyDurableQuarantine(trace, row);
     const seen = this.rowSeen.get(trace);
     if (!sameRowFields(rowFieldsOf(row), seen ?? trace)) return;
     const rowDigest = supersessionDigestOfRow(row);
     const cachedDigest = seen ? seen.supersessionDigest : supersessionDigestOfTrace(trace);
-    if (rowDigest === cachedDigest) return;
+    const rowSdDigest = structuredDataDigestOfRow(row);
+    const cachedSdDigest = seen ? seen.structuredDataDigest : structuredDataDigestOfTrace(trace);
+    if (rowDigest === cachedDigest && rowSdDigest === cachedSdDigest) return;
 
     const meta = parseTraceMetadata(row.metadata);
-    const fields = parseSupersessionMetadata(meta);
-    applySupersessionFieldsToTrace(trace, fields);
-    this.indexSupersessionLinks(trace);
+    if (rowSdDigest !== cachedSdDigest) {
+      this.applyDurableStructuredData(
+        trace,
+        row,
+        seen ?? trace,
+        seen?.structuredDataDigest,
+      );
+    }
+    if (rowDigest !== cachedDigest) {
+      const fields = parseSupersessionMetadata(meta);
+      applySupersessionFieldsToTrace(trace, fields);
+      this.indexSupersessionLinks(trace);
+    }
     const statement = seen
       ? { policy: seen.policy, provenance: seen.provenance }
       : rowStatementOf(row);
-    this.rowSeen.set(trace, seenRowOf(rowFieldsOf(row), statement, rowDigest));
+    this.rowSeen.set(trace, seenRowOf(rowFieldsOf(row), statement, rowDigest, rowSdDigest));
   }
 
   /**
@@ -2182,6 +2346,7 @@ export class MemoryStore {
               prevSeen,
               { policy: prevSeen.policy, provenance: prevSeen.provenance },
               supersessionDigestOfTrace(trace),
+              prevSeen.structuredDataDigest,
             ),
           );
         }
@@ -2191,12 +2356,21 @@ export class MemoryStore {
     }
 
     for (const trace of modifiedTraces) {
-      await this.refreshVectorMetadataBestEffort(trace);
+      await withTraceOperation(
+        this.coordinationNamespace,
+        trace.id,
+        'normal',
+        async ({ blockedByDelete, isDeletePending }) => {
+          if (blockedByDelete || isDeletePending()) return;
+          await this.refreshVectorMetadataBestEffort(trace, isDeletePending);
+        },
+      );
     }
 
-    // Refresh cold uncached Brain survivors whose SQL metadata was scrubbed so vector metadata
-    // never retains deleted literals even when `hydration: 'scopes'` left the winner uncached.
+    // Reconcile and refresh Brain survivors scrubbed in SQL that were either uncached or cached
+    // without the scrubbed supersession references so vector metadata never retains deleted literals.
     if (this.brain && scrubbedColdSurvivorIds && scrubbedColdSurvivorIds.size > 0) {
+      const brain = this.brain;
       for (const survivorId of scrubbedColdSurvivorIds) {
         if (
           refreshedIds.has(survivorId) ||
@@ -2205,39 +2379,98 @@ export class MemoryStore {
         ) {
           continue;
         }
-        try {
-          const row = await this.brain.get<MemoryTraceRow>(
-            liveTraceRowSql(this.brain.tables.memory_traces),
-            [this.brain.brainId, survivorId],
-          );
-          if (!row || (this.mindRowsOnly && !isMindRow(row))) continue;
-          const coldTrace = this.rowToTrace(row);
-          const decoded = blobToEmbedding(row.embedding);
-          if (coldTrace.isActive && decoded && isUsableEmbedding(decoded)) {
-            const collection = collectionName(
-              this.config.collectionPrefix,
-              coldTrace.scope,
-              coldTrace.scopeId,
-            );
-            await this.config.vectorStore.upsert(collection, [
-              {
-                id: coldTrace.id,
-                textContent: coldTrace.content,
-                embedding: decoded,
-                metadata: traceToMetadata(coldTrace, this.persistsAccessState),
-              },
-            ]);
-          }
-        } catch {
-          // Best-effort cold vector refresh.
-        }
+        await withTraceOperation(
+          this.coordinationNamespace,
+          survivorId,
+          'normal',
+          async ({ blockedByDelete, isDeletePending }) => {
+            if (
+              blockedByDelete ||
+              isDeletePending() ||
+              this.tombstonedTraceIds.has(survivorId) ||
+              hasDeletedTrace(this.coordinationNamespace, survivorId)
+            ) {
+              return;
+            }
+            try {
+              const row = await brain.get<MemoryTraceRow>(
+                liveTraceRowSql(brain.tables.memory_traces),
+                [brain.brainId, survivorId],
+              );
+              if (
+                !row ||
+                (this.mindRowsOnly && !isMindRow(row)) ||
+                isDeletePending() ||
+                this.tombstonedTraceIds.has(survivorId) ||
+                hasDeletedTrace(this.coordinationNamespace, survivorId)
+              ) {
+                return;
+              }
+              const cachedSurvivor = this.traceCache.get(survivorId);
+              if (
+                cachedSurvivor &&
+                cachedSurvivor.isActive &&
+                sameRowFields(
+                  rowFieldsOf(row),
+                  this.rowSeen.get(cachedSurvivor) ?? cachedSurvivor,
+                )
+              ) {
+                this.reconcileCachedState(cachedSurvivor, row);
+                await this.refreshVectorMetadataBestEffort(cachedSurvivor, isDeletePending);
+                return;
+              }
+              const coldTrace = this.rowToTrace(row);
+              const decoded = blobToEmbedding(row.embedding);
+              if (
+                coldTrace.isActive &&
+                decoded &&
+                isUsableEmbedding(decoded) &&
+                !isDeletePending() &&
+                !this.tombstonedTraceIds.has(survivorId) &&
+                !hasDeletedTrace(this.coordinationNamespace, survivorId)
+              ) {
+                const collection = collectionName(
+                  this.config.collectionPrefix,
+                  coldTrace.scope,
+                  coldTrace.scopeId,
+                );
+                await this.config.vectorStore.upsert(collection, [
+                  {
+                    id: coldTrace.id,
+                    textContent: coldTrace.content,
+                    embedding: decoded,
+                    metadata: traceToMetadata(coldTrace, this.persistsAccessState),
+                  },
+                ]);
+              }
+            } catch {
+              // Best-effort cold vector refresh.
+            }
+          },
+        );
       }
     }
   }
 
-  /** Refreshes a trace's vector-store document metadata without re-embedding (falling back to Brain BLOB when needed). */
-  private async refreshVectorMetadataBestEffort(trace: MemoryTrace): Promise<void> {
-    if (!trace.isActive || this.tombstonedTraceIds.has(trace.id)) return;
+  /**
+   * Refreshes a trace's vector-store document metadata without re-embedding when possible.
+   * Callers MUST hold `withTraceOperation(this.coordinationNamespace, trace.id, ...)` so an
+   * in-flight refresh cannot restore a concurrently deleted document.
+   */
+  private async refreshVectorMetadataBestEffort(
+    trace: MemoryTrace,
+    isDeletePending?: () => boolean,
+  ): Promise<void> {
+    const isCanceledOrDeleted = (): boolean =>
+      !trace.isActive ||
+      this.traceCache.get(trace.id) !== trace ||
+      this.tombstonedTraceIds.has(trace.id) ||
+      isTraceDeletePending(this.coordinationNamespace, trace.id) ||
+      hasDeletedTrace(this.coordinationNamespace, trace.id) ||
+      Boolean(isDeletePending?.());
+
+    if (isCanceledOrDeleted()) return;
+    const collection = collectionName(this.config.collectionPrefix, trace.scope, trace.scopeId);
     let embedding = this.embeddingCache.get(trace.id);
     if (!embedding && this.brain) {
       try {
@@ -2245,16 +2478,78 @@ export class MemoryStore {
           `SELECT embedding FROM ${this.brain.tables.memory_traces} WHERE brain_id = ? AND id = ? AND deleted = 0`,
           [this.brain.brainId, trace.id],
         );
+        if (isCanceledOrDeleted()) return;
         const decoded = blobToEmbedding(row?.embedding);
         if (decoded && isUsableEmbedding(decoded)) {
           embedding = decoded;
+          this.embeddingCache.set(trace.id, decoded);
         }
       } catch {
         // Best-effort lookup.
       }
     }
-    if (!embedding || !isUsableEmbedding(embedding)) return;
-    const collection = collectionName(this.config.collectionPrefix, trace.scope, trace.scopeId);
+    if (!embedding && !this.brain) {
+      let storedContentMatches = true;
+      if (typeof this.config.vectorStore.fetchByIds === 'function') {
+        try {
+          const currentDocs = await this.config.vectorStore.fetchByIds(collection, [trace.id], {
+            includeMetadata: false,
+            includeTextContent: true,
+          });
+          if (isCanceledOrDeleted()) return;
+          const currentDoc = currentDocs.find((d) => d.id === trace.id);
+          storedContentMatches =
+            currentDoc !== undefined && currentDoc.textContent === trace.content;
+        } catch {
+          storedContentMatches = false;
+        }
+      }
+      if (storedContentMatches && typeof this.config.vectorStore.patchPassages === 'function') {
+        try {
+          if (isCanceledOrDeleted()) return;
+          const patched = await this.config.vectorStore.patchPassages(collection, [
+            {
+              id: trace.id,
+              textContent: trace.content,
+              metadata: traceToMetadata(trace, this.persistsAccessState),
+            },
+          ]);
+          if (patched.updatedCount > 0) return;
+        } catch {
+          // Fall through to vector lookup / embed + upsert.
+        }
+      }
+      if (
+        !embedding &&
+        storedContentMatches &&
+        typeof this.config.vectorStore.fetchVectors === 'function'
+      ) {
+        try {
+          const fetched = await this.config.vectorStore.fetchVectors(collection, [trace.id], {});
+          if (isCanceledOrDeleted()) return;
+          const vec = fetched.find((v) => v.id === trace.id)?.embedding;
+          if (vec && isUsableEmbedding(vec)) {
+            embedding = [...vec];
+            this.embeddingCache.set(trace.id, embedding);
+          }
+        } catch {
+          // Fall through to embedText.
+        }
+      }
+      if (!embedding) {
+        try {
+          const generated = await this.embedText(trace.content);
+          if (isCanceledOrDeleted()) return;
+          if (generated && isUsableEmbedding(generated)) {
+            embedding = generated;
+            this.embeddingCache.set(trace.id, generated);
+          }
+        } catch {
+          // Best-effort embedding recovery.
+        }
+      }
+    }
+    if (!embedding || !isUsableEmbedding(embedding) || isCanceledOrDeleted()) return;
     try {
       await this.config.vectorStore.upsert(collection, [
         {
@@ -2474,19 +2769,33 @@ export class MemoryStore {
    *
    * @returns Whether the rows could be read, and the rows read, by trace id.
    */
+  private recordLocalTraceMutation(trace?: MemoryTrace): void {
+    const coordinator = getNamespaceCoordinator(this.coordinationNamespace);
+    coordinator.metadataEpoch += 1;
+    if (trace) {
+      this.localMutationEpoch.set(trace, coordinator.metadataEpoch);
+    }
+  }
+
   private async reconcileDurableTraceStates(
     traceIds: string[],
     namespace: object,
     brain: import('./Brain.js').Brain | null,
   ): Promise<DurableTraceStates> {
-    if (!brain || traceIds.length === 0) return { ok: true, rows: new Map() };
+    if (!brain || traceIds.length === 0) return { ok: true, rows: new Map(), isRowFresh: () => true };
 
-    const initial = await this.getDurableTraceRows(traceIds, brain);
+    const coordinator = getNamespaceCoordinator(namespace);
+    const epochAtStart = coordinator.metadataEpoch;
+    const uniqueTraceIds = [...new Set(traceIds)];
+    const inFlightAtStart = new Set(
+      uniqueTraceIds.filter((id) => (coordinator.operations.get(id)?.pending ?? 0) > 0),
+    );
+    const initial = await this.getDurableTraceRows(uniqueTraceIds, brain);
     if (!initial.ok) return { ok: false, rows: new Map() };
 
     let validationAvailable = true;
     const stateChanges = new Set<string>();
-    for (const traceId of new Set(traceIds)) {
+    for (const traceId of uniqueTraceIds) {
       const row = initial.rows.get(traceId);
       if (!row || row.deleted === 1 || hasDeletedTrace(namespace, traceId)) {
         stateChanges.add(traceId);
@@ -2549,7 +2858,13 @@ export class MemoryStore {
         ),
       ),
     );
-    return { ok: validationAvailable, rows: initial.rows };
+    const isRowFresh = (traceId: string, trace?: MemoryTrace): boolean => {
+      if (inFlightAtStart.has(traceId)) return false;
+      if ((coordinator.operations.get(traceId)?.pending ?? 0) > 0) return false;
+      if (coordinator.metadataEpoch === epochAtStart) return true;
+      return trace !== undefined && (this.localMutationEpoch.get(trace) ?? 0) <= epochAtStart;
+    };
+    return { ok: validationAvailable, rows: initial.rows, isRowFresh };
   }
 
   /**
@@ -2588,7 +2903,7 @@ export class MemoryStore {
         let durableSupersededBy: string | undefined;
         if (row && Number(row.deleted ?? 0) === 0) {
           durableSupersededBy = parseSupersessionMetadata(parseTraceMetadata(row.metadata)).supersededBy;
-          if (trace) {
+          if (trace && (!durable.isRowFresh || durable.isRowFresh(traceId, trace))) {
             this.reconcileCachedState(trace, row);
           }
         }
@@ -2670,7 +2985,10 @@ export class MemoryStore {
    * @param traceIds - The ids, in any order; repeats are read once.
    * @returns The traces found, by id, and how many ids a failed read left out.
    */
-  async loadTracesForRecall(traceIds: readonly string[]): Promise<{ traces: Map<string, MemoryTrace>; unread: number }> {
+  async loadTracesForRecall(
+    traceIds: readonly string[],
+    options?: { scopes?: ReadonlyArray<{ scope: MemoryScope; scopeId: string }> },
+  ): Promise<{ traces: Map<string, MemoryTrace>; unread: number }> {
     this.beginOperation();
     const namespace = this.coordinationNamespace;
     const brain = this.brain;
@@ -2684,11 +3002,31 @@ export class MemoryStore {
       return trace?.isActive ? trace : undefined;
     };
     if (!brain) {
+      const missingIds: string[] = [];
       for (const id of ids) {
         const trace = served(id);
-        if (trace) traces.set(id, trace);
+        if (trace) {
+          traces.set(id, trace);
+        } else if (
+          !this.traceCache.has(id) &&
+          !this.tombstonedTraceIds.has(id) &&
+          !isTraceDeletePending(namespace, id) &&
+          !hasDeletedTrace(namespace, id)
+        ) {
+          missingIds.push(id);
+        }
       }
-      return { traces, unread: 0 };
+      if (missingIds.length === 0) {
+        return { traces, unread: 0 };
+      }
+      const unread = await this.loadColdVectorTracesById(
+        missingIds,
+        options?.scopes,
+        namespace,
+        served,
+        traces,
+      );
+      return { traces, unread };
     }
     if (ids.length === 0) return { traces, unread: 0 };
 
@@ -2749,18 +3087,32 @@ export class MemoryStore {
               recordTrace(current, this.rowToTrace(current), true, beforeGetRefiles);
               return;
             }
+            // A durable tag or premiseGuard quarantine added since this episode was cached rules out the stale
+            // unmarked cache entry for this recall load; scope reconciliation updates the cached copy later.
+            if (missingHold(current, trace)) return;
+            const prevSeen = this.rowSeen.get(trace);
             const statement = rowStatementOf(current);
             // The row replaces the old policy. A hold still restricts even a row with no policy.
             if (statement.policy) trace.policy = { ...statement.policy };
             else delete trace.policy;
-            this.applyDurableQuarantine(trace, current);
+            this.applyDurableStructuredData(
+              trace,
+              current,
+              prevSeen ?? trace,
+              prevSeen?.structuredDataDigest,
+            );
             if (statement.provenance) trace.provenance = { ...statement.provenance };
             const currentMeta = parseTraceMetadata(current.metadata);
             applySupersessionFieldsToTrace(trace, parseSupersessionMetadata(currentMeta));
             this.indexSupersessionLinks(trace);
             this.rowSeen.set(
               trace,
-              seenRowOf(rowFieldsOf(current), statement, supersessionDigestOfTrace(trace)),
+              seenRowOf(
+                rowFieldsOf(current),
+                statement,
+                supersessionDigestOfRow(current),
+                structuredDataDigestOfRow(current),
+              ),
             );
             recordTrace(current, trace, false, beforeGetRefiles);
           });
@@ -2850,13 +3202,169 @@ export class MemoryStore {
   }
 
   /**
+   * Hydrates missing trace IDs directly from scoped vector collections when no Brain is attached
+   * (e.g. cold vector-only neighbor expansion after a restart).
+   */
+  private async loadColdVectorTracesById(
+    missingIds: readonly string[],
+    hintedScopes: ReadonlyArray<{ scope: MemoryScope; scopeId: string }> | undefined,
+    namespace: object,
+    served: (id: string) => MemoryTrace | undefined,
+    traces: Map<string, MemoryTrace>,
+  ): Promise<number> {
+    const candidateScopes: Array<{ scope: MemoryScope; scopeId: string }> = [];
+    const seenScopeKeys = new Set<string>();
+    for (const s of [...(hintedScopes ?? []), ...this.getKnownScopes()]) {
+      if (!s.scope || !s.scopeId) continue;
+      const key = scopeKey(s.scope, s.scopeId);
+      if (!seenScopeKeys.has(key)) {
+        seenScopeKeys.add(key);
+        candidateScopes.push({ scope: s.scope, scopeId: s.scopeId });
+      }
+    }
+    if (candidateScopes.length === 0) return 0;
+
+    const vectorStore = this.config.vectorStore;
+    const remaining = new Set<string>(missingIds);
+    let unread = 0;
+
+    const ingestVectorDocs = (
+      docs: readonly RetrievedVectorDocument[],
+      scope: MemoryScope,
+      scopeId: string,
+    ): void => {
+      for (const doc of docs) {
+        if (!remaining.has(doc.id)) continue;
+        if (
+          this.tombstonedTraceIds.has(doc.id) ||
+          isTraceDeletePending(namespace, doc.id) ||
+          hasDeletedTrace(namespace, doc.id)
+        ) {
+          remaining.delete(doc.id);
+          continue;
+        }
+        if (
+          !doc.metadata ||
+          !this.readsDocument(undefined, undefined, doc.metadata as Record<string, unknown>)
+        ) {
+          continue;
+        }
+        const hydrated: MemoryTrace = {
+          ...this.traceFromVectorDocument(doc),
+          scope,
+          scopeId,
+        };
+        this.applyDurableQuarantine(hydrated);
+        if (!hydrated.isActive || filedElsewhere(hydrated, scope, scopeId)) {
+          remaining.delete(doc.id);
+          continue;
+        }
+        if (!this.traceCache.has(doc.id)) {
+          syncedDecayStates.set(hydrated, decayStateOf(hydrated));
+          this.cacheTrace(hydrated);
+          this.registerScope(scope, scopeId);
+        }
+        const live = served(doc.id);
+        if (live) {
+          traces.set(doc.id, live);
+          if (
+            live === hydrated &&
+            !this.embeddingCache.has(doc.id) &&
+            isUsableEmbedding(doc.embedding)
+          ) {
+            this.embeddingCache.set(doc.id, [...doc.embedding]);
+          }
+        }
+        remaining.delete(doc.id);
+      }
+    };
+
+    for (const { scope, scopeId } of candidateScopes) {
+      if (remaining.size === 0) break;
+      const collection = collectionName(this.config.collectionPrefix, scope, scopeId);
+      let exists: boolean | undefined;
+      try {
+        exists =
+          typeof vectorStore.collectionExists === 'function'
+            ? await vectorStore.collectionExists(collection)
+            : undefined;
+      } catch {
+        unread += remaining.size;
+        break;
+      }
+      if (exists === false) continue;
+
+      try {
+        if (typeof vectorStore.fetchByIds === 'function') {
+          const docs = await vectorStore.fetchByIds(collection, [...remaining], {
+            includeMetadata: true,
+            includeTextContent: true,
+          });
+          ingestVectorDocs(docs, scope, scopeId);
+        } else if (typeof vectorStore.scanByMetadata === 'function') {
+          const cursors = new Set<string>();
+          let cursor: string | undefined;
+          for (let page = 0; page < 20 && remaining.size > 0; page++) {
+            const scanned = await vectorStore.scanByMetadata(collection, {
+              limit: SCOPE_DELETE_PAGE_SIZE,
+              includeEmbedding: true,
+              includeMetadata: true,
+              includeTextContent: true,
+              ...(cursor !== undefined ? { cursor } : {}),
+            });
+            ingestVectorDocs(scanned.documents, scope, scopeId);
+            if (
+              scanned.nextCursor === undefined ||
+              scanned.documents.length === 0 ||
+              cursors.has(scanned.nextCursor)
+            ) {
+              break;
+            }
+            cursor = scanned.nextCursor;
+            cursors.add(cursor);
+          }
+        } else {
+          const queried = await vectorStore.query(collection, await this.zeroQueryVector(), {
+            topK: SCOPE_DELETE_PAGE_SIZE,
+            includeEmbedding: true,
+            includeMetadata: true,
+            includeTextContent: true,
+          });
+          ingestVectorDocs(queried.documents, scope, scopeId);
+        }
+      } catch {
+        if (exists === true) {
+          unread += remaining.size;
+          break;
+        }
+      }
+    }
+
+    for (const id of [...traces.keys()]) {
+      if (
+        this.tombstonedTraceIds.has(id) ||
+        isTraceDeletePending(namespace, id) ||
+        hasDeletedTrace(namespace, id)
+      ) {
+        traces.delete(id);
+      }
+    }
+    return unread;
+  }
+
+  /**
    * Whether a trace's row was written since this store last wrote or read it: its words, type, creation time, trust
    * policy or statement differ from what the store saw. What this process changed on the cached trace alone (a
    * verification it persisted, a gist of its words) does not count. A trace this store never saw a row for is
    * compared as it is, a policy the row no longer holds included.
    */
   private rowChangedSince(trace: MemoryTrace, row: MemoryTraceRow): boolean {
-    const now = seenRowOf(rowFieldsOf(row), rowStatementOf(row), supersessionDigestOfRow(row));
+    const now = seenRowOf(
+      rowFieldsOf(row),
+      rowStatementOf(row),
+      supersessionDigestOfRow(row),
+      structuredDataDigestOfRow(row),
+    );
     const seen = this.rowSeen.get(trace);
     if (seen) return !sameSeenRow(seen, now);
     // A trace filed here from another store's write (a sibling's revival): its row held what it holds now, so a row
@@ -2865,7 +3373,8 @@ export class MemoryStore {
       rowRestatesTrace(now, trace) ||
       !sameRowFields(now, trace) ||
       (!now.policy && Boolean(trace.policy)) ||
-      now.supersessionDigest !== supersessionDigestOfTrace(trace)
+      now.supersessionDigest !== supersessionDigestOfTrace(trace) ||
+      now.structuredDataDigest !== structuredDataDigestOfTrace(trace)
     );
   }
 
@@ -3086,20 +3595,20 @@ export class MemoryStore {
       emotionalContext: emotions,
       encodingStrength: row.strength,
       stability: decay.stability,
-      retrievalCount: row.retrieval_count ?? 0,
-      lastAccessedAt: row.last_accessed ?? row.created_at,
+      retrievalCount: Number(row.retrieval_count ?? 0),
+      lastAccessedAt: Number(row.last_accessed ?? row.created_at),
       accessCount: decay.accessCount,
       reinforcementInterval: decay.reinforcementInterval,
       ...(decay.nextReinforcementAt !== undefined
         ? { nextReinforcementAt: decay.nextReinforcementAt }
         : {}),
       associatedTraceIds: Array.isArray(meta.associatedTraceIds) ? (meta.associatedTraceIds as string[]) : [],
-      createdAt: row.created_at,
-      updatedAt: row.created_at,
+      createdAt: Number(row.created_at),
+      updatedAt: Number(row.created_at),
       isActive: true,
       importance: typeof meta.importance === 'number' ? meta.importance : undefined,
       structuredData: meta.structuredData,
-      ...(typeof meta.turnUserId === 'string' && meta.turnUserId ? { turnUserId: meta.turnUserId } : {}),
+      ...traceUsersOf(meta),
       ...(isTrustPolicy(meta.policy) ? { policy: meta.policy } : {}),
     } as MemoryTrace;
     const filing = filingInMetadata(meta);
@@ -3110,7 +3619,12 @@ export class MemoryStore {
     syncedDecayStates.set(trace, decay);
     this.rowSeen.set(
       trace,
-      seenRowOf(rowFieldsOf(row), rowStatementOf(row), supersessionDigestOfTrace(trace)),
+      seenRowOf(
+        rowFieldsOf(row),
+        rowStatementOf(row),
+        supersessionDigestOfTrace(trace),
+        structuredDataDigestOfTrace(trace),
+      ),
     );
     return trace;
   }
@@ -3465,7 +3979,7 @@ export class MemoryStore {
                 importance: trace.importance,
                 associatedTraceIds: trace.associatedTraceIds,
                 structuredData: trace.structuredData,
-                turnUserId: trace.turnUserId,
+                ...traceUsersOf(trace),
                 policy: trace.policy,
                 ...filingMetadataOf(trace),
               };
@@ -3643,8 +4157,10 @@ export class MemoryStore {
                 provenance: isStoredProvenance(trace.provenance) ? trace.provenance : undefined,
               },
               supersessionDigestOfTrace(trace),
+              structuredDataDigestOfTrace(trace),
             ),
           );
+          this.recordLocalTraceMutation(trace);
         }
       }
 
@@ -3767,7 +4283,7 @@ export class MemoryStore {
           importance: trace.importance,
           associatedTraceIds: trace.associatedTraceIds,
           structuredData: trace.structuredData,
-          turnUserId: trace.turnUserId,
+          ...traceUsersOf(trace),
           // The trust policy, so a store that loads the row (a hydration, a recall leg's by-id read) still gates it.
           policy: trace.policy,
           // Who filed it, who spoke and whose it is, on a trace a souled agent's mind filed.
@@ -3830,8 +4346,10 @@ export class MemoryStore {
             provenance: isStoredProvenance(trace.provenance) ? trace.provenance : undefined,
           },
           supersessionDigestOfTrace(trace),
+          structuredDataDigestOfTrace(trace),
         ),
       );
+      this.recordLocalTraceMutation(trace);
     }
 
     trace.isActive = true;
@@ -3954,8 +4472,11 @@ export class MemoryStore {
     if (options.minConfidence != null) {
       metadataFilter.confidence = { $gte: options.minConfidence };
     }
-    if (options.timeRange?.after) {
-      metadataFilter.createdAt = { $gte: options.timeRange.after };
+    if (options.timeRange?.after != null || options.timeRange?.before != null) {
+      metadataFilter.createdAt = {
+        ...(options.timeRange?.after != null ? { $gte: options.timeRange.after } : {}),
+        ...(options.timeRange?.before != null ? { $lte: options.timeRange.before } : {}),
+      };
     }
 
     // Step 13: compute graph activation for this query per recalled scope.
@@ -4264,6 +4785,7 @@ export class MemoryStore {
           topK: topK * 2, // over-fetch for re-ranking
           filter: metadataFilter as MetadataFilter,
           includeMetadata: true,
+          includeTextContent: true,
         });
 
         const durable = await this.reconcileDurableTraceStates(
@@ -4314,31 +4836,43 @@ export class MemoryStore {
             let rowSupersededBy: string | undefined;
             if (row && Number(row.deleted ?? 0) === 0) {
               rowSupersededBy = parseSupersessionMetadata(parseTraceMetadata(row.metadata)).supersededBy;
-              if (cached) {
+              if (cached && (!durable.isRowFresh || durable.isRowFresh(result.id, cached))) {
                 this.reconcileCachedState(cached, row);
               }
             }
 
-            const trace: MemoryTrace =
-              cached ??
-              ({
-                id: result.id,
-                content: result.textContent ?? '',
-                structuredData: undefined,
-                associatedTraceIds: [],
-                reinforcementInterval: DEFAULT_REINFORCEMENT_INTERVAL_MS,
-                updatedAt: Date.now(),
-                ...tracePartial,
-                // A document of this collection is a trace of its scope.
-                scope,
-                scopeId,
-              } as MemoryTrace);
+            const liveRow = row && Number(row.deleted ?? 0) === 0 ? row : undefined;
+            const vectorCandidate: MemoryTrace | undefined = cached
+              ? undefined
+              : ({
+                  id: result.id,
+                  content: result.textContent ?? '',
+                  structuredData: undefined,
+                  associatedTraceIds: [],
+                  reinforcementInterval: DEFAULT_REINFORCEMENT_INTERVAL_MS,
+                  updatedAt: Date.now(),
+                  ...tracePartial,
+                  // A document of this collection is a trace of its scope.
+                  scope,
+                  scopeId,
+                } as MemoryTrace);
+            const builtFromAuthoritativeRow =
+              !cached &&
+              liveRow !== undefined &&
+              vectorCandidate !== undefined &&
+              !sameRowFields(rowFieldsOf(liveRow), vectorCandidate);
 
-            if (!cached && row && Number(row.deleted ?? 0) === 0) {
-              this.applyDurableQuarantine(trace, row);
+            const trace: MemoryTrace = cached
+              ? cached
+              : builtFromAuthoritativeRow
+                ? Object.assign(this.rowToTrace(liveRow!), { scope, scopeId })
+                : vectorCandidate!;
+
+            if (!cached && liveRow && !builtFromAuthoritativeRow) {
+              this.applyDurableStructuredData(trace, liveRow);
               applySupersessionFieldsToTrace(
                 trace,
-                parseSupersessionMetadata(parseTraceMetadata(row.metadata)),
+                parseSupersessionMetadata(parseTraceMetadata(liveRow.metadata)),
               );
             }
 
@@ -4348,14 +4882,44 @@ export class MemoryStore {
             if (!trace.isActive) {
               continue;
             }
+            if (
+              options.timeRange?.after != null &&
+              trace.createdAt < options.timeRange.after
+            ) {
+              continue;
+            }
+            if (
+              options.timeRange?.before != null &&
+              trace.createdAt > options.timeRange.before
+            ) {
+              continue;
+            }
+            if (builtFromAuthoritativeRow) {
+              if (options.types?.length && !options.types.includes(trace.type)) {
+                continue;
+              }
+              if (
+                options.minConfidence != null &&
+                (trace.provenance?.confidence ?? 0) < options.minConfidence
+              ) {
+                continue;
+              }
+            }
 
             if (!cached) {
-              syncedDecayStates.set(trace, decayStateOf(trace));
-              if (row && Number(row.deleted ?? 0) === 0) {
-                this.rowSeen.set(
-                  trace,
-                  seenRowOf(rowFieldsOf(row), rowStatementOf(row), supersessionDigestOfTrace(trace)),
-                );
+              if (!builtFromAuthoritativeRow) {
+                syncedDecayStates.set(trace, decayStateOf(trace));
+                if (liveRow) {
+                  this.rowSeen.set(
+                    trace,
+                    seenRowOf(
+                      rowFieldsOf(liveRow),
+                      rowStatementOf(liveRow),
+                      supersessionDigestOfTrace(trace),
+                      structuredDataDigestOfTrace(trace),
+                    ),
+                  );
+                }
               }
               this.cacheTrace(trace);
             }
@@ -4416,6 +4980,7 @@ export class MemoryStore {
               topK: refillLimit,
               filter: metadataFilter as MetadataFilter,
               includeMetadata: true,
+              includeTextContent: true,
             });
             const unseenDocs = refillResults.documents.filter((doc) => !seenDocIds.has(doc.id));
             if (unseenDocs.length > 0) {
@@ -4827,7 +5392,7 @@ export class MemoryStore {
     // listed under this one until the store follows the move.
     results = collectCachedResults().filter((trace) => {
       const row = cachedState.rows.get(trace.id);
-      if (row && Number(row.deleted ?? 0) === 0) {
+      if (row && Number(row.deleted ?? 0) === 0 && (!cachedState.isRowFresh || cachedState.isRowFresh(trace.id, trace))) {
         this.reconcileCachedState(trace, row);
       }
       return !(row && rowFiledElsewhere(row, scope, scopeId));
@@ -4873,7 +5438,7 @@ export class MemoryStore {
           // Nor is another writer's, to a store of the mind's rows: the document stays in the index it shares.
           if (!this.readsDocument(row, cached, doc.metadata as Record<string, unknown> | undefined)) continue;
           if (cached) {
-            if (row && Number(row.deleted ?? 0) === 0) {
+            if (row && Number(row.deleted ?? 0) === 0 && (!providerState.isRowFresh || providerState.isRowFresh(doc.id, cached))) {
               this.reconcileCachedState(cached, row);
             }
             // A document left behind in a collection its trace moved out of lists the trace under its own scope only.
@@ -4882,21 +5447,42 @@ export class MemoryStore {
             }
           } else {
             // A document of this collection is a trace of its scope.
-            const trace: MemoryTrace = { ...this.traceFromVectorDocument(doc), scope, scopeId };
-            if (row && Number(row.deleted ?? 0) === 0) {
-              this.applyDurableQuarantine(trace, row);
+            const liveRow = row && Number(row.deleted ?? 0) === 0 ? row : undefined;
+            const vectorCandidate: MemoryTrace = {
+              ...this.traceFromVectorDocument(doc),
+              scope,
+              scopeId,
+            };
+            const builtFromAuthoritativeRow =
+              liveRow !== undefined &&
+              !sameRowFields(rowFieldsOf(liveRow), vectorCandidate);
+            const trace: MemoryTrace = builtFromAuthoritativeRow
+              ? Object.assign(this.rowToTrace(liveRow!), { scope, scopeId })
+              : vectorCandidate;
+            if (liveRow && !builtFromAuthoritativeRow) {
+              this.applyDurableStructuredData(trace, liveRow);
               applySupersessionFieldsToTrace(
                 trace,
-                parseSupersessionMetadata(parseTraceMetadata(row.metadata)),
+                parseSupersessionMetadata(parseTraceMetadata(liveRow.metadata)),
               );
             }
             if (!trace.isActive) continue;
-            syncedDecayStates.set(trace, decayStateOf(trace));
-            if (row && Number(row.deleted ?? 0) === 0) {
-              this.rowSeen.set(
-                trace,
-                seenRowOf(rowFieldsOf(row), rowStatementOf(row), supersessionDigestOfTrace(trace)),
-              );
+            if (builtFromAuthoritativeRow && type && trace.type !== type) {
+              continue;
+            }
+            if (!builtFromAuthoritativeRow) {
+              syncedDecayStates.set(trace, decayStateOf(trace));
+              if (liveRow) {
+                this.rowSeen.set(
+                  trace,
+                  seenRowOf(
+                    rowFieldsOf(liveRow),
+                    rowStatementOf(liveRow),
+                    supersessionDigestOfTrace(trace),
+                    structuredDataDigestOfTrace(trace),
+                  ),
+                );
+              }
             }
             this.cacheTrace(trace);
             results.push(trace);
@@ -5517,6 +6103,227 @@ export class MemoryStore {
     );
   }
 
+  /**
+   * Atomically stamps `structuredData.exchange.nextTraceId = nextTraceId` onto `prevTraceId`
+   * under `prevTraceId`'s per-trace operation lock and Brain transaction, verifying scope,
+   * user/subject attribution, `episodeGroupId`, and `nextTraceId` slot availability against
+   * the authoritative durable row (or warm cache on in-memory-only stores).
+   */
+  async linkNextExchangeTrace(
+    prevTraceId: string,
+    nextTraceId: string,
+    expected: {
+      scope: MemoryScope;
+      scopeId: string;
+      turnUserId: string | null;
+      episodeGroupId: string;
+      filingSubject: { kind: string; id: string } | null;
+    },
+  ): Promise<boolean> {
+    if (!prevTraceId || !nextTraceId || prevTraceId === nextTraceId) return false;
+    this.beginOperation();
+    const namespace = this.coordinationNamespace;
+    return withTraceOperation(
+      namespace,
+      prevTraceId,
+      'normal',
+      async ({ blockedByDelete, isDeletePending }) => {
+        if (
+          blockedByDelete ||
+          isDeletePending() ||
+          this.tombstonedTraceIds.has(prevTraceId) ||
+          hasDeletedTrace(namespace, prevTraceId)
+        ) {
+          return false;
+        }
+        const cached = this.traceCache.get(prevTraceId);
+        if (cached && !cached.isActive) return false;
+
+        const isNextTargetReusable = (existingNextId: string | undefined): boolean => {
+          if (!existingNextId) return true;
+          if (this.isDeleted(existingNextId)) return true;
+          if (this.traceCache.get(existingNextId)?.isActive === false) return true;
+          return false;
+        };
+
+        const brain = this.brain;
+        let linked = false;
+        let syncedCached = false;
+        if (brain) {
+          await this.runBrainTransaction(brain, async (tx) => {
+            const row = await tx.get<MemoryTraceRow>(
+              `SELECT *
+                 FROM ${brain.tables.memory_traces}
+                WHERE brain_id = ? AND id = ? AND deleted = 0`,
+              [brain.brainId, prevTraceId],
+            );
+            if (!row) return;
+            const nextMeta = parseTraceMetadata(row.metadata);
+            const effectiveScopeId = rowScopeId(row);
+            if (row.scope !== expected.scope || effectiveScopeId !== expected.scopeId) return;
+
+            const rowTurnUser =
+              typeof nextMeta.turnUserId === 'string' && nextMeta.turnUserId.length > 0
+                ? nextMeta.turnUserId
+                : null;
+            if (rowTurnUser !== expected.turnUserId) return;
+
+            const rowFiling = filingInMetadata(nextMeta);
+            const rowSubject = rowFiling ? rowFiling.subject : null;
+            if (Boolean(rowSubject) !== Boolean(expected.filingSubject)) return;
+            if (
+              rowSubject &&
+              expected.filingSubject &&
+              (rowSubject.kind !== expected.filingSubject.kind ||
+                rowSubject.id !== expected.filingSubject.id)
+            ) {
+              return;
+            }
+
+            const existingRowSd = isJsonObject(nextMeta.structuredData)
+              ? nextMeta.structuredData
+              : {};
+            const prevSeenForRow = cached ? this.rowSeen.get(cached) : undefined;
+            const cachedMatchesRowVersion = cached
+              ? sameRowFields(rowFieldsOf(row), prevSeenForRow ?? cached)
+              : false;
+            if (cached && cachedMatchesRowVersion && !this.embeddingCache.has(prevTraceId)) {
+              const decoded = blobToEmbedding(row.embedding);
+              if (decoded && isUsableEmbedding(decoded)) {
+                this.embeddingCache.set(prevTraceId, decoded);
+              }
+            }
+            const rowEx = isJsonObject(existingRowSd.exchange)
+              ? existingRowSd.exchange
+              : cached && cachedMatchesRowVersion && isJsonObject(cached.structuredData?.exchange)
+                ? (cached.structuredData.exchange as Record<string, unknown>)
+                : undefined;
+            if (!rowEx || rowEx.episodeGroupId !== expected.episodeGroupId) return;
+
+            const existingNextId =
+              typeof rowEx.nextTraceId === 'string' && rowEx.nextTraceId.length > 0
+                ? rowEx.nextTraceId
+                : undefined;
+            if (!isNextTargetReusable(existingNextId)) {
+              const targetRow = await tx.get<{ deleted: number }>(
+                `SELECT deleted FROM ${brain.tables.memory_traces} WHERE brain_id = ? AND id = ?`,
+                [brain.brainId, existingNextId!],
+              );
+              if (targetRow && Number(targetRow.deleted ?? 0) === 0) return;
+            }
+
+            const baselineRowSdDigest = structuredDataDigestFromObject(existingRowSd);
+            const updatedExchange: Record<string, unknown> = {
+              ...rowEx,
+              nextTraceId,
+            };
+            const updatedSd: Record<string, unknown> = {
+              ...existingRowSd,
+              exchange: updatedExchange,
+            };
+            delete updatedSd.mechanismMetadata;
+            nextMeta.structuredData = updatedSd;
+            const nextMetaJson = JSON.stringify(nextMeta);
+            await tx.run(
+              `UPDATE ${brain.tables.memory_traces}
+                  SET metadata = ?
+                WHERE brain_id = ? AND id = ? AND deleted = 0`,
+              [nextMetaJson, brain.brainId, prevTraceId],
+            );
+            linked = true;
+
+            if (cached) {
+              const updatedRow: MemoryTraceRow = {
+                ...row,
+                metadata: nextMetaJson,
+                created_at: Number(row.created_at),
+              };
+              const prevSeen = this.rowSeen.get(cached);
+              const fieldsMatchCached = sameRowFields(rowFieldsOf(updatedRow), prevSeen ?? cached);
+              if (fieldsMatchCached) {
+                const baselineSdDigest = prevSeen
+                  ? prevSeen.structuredDataDigest
+                  : baselineRowSdDigest;
+                this.applyDurableStructuredData(
+                  cached,
+                  updatedRow,
+                  prevSeen ?? cached,
+                  baselineSdDigest,
+                );
+                const keptStatement = prevSeen
+                  ? { policy: prevSeen.policy, provenance: prevSeen.provenance }
+                  : rowStatementOf(updatedRow);
+                this.rowSeen.set(
+                  cached,
+                  seenRowOf(
+                    rowFieldsOf(updatedRow),
+                    keptStatement,
+                    prevSeen?.supersessionDigest ?? supersessionDigestOfRow(updatedRow),
+                    structuredDataDigestOfRow(updatedRow),
+                  ),
+                );
+                syncedCached = true;
+              }
+            }
+            this.recordLocalTraceMutation(syncedCached ? cached : undefined);
+          });
+        } else {
+          if (!cached || !cached.isActive) return false;
+          if (cached.scope !== expected.scope || cached.scopeId !== expected.scopeId) return false;
+          if ((cached.turnUserId ?? null) !== expected.turnUserId) return false;
+          const cachedSubject = cached.filing ? cached.filing.subject : null;
+          if (Boolean(cachedSubject) !== Boolean(expected.filingSubject)) return false;
+          if (
+            cachedSubject &&
+            expected.filingSubject &&
+            (cachedSubject.kind !== expected.filingSubject.kind ||
+              cachedSubject.id !== expected.filingSubject.id)
+          ) {
+            return false;
+          }
+          const prevExchange = isJsonObject(cached.structuredData?.exchange)
+            ? (cached.structuredData.exchange as Record<string, unknown>)
+            : undefined;
+          if (!prevExchange || prevExchange.episodeGroupId !== expected.episodeGroupId) return false;
+          const existingNextId =
+            typeof prevExchange.nextTraceId === 'string' && prevExchange.nextTraceId.length > 0
+              ? prevExchange.nextTraceId
+              : undefined;
+          if (!isNextTargetReusable(existingNextId)) return false;
+
+          cached.structuredData = {
+            ...(isJsonObject(cached.structuredData) ? cached.structuredData : {}),
+            exchange: {
+              ...prevExchange,
+              nextTraceId,
+            },
+          };
+          this.recordLocalTraceMutation(cached);
+          linked = true;
+          syncedCached = true;
+        }
+
+        if (linked && cached && syncedCached) {
+          await this.refreshVectorMetadataBestEffort(cached, isDeletePending);
+          if (!isDeletePending()) this.notifyServing(cached);
+        }
+        return linked;
+      },
+    );
+  }
+
+  private runBrainTransaction<T>(
+    brain: import('./Brain.js').Brain,
+    fn: (tx: StorageAdapter) => Promise<T>,
+  ): Promise<T> {
+    const adapter = brain.adapter;
+    if (!adapter) return brain.transaction(fn);
+    if (heldBarrier(adapter)) return runInBarrierSavepoint(adapter, fn);
+    const activeTrx = activeTransactionOf(adapter);
+    if (activeTrx) return runWithSavepoint(activeTrx, fn);
+    return brain.transaction(fn);
+  }
+
   private async persistTraceMetadataWithTraceLock(
     traceId: string,
     isDeletePending: () => boolean,
@@ -5532,7 +6339,7 @@ export class MemoryStore {
 
     const brain = this.brain;
     if (brain) {
-      await brain.transaction(async (tx) => {
+      await this.runBrainTransaction(brain, async (tx) => {
         const row = await tx.get<{ content: string; type: string; created_at: number; metadata: string | null }>(
           `SELECT content, type, created_at, metadata
              FROM ${brain.tables.memory_traces}
@@ -5631,6 +6438,110 @@ export class MemoryStore {
         }
 
         writeSupersessionFieldsToMetadata(nextMeta, effectiveSupersession);
+        const seenSdDigest = prevSeen?.structuredDataDigest ?? '';
+        const traceSdDigest = structuredDataDigestOfTrace(trace);
+        if (
+          traceSdDigest !== seenSdDigest &&
+          sameRowFields(rowFieldsOf(row), prevSeen ?? trace)
+        ) {
+          const existingRowSd = isJsonObject(nextMeta.structuredData)
+            ? nextMeta.structuredData
+            : {};
+          const seenSd = seenSdDigest ? parseTraceMetadata(seenSdDigest) : {};
+          const traceSd = isJsonObject(trace.structuredData) ? trace.structuredData : {};
+          // Three-way merge against previously observed structuredData (`seenSd`) so unchanged
+          // cached fields never overwrite concurrent durable updates (e.g. `nextTraceId` added by another writer).
+          const mergedSd: Record<string, unknown> = {
+            ...existingRowSd,
+          };
+          const candidateKeys = new Set<string>([
+            ...Object.keys(seenSd),
+            ...Object.keys(traceSd),
+          ]);
+          for (const key of candidateKeys) {
+            if (
+              key === 'mechanismMetadata' ||
+              key === '__proto__' ||
+              key === 'constructor' ||
+              key === 'prototype'
+            ) {
+              continue;
+            }
+            const prevValJson =
+              seenSd[key] !== undefined ? JSON.stringify(seenSd[key]) : undefined;
+            const nextValJson =
+              traceSd[key] !== undefined ? JSON.stringify(traceSd[key]) : undefined;
+            if (nextValJson !== prevValJson) {
+              if (traceSd[key] === undefined) {
+                delete mergedSd[key];
+              } else if (isJsonObject(traceSd[key]) && isJsonObject(existingRowSd[key])) {
+                const seenSub = isJsonObject(seenSd[key]) ? seenSd[key] : {};
+                const traceSub = traceSd[key] as Record<string, unknown>;
+                const subMerged: Record<string, unknown> = {
+                  ...(existingRowSd[key] as Record<string, unknown>),
+                };
+                for (const subKey of new Set([
+                  ...Object.keys(seenSub),
+                  ...Object.keys(traceSub),
+                ])) {
+                  if (
+                    subKey === '__proto__' ||
+                    subKey === 'constructor' ||
+                    subKey === 'prototype'
+                  ) {
+                    continue;
+                  }
+                  const prevSub =
+                    seenSub[subKey] !== undefined ? JSON.stringify(seenSub[subKey]) : undefined;
+                  const nextSub =
+                    traceSub[subKey] !== undefined ? JSON.stringify(traceSub[subKey]) : undefined;
+                  if (nextSub !== prevSub) {
+                    if (traceSub[subKey] === undefined) delete subMerged[subKey];
+                    else subMerged[subKey] = traceSub[subKey];
+                  }
+                }
+                mergedSd[key] = subMerged;
+              } else {
+                mergedSd[key] = traceSd[key];
+              }
+            }
+          }
+          // Preserve durable premiseGuard quarantine from the row if present.
+          if (
+            isQuarantinedFromSemanticPromotion({ metadata: row.metadata, tags: null }) &&
+            isJsonObject(existingRowSd.premiseGuard)
+          ) {
+            mergedSd.premiseGuard = {
+              ...(isJsonObject(mergedSd.premiseGuard) ? mergedSd.premiseGuard : {}),
+              ...existingRowSd.premiseGuard,
+            };
+          }
+          delete mergedSd.mechanismMetadata;
+          if (Object.keys(mergedSd).length > 0) {
+            nextMeta.structuredData = mergedSd;
+          } else {
+            delete nextMeta.structuredData;
+          }
+          const existingMechanism = isJsonObject(trace.structuredData)
+            ? trace.structuredData.mechanismMetadata
+            : undefined;
+          const syncedLocalSd: Record<string, unknown> = {
+            ...mergedSd,
+            ...(existingMechanism !== undefined ? { mechanismMetadata: existingMechanism } : {}),
+          };
+          trace.structuredData =
+            Object.keys(syncedLocalSd).length > 0 ? syncedLocalSd : undefined;
+        } else if (
+          sameRowFields(rowFieldsOf(row), prevSeen ?? trace) &&
+          structuredDataDigestOfRow(row) !== traceSdDigest
+        ) {
+          this.applyDurableStructuredData(
+            trace,
+            { ...row, deleted: 0 } as MemoryTraceRow,
+            prevSeen ?? trace,
+            seenSdDigest,
+          );
+        }
         const nextMetaJson = JSON.stringify(nextMeta);
         await tx.run(
           `UPDATE ${brain.tables.memory_traces}
@@ -5642,7 +6553,7 @@ export class MemoryStore {
           metadata: nextMetaJson,
           content: row.content,
           type: row.type,
-          created_at: row.created_at,
+          created_at: Number(row.created_at),
         };
         const fieldsMatchCached = sameRowFields(rowFieldsOf(updatedRow), prevSeen ?? trace);
         const keptFields = fieldsMatchCached ? rowFieldsOf(updatedRow) : (prevSeen ?? trace);
@@ -5657,8 +6568,10 @@ export class MemoryStore {
             keptFields,
             keptStatement,
             supersessionDigestFromFields(effectiveSupersession),
+            structuredDataDigestOfRow(updatedRow),
           ),
         );
+        this.recordLocalTraceMutation(trace);
       });
     }
 
@@ -5868,7 +6781,7 @@ export class MemoryStore {
             loserRowInfo: { content: string; type: string; created_at: number; metadata: string };
           };
 
-      const txResult = await brain.transaction<TxOutcome>(async (tx) => {
+      const txResult = await this.runBrainTransaction<TxOutcome>(brain, async (tx) => {
         type SupersessionRow = {
           id: string;
           type: string;
@@ -6047,7 +6960,14 @@ export class MemoryStore {
             : rowStatementOf(txResult.winnerRowInfo);
         this.rowSeen.set(
           winnerCached,
-          seenRowOf(keptFields, keptStmt, supersessionDigestOfTrace(winnerCached)),
+          seenRowOf(
+            keptFields,
+            keptStmt,
+            supersessionDigestOfTrace(winnerCached),
+            prevWinnerSeen
+              ? prevWinnerSeen.structuredDataDigest
+              : structuredDataDigestOfRow(txResult.winnerRowInfo),
+          ),
         );
       }
       if (loserCached) {
@@ -6081,10 +7001,20 @@ export class MemoryStore {
             : rowStatementOf(txResult.loserRowInfo);
         this.rowSeen.set(
           loserCached,
-          seenRowOf(keptFields, keptStmt, supersessionDigestOfTrace(loserCached)),
+          seenRowOf(
+            keptFields,
+            keptStmt,
+            supersessionDigestOfTrace(loserCached),
+            prevLoserSeen
+              ? prevLoserSeen.structuredDataDigest
+              : structuredDataDigestOfRow(txResult.loserRowInfo),
+          ),
         );
       }
 
+      if (winnerCached) this.recordLocalTraceMutation(winnerCached);
+      if (loserCached) this.recordLocalTraceMutation(loserCached);
+      if (!winnerCached && !loserCached) this.recordLocalTraceMutation();
       if (winnerCached) await this.refreshVectorMetadataBestEffort(winnerCached);
       if (loserCached) await this.refreshVectorMetadataBestEffort(loserCached);
       return { applied: true };
@@ -6505,7 +7435,7 @@ export class MemoryStore {
    * @param options.turnUserId - Deletes only the scope's traces that name this user: a trace a second user filed on
    *   another user's session ({@link MemoryTrace.turnUserId}), or a summary of their words, whose Brain row names them
    *   among its contributors (`traceNamesUser`); the scope's other traces and copies stay. A trace this store holds
-   *   with no Brain row is read by its `turnUserId`, since a cached trace carries no contributors.
+   *   with no Brain row names the same users in its vector metadata.
    * @param options.beforeDelete - Runs with the ids of each batch's traces before the batch is deleted (`deleteTraces`
    *   runs it). The memory manager removes what it keeps of each trace there, so a call that fails part way finds the
    *   same traces again.
@@ -6532,7 +7462,7 @@ export class MemoryStore {
     const deleteBatch = async (traceIds: string[]): Promise<number> =>
       traceIds.length === 0 ? 0 : this.deleteTraces(traceIds, { beforeDelete: options.beforeDelete });
     const filedByThem = (traceId: string): boolean =>
-      only === undefined || this.traceCache.get(traceId)?.turnUserId === only;
+      only === undefined || traceNamesUser(this.traceCache.get(traceId), only);
     let deleted = await deleteBatch(await this.scopeTraceIds(scope, scopeId, { turnUserId: only }));
     if (!this.brain) {
       await this.walkScopeCollection(
@@ -6566,7 +7496,7 @@ export class MemoryStore {
   /**
    * The ids of every trace of one scope this store holds, and of every Brain row filed under the scope
    * (`memory_traces.scope_id`), soft-deleted rows and another process's included; with `turnUserId`, only those
-   * that name that user (`traceNamesUser` on a Brain row, `turnUserId` on a trace this store holds). The rows of the brain that hold `scope_id` `''` while their metadata names a
+   * that name that user as speaker or contributor. The rows of the brain that hold `scope_id` `''` while their metadata names a
    * scope id are filed first (`fillScopeIds`): a release older than the column writes them to a brain this process
    * holds open, and the read by `scope_id` would miss them.
    *
@@ -6586,7 +7516,7 @@ export class MemoryStore {
     const { turnUserId } = options;
     const ids = new Set<string>();
     for (const trace of this.traceCache.values()) {
-      if (trace.scope === scope && trace.scopeId === scopeId && (turnUserId === undefined || trace.turnUserId === turnUserId)) {
+      if (trace.scope === scope && trace.scopeId === scopeId && (turnUserId === undefined || traceNamesUser(trace, turnUserId))) {
         ids.add(trace.id);
       }
     }
@@ -7077,25 +8007,39 @@ export class MemoryStore {
           this.reconcileCachedState(cached, row);
         }
 
-        const trace: MemoryTrace =
-          cached ??
-          ({
-            id: doc.id,
-            content: doc.textContent ?? '',
-            structuredData: undefined,
-            associatedTraceIds: [],
-            reinforcementInterval: DEFAULT_REINFORCEMENT_INTERVAL_MS,
-            updatedAt: Date.now(),
-            ...metadataToTracePartial(doc.metadata ?? {}, this.persistsAccessState),
-            scope,
-            scopeId,
-          } as MemoryTrace);
+        const liveRow = row && Number(row.deleted ?? 0) === 0 ? row : undefined;
+        const vectorCandidate: MemoryTrace | undefined = cached
+          ? undefined
+          : ({
+              id: doc.id,
+              content: doc.textContent ?? '',
+              structuredData: undefined,
+              associatedTraceIds: [],
+              reinforcementInterval: DEFAULT_REINFORCEMENT_INTERVAL_MS,
+              updatedAt: Date.now(),
+              ...metadataToTracePartial(doc.metadata ?? {}, this.persistsAccessState),
+              scope,
+              scopeId,
+            } as MemoryTrace);
+        const builtFromAuthoritativeRow =
+          !cached &&
+          liveRow !== undefined &&
+          vectorCandidate !== undefined &&
+          !sameRowFields(rowFieldsOf(liveRow), vectorCandidate);
 
-        if (!cached) this.applyDurableQuarantine(trace, row);
-        if (!cached && row && Number(row.deleted ?? 0) === 0) {
+        const trace: MemoryTrace = cached
+          ? cached
+          : builtFromAuthoritativeRow
+            ? Object.assign(this.rowToTrace(liveRow!), { scope, scopeId })
+            : vectorCandidate!;
+
+        if (!cached && !builtFromAuthoritativeRow) {
+          this.applyDurableStructuredData(trace, liveRow);
+        }
+        if (!cached && liveRow && !builtFromAuthoritativeRow) {
           applySupersessionFieldsToTrace(
             trace,
-            parseSupersessionMetadata(parseTraceMetadata(row.metadata)),
+            parseSupersessionMetadata(parseTraceMetadata(liveRow.metadata)),
           );
         }
 

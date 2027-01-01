@@ -18,7 +18,8 @@ vi.mock('../../model.js', () => ({
   createProviderManager: hoisted.createProviderManager,
 }));
 
-import { agent } from '../../agent.js';
+import { agent, type AgentOptions } from '../../agent.js';
+import { gmi } from '../../gmi.js';
 import { getCapabilitySupport } from '../capabilityContract.js';
 
 /**
@@ -69,6 +70,35 @@ describe('agent controls passthrough', () => {
   beforeEach(() => {
     hoisted.generateCompletion.mockReset();
     hoisted.generateCompletionStream.mockReset();
+  });
+
+  it.each(['agent', 'gmi'] as const)('%s warns once for unused controls and stays quiet for a token cap', async surface => {
+    const build = (options: AgentOptions) => surface === 'agent' ? agent(options) : gmi(options);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      await build({ controls: { maxTotalTokens: 100 } }).close();
+      expect(warn).not.toHaveBeenCalled();
+
+      await build({ controls: { maxCostUSD: 1 } }).close();
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn.mock.calls[0][0]).toContain('controls.maxCostUSD');
+      expect(warn.mock.calls[0][0]).toContain('budget');
+
+      warn.mockClear();
+      await build({
+        permissions: { requireApproval: ['save'] },
+        controls: { maxAgentCalls: 0, maxStepsPerAgent: 2, maxEmergentAgents: 1, onLimitReached: 'error', maxDurationMs: 50 },
+      }).close();
+      expect(warn).toHaveBeenCalledTimes(1);
+      const message = String(warn.mock.calls[0][0]);
+      for (const field of ['permissions', 'maxAgentCalls', 'maxStepsPerAgent', 'maxEmergentAgents', 'onLimitReached']) {
+        expect(message).toContain(field);
+      }
+      expect(message).toMatch(/\bmaxSteps\b/);
+      expect(message).not.toContain('maxDurationMs');
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it('forwards controls.maxTotalTokens as maxTokens and controls.maxDurationMs as requestTimeout on generate', async () => {

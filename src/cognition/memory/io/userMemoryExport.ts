@@ -26,6 +26,8 @@ import type { SubjectPages } from './forgetUserMemory.js';
 import { LEGACY_GMI_STORE, legacyGmiTraceIdsOf, readLegacyGmiRowsOf, type LegacyGmiStore } from './legacyGmiStore.js';
 import { LEGACY_SCOPE } from './legacyMemory.js';
 import type { RetentionPeriod } from './retentionSweep.js';
+import { deleteTracesForGood } from './deleteTracesForGood.js';
+import { deletePagesBuiltFrom } from './pagesBuiltFrom.js';
 
 /** One compiled page as the export holds it. */
 export interface ExportedPage {
@@ -462,8 +464,13 @@ export async function exportSubjectMemory(options: {
       // One record a link, by its two ends and its type: a live link of another type between the same two traces is a
       // link of its own, and a link both graphs hold is listed once, as the store records it.
       const links = new Map<string, UserMemoryExport['held']['graphLinks'][number]>();
-      const linkKeyOf = (edge: { sourceId: string; targetId: string; type: string }) =>
-        `${edge.sourceId}\u0000${edge.targetId}\u0000${edge.type}`;
+      const linkKeyOf = (edge: { sourceId: string; targetId: string; type: string }) => {
+        const { sourceId, targetId, type } = edge;
+        const symmetric = type === 'SHARED_ENTITY' || type === 'SAME_TOPIC' || type === 'CO_ACTIVATED';
+        return symmetric && sourceId > targetId
+          ? `${targetId}\u0000${sourceId}\u0000${type}`
+          : `${sourceId}\u0000${targetId}\u0000${type}`;
+      };
       for (const edge of await memoryGraphEdgesAmong(brainOf(memory), heldIds)) {
         links.set(linkKeyOf(edge), { from: edge.sourceId, to: edge.targetId, type: edge.type, weight: edge.weight });
       }
@@ -713,18 +720,11 @@ export async function correctSubjectMemory(
     // A page built from a named trace still says what the trace said: it goes whole, and the next compile builds it
     // again from the traces of it that are left, read by id, beside the correction. Those are named before the page
     // goes, so a page deleted is always rebuilt.
-    const gone = new Set(ids);
-    const store = options.wiki.storeFor(key);
     let pagesDeleted = 0;
-    for (const page of await store.listPages()) {
-      if (!page.sources.some((id) => gone.has(id))) continue;
-      await memory.addRebuildSources(
-        key,
-        page.sources.filter((id) => !gone.has(id)),
-      );
-      await store.deletePage(page.id);
-      pagesDeleted += 1;
-    }
+    await deletePagesBuiltFrom({
+      memory, store: options.wiki.storeFor(key), scopeId: key, gone: new Set(ids),
+      onDeleted: () => { pagesDeleted += 1; },
+    });
 
     let correctionTraceId: string | undefined;
     /** The correction's text, for the tombstones' second copy. */
@@ -787,31 +787,8 @@ export async function correctSubjectMemory(
     const removed = ids.filter((id) => id !== correctionTraceId);
     await ledger?.markTracesDeleted(removed, kept ? { keep: kept } : {});
     const going = removed.filter((id) => own.has(id));
-    let deleted = 0;
     const mind = options.mind;
-    if (mind) {
-      // What the store finds of each trace by its id while its row is still there (its knowledge-graph copy, with its
-      // text, and its memory-graph node) goes first: the mind's delete takes the rows, with what the mind keeps of
-      // each, and a call made again after a failure further on finds the traces by their rows.
-      await memory.deleteGraphRecordsOf(going);
-      try {
-        deleted += (await mind.deleteTraces(going)).deleted;
-      } catch (error) {
-        // A delete that failed part way may have deleted rows: their words leave the indexes with the call made again.
-        memory.markErasureOwed();
-        throw error;
-      }
-      if (deleted > 0) memory.markErasureOwed();
-    }
-    // The store's own delete reaches each trace's vector, and any row the mind left.
-    try {
-      deleted += (await memory.deleteTraces(going)).deleted;
-    } catch (error) {
-      // Once the mind has taken every named row, the store owes them its indexes alone, which the rewrite below makes;
-      // a call made again would find no row to own. With a row left, the call made again finishes it.
-      if (!mind || (await memory.storedTracesAmong(going)).length > 0) throw error;
-      memory.markErasureOwed();
-    }
+    let deleted = await deleteTracesForGood({ memory, mind, ids: going });
     // A slot of an open session holds a trace's id and no words: it goes once the traces are gone.
     if (mind) await mind.evictTraces(going, options.sessions?.() ?? []);
     try {

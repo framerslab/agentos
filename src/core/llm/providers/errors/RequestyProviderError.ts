@@ -9,20 +9,8 @@
 import { ProviderError } from './ProviderError';
 
 /**
- * Represents an error specific to the Requesty provider.
- * It can include additional context like HTTP status codes or specific Requesty error messages.
- *
- * @example
- * try {
- * // Requesty API call
- * } catch (error) {
- * if (error instanceof RequestyProviderError) {
- * console.error(`Requesty Error (Status: ${error.httpStatus || 'N/A'}, Type: ${error.requestyErrorType || 'N/A'}): ${error.message}`);
- * // Handle Requesty-specific error properties
- * } else {
- * // Handle other errors
- * }
- * }
+ * @deprecated Nothing in AgentOS throws this class. RequestyProvider throws OpenAIProviderError.
+ * This export remains available to callers that import it.
  */
 export class RequestyProviderError extends ProviderError {
   /** HTTP status code from the API response (e.g., 400, 401, 429, 500). */

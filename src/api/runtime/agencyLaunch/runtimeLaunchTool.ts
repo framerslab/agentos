@@ -90,7 +90,17 @@ function firstLineOf(text: string, fallback: string): string {
  * options, capabilities and hard limits, with the seat's instructions as its prompt and no traits, metaprompts,
  * sentiment tracking or memory config.
  */
-function temporaryPersona(parent: IPersonaDefinition | undefined, seat: Extract<ResolvedSeat, { form: 'temporary' }>, launchId: string): IPersonaDefinition {
+function temporaryPersona(
+  parent: IPersonaDefinition | undefined,
+  seat: Extract<ResolvedSeat, { form: 'temporary' }>,
+  launchId: string,
+  restricted: boolean,
+): IPersonaDefinition {
+  const completion = parent?.defaultModelCompletionOptions && { ...parent.defaultModelCompletionOptions };
+  if (restricted && completion?.customModelParams) {
+    const { tools: _tools, tool_choice: _choice, ...params } = completion.customModelParams;
+    completion.customModelParams = params;
+  }
   return {
     id: `${launchId}-${seat.role}`,
     name: seat.role,
@@ -99,7 +109,7 @@ function temporaryPersona(parent: IPersonaDefinition | undefined, seat: Extract<
     baseSystemPrompt: seat.instructions,
     ...(parent?.defaultProviderId ? { defaultProviderId: parent.defaultProviderId } : {}),
     ...(parent?.defaultModelId ? { defaultModelId: parent.defaultModelId } : {}),
-    ...(parent?.defaultModelCompletionOptions ? { defaultModelCompletionOptions: { ...parent.defaultModelCompletionOptions } } : {}),
+    ...(completion ? { defaultModelCompletionOptions: completion } : {}),
     ...(parent?.allowedCapabilities ? { allowedCapabilities: [...parent.allowedCapabilities] } : {}),
     ...(parent?.hardLimits ? { hardLimits: [...parent.hardLimits] } : {}),
     metaPrompts: [],
@@ -315,7 +325,11 @@ export function createRuntimeLaunchTool(deps: RuntimeLaunchToolDeps): ITool<Laun
         const built = await manager().createAgencySeat({
           seatSessionId,
           userId,
-          persona: seat.form === 'persistent' ? { personaId: seat.ref } : { definition: temporaryPersona(personaOf(parent), seat, launch.launchId) },
+          persona: seat.form === 'persistent' ? { personaId: seat.ref } : {
+            definition: temporaryPersona(
+              personaOf(parent), seat, launch.launchId, orchestrator().hasPersonaToolList?.(parent.personaId) ?? false,
+            ),
+          },
           toolView: (base) => seatToolView(base, seat.toolNames, () => gate.current),
           // Every completion call the seat's GMI makes is checked against the launch's budget before it is sent.
           providerManager: (base) => meteredProviderManager(base, launch.budget),
@@ -420,6 +434,7 @@ export function createRuntimeLaunchTool(deps: RuntimeLaunchToolDeps): ITool<Laun
   return {
     id: 'agentos-launch-agency',
     name: LAUNCH_AGENCY_TOOL_NAME,
+    executionTimeoutMs: 0,
     displayName: 'Launch agency',
     description: launchAgencyDescription(deps.limits, { field: 'personaId' }),
     inputSchema: launchAgencyInputSchema(deps.limits, { field: 'personaId' }),

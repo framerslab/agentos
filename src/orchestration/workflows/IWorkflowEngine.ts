@@ -12,6 +12,7 @@ import type { ILogger } from '../../core/logging/ILogger';
 
 export interface WorkflowEngineConfig {
   maxConcurrentWorkflows?: number;
+  /** The runtime does not read it. */
   defaultWorkflowTimeoutSeconds?: number;
 }
 
@@ -21,6 +22,8 @@ export interface StartWorkflowOptions {
   workflowId?: string;
   conversationId?: string;
   createdByUserId?: string;
+  /** The organization for all steps. Defaults to the input's organization. */
+  organizationId?: string;
   context?: Record<string, unknown>;
   roleAssignments?: Record<string, string>;
   metadata?: Record<string, unknown>;

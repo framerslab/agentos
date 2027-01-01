@@ -24,7 +24,6 @@ const origins = {
   'src/core/llm/providers/implementations/LiteLLMProvider.ts': 'litellm_provider',
   'src/core/llm/providers/implementations/MistralProvider.ts': 'mistral_provider',
   'src/core/llm/providers/implementations/OllamaProvider.ts': 'ollama_provider',
-  'src/core/llm/providers/implementations/RequestyProvider.ts': 'requesty_provider',
   'src/core/llm/providers/implementations/TogetherProvider.ts': 'together_provider',
   'src/core/llm/providers/implementations/XAIProvider.ts': 'xai_provider',
   'src/core/llm/providers/implementations/VeniceProvider.ts': 'venice_provider',
@@ -64,9 +63,10 @@ it('binds a fixed component at every covered source module', async () => {
     expect(components).toContain(component);
   }
   const owners = new Set<string>([...Object.values(origins), ...Object.values(handles).map(([, origin]) => origin)]);
-  // The four of the library itself, and `tool_loop`: the prompt-mode loop writes nothing of its own any more, and a host's
-  // budget may still name it.
-  expect(components).toHaveLength(owners.size + 5);
+  // The library has four of its own. Hosts can still name two retired console origins.
+  expect(components).toContain('requesty_provider');
+  expect(components).toContain('tool_loop');
+  expect(components).toHaveLength(owners.size + 6);
   expect(new Set(components).size).toBe(components.length);
 });
 

@@ -50,12 +50,16 @@ import {
   ToolPermissionManagerConfig,
   FeatureFlag,
 } from './IToolPermissionManager';
+import { FORGE_TOOL_ID } from '../../../cognition/emergent/emergentTooling.js';
+import { isToolIdList } from './personaToolIds.js';
+import type { ITool } from '../ITool';
 import type {
   IAuthService,
   ISubscriptionService,
   ISubscriptionTier,
 } from '../../types/auth';
 import { GMIError, GMIErrorCode, createGMIErrorFromError } from '../../utils/errors.js';
+import { ownValue } from '../../utils/propertyPath.js';
 import { uuidv4 } from '../../utils/uuid.js';
 
 /**
@@ -79,6 +83,7 @@ export class ToolPermissionManager implements IToolPermissionManager {
    * @type {Readonly<Required<ToolPermissionManagerConfig>>}
    */
   private config!: Readonly<Required<ToolPermissionManagerConfig>>;
+  private readonly warnedPersonas = new Set<string>();
 
   /**
    * Optional authentication service instance. This service can be used for more complex
@@ -170,10 +175,13 @@ export class ToolPermissionManager implements IToolPermissionManager {
     }
 
     this.config = Object.freeze({
+      ...config,
+      // The defaults go after the host's object: a key given as undefined is a key left out, so only an explicit
+      // `false` switches the capability check off.
       strictCapabilityChecking: config.strictCapabilityChecking ?? true,
       toolToSubscriptionFeatures: config.toolToSubscriptionFeatures || {},
-      logToolCalls: config.logToolCalls ?? false, // Default for logToolCalls
-      ...config, // Spread last to allow overrides from config object
+      logToolCalls: config.logToolCalls ?? false,
+      personaToolIds: config.personaToolIds ?? (() => undefined),
     });
 
     this.authService = authService;
@@ -184,7 +192,7 @@ export class ToolPermissionManager implements IToolPermissionManager {
       !this.subscriptionService
     ) {
       console.warn(
-        `ToolPermissionManager (ID: ${this.managerId}): WARNING - 'toolToSubscriptionFeatures' are configured, but no ISubscriptionService instance was provided. Subscription-based tool access checks will default to denial for tools requiring features. This might be a deployment or configuration oversight.`
+        `ToolPermissionManager (ID: ${this.managerId}): 'toolToSubscriptionFeatures' is configured, but no ISubscriptionService was provided: these gates are not applied and the tools are open to every user.`
       );
     }
 
@@ -216,6 +224,12 @@ export class ToolPermissionManager implements IToolPermissionManager {
         }
       );
     }
+  }
+
+  /** A missing or empty list leaves the host's catalog alone. Malformed lists deny all tools. */
+  public hasPersonaToolList(personaId: string): boolean {
+    const ids = this.config.personaToolIds(personaId);
+    return ids != null && (!Array.isArray(ids) || ids.length > 0);
   }
 
   /**
@@ -277,7 +291,7 @@ export class ToolPermissionManager implements IToolPermissionManager {
    */
   public getRequiredFeaturesForTool(toolIdOrName: string): FeatureFlag[] | undefined {
     this.ensureInitialized();
-    return this.config.toolToSubscriptionFeatures?.[toolIdOrName];
+    return ownValue(this.config.toolToSubscriptionFeatures, toolIdOrName);
   }
 
   /**
@@ -292,7 +306,8 @@ export class ToolPermissionManager implements IToolPermissionManager {
    * This identifier is used to look up any feature flag prerequisites from the manager's configuration.
    * @returns {Promise<{isAllowed: boolean, missingFeatures?: FeatureFlag[], reason?: string}>}
    * An object detailing the outcome of the subscription check.
-   * @throws {GMIError} If critical services are misconfigured or if interaction with `ISubscriptionService` fails.
+   * Access is allowed when no subscription service is configured.
+   * @throws {GMIError} If the subscription service fails.
    */
   public async checkToolSubscriptionAccess(
     userId: string,
@@ -363,6 +378,32 @@ export class ToolPermissionManager implements IToolPermissionManager {
     }
   }
 
+  /** @inheritdoc */
+  public checkPersonaToolList(personaId: string, tool: Pick<ITool, 'id' | 'name'>): PermissionCheckResult {
+    this.ensureInitialized();
+    const toolIds = this.config.personaToolIds(personaId);
+    if (toolIds == null) return { isAllowed: true };
+    const valid = isToolIdList(toolIds);
+    if (valid && (
+      toolIds.length === 0 || toolIds.includes(tool.id) || toolIds.includes(tool.name) ||
+      // The forge in a list permits what this persona forged. Another persona's tool has to be named.
+      ('forgedBy' in tool && tool.forgedBy === personaId && (toolIds.includes(FORGE_TOOL_ID) || toolIds.includes('forge_tool')))
+    )) return { isAllowed: true };
+
+    const reason = valid
+      ? `Permission Denied: persona '${personaId}' may use only the tools its toolIds name, and '${tool.name}' is not among them.`
+      : `Permission Denied: persona '${personaId}' has a toolIds value that is not a list of strings, so it may use no tool.`;
+    if (!this.warnedPersonas.has(personaId)) {
+      // Temporary team seats have fresh ids on every launch.
+      if (this.warnedPersonas.size >= 1024) {
+        this.warnedPersonas.delete(this.warnedPersonas.values().next().value!);
+      }
+      this.warnedPersonas.add(personaId);
+      console.warn(`ToolPermissionManager (ID: ${this.managerId}): ${reason}`);
+    }
+    return { isAllowed: false, reason, details: { checkType: 'personaToolIds' } };
+  }
+
   /**
    * Determines if a tool execution is permitted based on the comprehensive provided context.
    * This is the primary method for authorizing tool calls.
@@ -374,8 +415,9 @@ export class ToolPermissionManager implements IToolPermissionManager {
    * @throws {GMIError} If the manager is not initialized or if an unrecoverable error occurs.
    */
   public async isExecutionAllowed(context: PermissionCheckContext): Promise<PermissionCheckResult> {
-    this.ensureInitialized();
     const { tool, personaId, personaCapabilities, userContext, gmiId } = context;
+    const permission = this.checkPersonaToolList(personaId, tool);
+    if (!permission.isAllowed) return permission;
 
     const logPreamble = `ToolPermissionManager (ID: ${this.managerId}, GMI: ${gmiId || 'N/A'}, Persona: ${personaId}, User: ${userContext.userId}, Tool: ${tool.name} [ID: ${tool.id}])`;
 
@@ -409,8 +451,12 @@ export class ToolPermissionManager implements IToolPermissionManager {
       }
     }
 
-    const toolIdentifierForFeatureLookup = tool.id || tool.name;
-    const requiredFeatures = this.getRequiredFeaturesForTool(toolIdentifierForFeatureLookup);
+    let toolIdentifierForFeatureLookup = tool.id;
+    let requiredFeatures = this.getRequiredFeaturesForTool(toolIdentifierForFeatureLookup);
+    if (!requiredFeatures?.length) {
+      toolIdentifierForFeatureLookup = tool.name;
+      requiredFeatures = this.getRequiredFeaturesForTool(toolIdentifierForFeatureLookup);
+    }
 
     if (requiredFeatures && requiredFeatures.length > 0) {
       const subscriptionAccessResult = await this.checkToolSubscriptionAccess(

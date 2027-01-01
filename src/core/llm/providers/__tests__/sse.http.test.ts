@@ -194,6 +194,33 @@ describe.each(providers)('%s over HTTP', (_name, create, wire) => {
   });
 });
 
+it.each(['HTTP error', 'error event after the role'])('streamText falls back after a Requesty %s before text', async failure => {
+  globalLLMProviderHealth.reset();
+  reply = res => {
+    if (sockets.length > 1) return void res.end(sse(...chatAnswer.first, ...chatAnswer.rest));
+    const error = { error: { message: 'Overloaded', code: 503 } };
+    if (failure === 'HTTP error') {
+      res.writeHead(503, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(error));
+    } else {
+      res.end(sse({ choices: [{ index: 0, delta: { role: 'assistant' } }] }, error));
+    }
+  };
+  try {
+    const result = streamText({
+      provider: 'requesty', model: 'openai/gpt-6-luna', prompt: 'Hi', apiKey: 'test-key', baseUrl: url, maxAttempts: 1,
+      fallbackProviders: [{ provider: 'openai', model: 'gpt-4.1', apiKey: 'test-key', baseUrl: url }],
+    });
+    const pieces = [];
+    for await (const text of result.textStream) pieces.push(text);
+    expect(pieces.join('')).toBe('Hello world');
+    expect(await result.fallback).toMatchObject({ fired: true, finalProvider: 'openai' });
+    expect(sockets).toHaveLength(2);
+  } finally {
+    globalLLMProviderHealth.reset();
+  }
+});
+
 it('OpenAI accepts a bare [DONE] at EOF without a finish reason', async () => {
   await expectStream(
     new OpenAIProvider(),

@@ -288,6 +288,131 @@ describe('Brain.exportToSqlite + importFromSqlite', () => {
     await target.close();
   });
 
+  async function addHistory(brain: Brain, traceId: string, at: number): Promise<void> {
+    await brain.run(
+      'INSERT INTO consolidation_log (brain_id, ran_at, merged, duration_ms) VALUES (?, ?, 2, 15)',
+      [brain.brainId, at],
+    );
+    await brain.run(
+      "INSERT INTO retrieval_feedback (brain_id, trace_id, signal, query, created_at) VALUES (?, ?, 'used', ?, ?)",
+      [brain.brainId, traceId, 'notes', at],
+    );
+  }
+
+  async function historyOf(brain: Brain, brainId: string) {
+    return {
+      log: await brain.all<Record<string, unknown>>(
+        'SELECT ran_at, pruned, merged, derived, compacted, duration_ms FROM consolidation_log WHERE brain_id = ? ORDER BY id',
+        [brainId],
+      ),
+      feedback: await brain.all<Record<string, unknown>>(
+        'SELECT trace_id, signal, query, created_at FROM retrieval_feedback WHERE brain_id = ? ORDER BY id',
+        [brainId],
+      ),
+    };
+  }
+
+  it('merges history once without replacing rows in either brain in the file', async () => {
+    const file = path.join(tmpDir, 'shared.sqlite');
+    const snapshot = path.join(tmpDir, 'export.sqlite');
+    const seed = async (db: string, brainId: string, at: number) => {
+      const brain = await Brain.openSqlite(db, { brainId });
+      await brain.run(
+        "INSERT INTO memory_traces (brain_id, id, type, scope, content, created_at) VALUES (?, ?, 'semantic', 'user', 'notes', ?)",
+        [brainId, brainId, at],
+      );
+      await addHistory(brain, brainId, at);
+      return brain;
+    };
+    const source = await seed(path.join(tmpDir, 'source.sqlite'), 'source', 3000);
+    const incoming = await historyOf(source, 'source');
+    await source.exportToSqlite(snapshot);
+    await source.close();
+    // The sibling and the source both start at row 1.
+    const sibling = await seed(file, 'sibling', 1000);
+    const untouched = await historyOf(sibling, 'sibling');
+    await sibling.close();
+    const target = await seed(file, 'target', 2000);
+    const held = await historyOf(target, 'target');
+    try {
+      for (const added of [1, 0]) {
+        const { tablesImported } = await target.importFromSqlite(snapshot, { strategy: 'merge' });
+        expect(tablesImported).toMatchObject({ consolidation_log: added, retrieval_feedback: added });
+        expect(await historyOf(target, 'target')).toEqual({
+          log: [...held.log, ...incoming.log],
+          feedback: [...held.feedback, ...incoming.feedback],
+        });
+        expect(await historyOf(target, 'sibling')).toEqual(untouched);
+      }
+    } finally {
+      await target.close();
+    }
+  });
+
+  it('keeps history numbers on export and adds only missing occurrences on merge', async () => {
+    const file = path.join(tmpDir, 'snapshot.sqlite');
+    const source = await Brain.openSqlite(path.join(tmpDir, 'source.sqlite'), { brainId: 'source' });
+    const target = await Brain.openSqlite(path.join(tmpDir, 'target.sqlite'), { brainId: 'target' });
+    try {
+      for (const brain of [source, target]) {
+        await brain.run(
+          "INSERT INTO memory_traces (brain_id, id, type, scope, content, created_at) VALUES (?, 'note', 'semantic', 'user', 'notes', 1)",
+          [brain.brainId],
+        );
+        await addHistory(brain, 'note', 10);
+      }
+      await addHistory(source, 'note', 10);
+      for (const table of ['retrieval_feedback', 'consolidation_log']) {
+        await source.run(`UPDATE ${table} SET id = id + 20`);
+      }
+      await source.exportToSqlite(file);
+      const exported = await Brain.openSqlite(file, { brainId: 'source' });
+      try {
+        for (const table of ['retrieval_feedback', 'consolidation_log']) {
+          expect(await exported.all(`SELECT id FROM ${table} ORDER BY id`)).toEqual([{ id: 21 }, { id: 22 }]);
+        }
+      } finally {
+        await exported.close();
+      }
+      for (const added of [1, 0]) {
+        const { tablesImported } = await target.importFromSqlite(file, { strategy: 'merge' });
+        expect(tablesImported).toMatchObject({ consolidation_log: added, retrieval_feedback: added });
+        for (const table of ['retrieval_feedback', 'consolidation_log']) {
+          expect(await target.all(`SELECT id FROM ${table} ORDER BY id`)).toEqual([{ id: 1 }, { id: 2 }]);
+        }
+      }
+    } finally {
+      await target.close();
+      await source.close();
+    }
+  });
+
+  it('keeps repeated feedback in a file in order when timestamps tie', async () => {
+    const file = path.join(tmpDir, 'source.sqlite');
+    const source = await Brain.openSqlite(file, { brainId: 'source' });
+    await source.run(
+      "INSERT INTO memory_traces (brain_id, id, type, scope, content, created_at) VALUES ('source', 'note', 'semantic', 'user', 'notes', 1)",
+    );
+    for (const signal of ['used', 'used', 'ignored']) {
+      await source.run(
+        "INSERT INTO retrieval_feedback (brain_id, trace_id, signal, created_at) VALUES ('source', 'note', ?, 10)",
+        [signal],
+      );
+    }
+    await source.close();
+    const target = await Brain.openSqlite(path.join(tmpDir, 'target.sqlite'), { brainId: 'target' });
+    try {
+      for (const added of [3, 0]) {
+        const { tablesImported } = await target.importFromSqlite(file);
+        expect(tablesImported.retrieval_feedback).toBe(added);
+        const { feedback } = await historyOf(target, 'target');
+        expect(feedback.map((row) => row.signal)).toEqual(['used', 'used', 'ignored']);
+      }
+    } finally {
+      await target.close();
+    }
+  });
+
   it('replace import wipes existing rows for the receiving brainId before importing', async () => {
     const sourcePath = path.join(tmpDir, 'src.sqlite');
     const exportPath = path.join(tmpDir, 'export.sqlite');
@@ -372,11 +497,15 @@ describe('Brain.exportToSqlite + importFromSqlite', () => {
          VALUES (?, ?, ?, ?, ?, ?)`,
       [brainId, 'rt-doc-1', '/test/doc.md', 'markdown', 'hash-abc', 3000],
     );
+    await addHistory(source, 'rt-trace-1', 1_700_000_000_000);
+    const history = await historyOf(source, brainId);
     await source.close();
 
     // 2. Open a Postgres brain and import from SQLite.
     const pgBrain = await Brain.openPostgres(POSTGRES_URL!, { brainId });
     await pgBrain.importFromSqlite(sqliteSourcePath, { strategy: 'replace' });
+    const repeated = await pgBrain.importFromSqlite(sqliteSourcePath, { strategy: 'merge' });
+    expect(repeated.tablesImported).toMatchObject({ consolidation_log: 0, retrieval_feedback: 0 });
 
     // 3. Export the Postgres brain back to a fresh SQLite file.
     await pgBrain.exportToSqlite(sqliteFinalPath);
@@ -399,12 +528,13 @@ describe('Brain.exportToSqlite + importFromSqlite', () => {
       [brainId],
     );
     expect(docs).toEqual([{ id: 'rt-doc-1', path: '/test/doc.md' }]);
+    expect(await historyOf(final, brainId)).toEqual(history);
 
     await final.close();
 
     // 5. Cleanup Postgres rows.
     const cleanup = await Brain.openPostgres(POSTGRES_URL!, { brainId });
-    for (const table of ['memory_traces', 'documents', 'brain_meta']) {
+    for (const table of ['retrieval_feedback', 'consolidation_log', 'memory_traces', 'documents', 'brain_meta']) {
       await cleanup.run(`DELETE FROM ${table} WHERE brain_id = $1`, [brainId]);
     }
     await cleanup.close();

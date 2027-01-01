@@ -11,6 +11,13 @@
  * @module memory/store/tracePersistence
  */
 
+import {
+  DEFAULT_TRUST_POLICY_BY_SOURCE,
+  isQuarantinedFromSemanticPromotion,
+  type MemorySourceType,
+  type MemoryTrace,
+  type MemoryTrustPolicy,
+} from '../../core/types.js';
 import { brainTableNames, type BrainTableNames } from './brain-tables.js';
 import { sha256 } from '../../core/util/crossPlatformCrypto.js';
 
@@ -95,6 +102,214 @@ export function parseTraceMetadata(raw: string | null | undefined): Record<strin
   }
 }
 
+/** Columns the standalone reader and retrieval feedback read from a trace row. */
+export interface TraceRow {
+  id: string;
+  type: string;
+  scope: string;
+  content: string;
+  strength: number;
+  created_at: number;
+  last_accessed: number | null;
+  retrieval_count: number;
+  tags: string;
+  emotions: string;
+  metadata: string;
+  deleted: number;
+}
+
+/** Whether a row's metadata holds a trust policy ({@link MemoryTrace.policy}) of the shape `store()` writes. */
+export function isTrustPolicy(value: unknown): value is NonNullable<MemoryTrace['policy']> {
+  if (!isRecord(value)) return false;
+  return (
+    typeof value.usableForAuthorization === 'boolean' &&
+    typeof value.usableForPersonalization === 'boolean' &&
+    typeof value.usableForFactClaim === 'boolean'
+  );
+}
+
+/** Whether a row's metadata holds a provenance ({@link MemoryTrace.provenance}) of the shape `store()` writes. */
+export function isStoredProvenance(value: unknown): value is MemoryTrace['provenance'] {
+  if (!isRecord(value)) return false;
+  return typeof value.sourceType === 'string' && typeof value.sourceTimestamp === 'number' && typeof value.confidence === 'number';
+}
+
+/** The trust policy and provenance a Brain row's metadata holds, each where it has the shape `store()` writes. */
+export interface RowStatement {
+  policy?: NonNullable<MemoryTrace['policy']>;
+  provenance?: MemoryTrace['provenance'];
+}
+
+/** Reads the policy and provenance independently so a missing field leaves the other intact. */
+export function rowStatementOf(
+  row: { metadata: string | null },
+  metadata = parseTraceMetadata(row.metadata),
+): RowStatement {
+  const { policy, provenance } = metadata;
+  return {
+    policy: isTrustPolicy(policy) ? policy : undefined,
+    provenance: isStoredProvenance(provenance) ? provenance : undefined,
+  };
+}
+
+/** Copies the source's policy. An unknown source gets the external policy. */
+export function defaultTracePolicy(source: MemorySourceType): MemoryTrustPolicy {
+  const policies = DEFAULT_TRUST_POLICY_BY_SOURCE;
+  return { ...(Object.prototype.hasOwnProperty.call(policies, source) ? policies[source] : policies.external) };
+}
+
+const USES = ['usableForAuthorization', 'usableForPersonalization', 'usableForFactClaim'] as const;
+
+/** Where a row's words came from: the source it names, else the document it was cut from, else a user. */
+function sourceOfRow(metadata: Record<string, unknown>): MemorySourceType {
+  if (isStoredProvenance(metadata.provenance)) return metadata.provenance.sourceType;
+  return typeof metadata.document_id === 'string' ? 'retrieved_document' : 'user_statement';
+}
+
+/**
+ * What a row's words may be used for: its stored policy, else its source's default. A stored policy with a flag missing
+ * or misread only takes away from that default. Words held back from facts and permissions support neither, whatever the
+ * row says.
+ */
+export function tracePolicyOf(metadata: Record<string, unknown>, tags: unknown): MemoryTrustPolicy {
+  const { policy: stored, provenance } = metadata;
+  const byDefault = defaultTracePolicy(sourceOfRow(metadata));
+  // A document the host filed itself does not lapse after a day, as a page fetched for one answer does.
+  if (!isStoredProvenance(provenance) && typeof metadata.document_id === 'string') delete byDefault.requiresReverificationAfterMs;
+  const left = (flag: (typeof USES)[number]): boolean => byDefault[flag] && !(isRecord(stored) && stored[flag] === false);
+  const policy = isTrustPolicy(stored)
+    ? stored
+    : {
+        ...byDefault,
+        usableForAuthorization: left('usableForAuthorization'),
+        usableForPersonalization: left('usableForPersonalization'),
+        usableForFactClaim: left('usableForFactClaim'),
+      };
+  return isQuarantinedFromSemanticPromotion({ tags, structuredData: metadata.structuredData })
+    ? { ...policy, usableForAuthorization: false, usableForFactClaim: false }
+    : policy;
+}
+
+/** The columns that say where a row's words came from and what they may be used for. */
+type SourcedRow = Pick<TraceRow, 'metadata' | 'tags' | 'created_at'>;
+
+/**
+ * A row's provenance: the stored one, else what its source is taken to be, dated when the row was filed (PostgreSQL
+ * answers that time as text).
+ */
+function provenanceOfRow(row: SourcedRow, metadata: Record<string, unknown>): MemoryTrace['provenance'] {
+  return isStoredProvenance(metadata.provenance)
+    ? metadata.provenance
+    : { sourceType: sourceOfRow(metadata), sourceTimestamp: Number(row.created_at), confidence: 1, verificationCount: 0 };
+}
+
+/**
+ * The metadata of a row whose words were rewritten: it keeps only the uses that its own policy and those of `others`,
+ * the rows merged into it, all permit, and lapses when the first of them does. With `byAgent` the agent chose the
+ * words, which then support no permission and no claim of fact.
+ */
+export function withSharedUses(
+  row: SourcedRow,
+  { others = [], byAgent = false }: { others?: readonly SourcedRow[]; byAgent?: boolean },
+): Record<string, unknown> {
+  const parts = [row, ...others].map((part) => {
+    const metadata = parseTraceMetadata(part.metadata);
+    const policy = tracePolicyOf(metadata, part.tags);
+    const provenance = provenanceOfRow(part, metadata);
+    const verifiedAt = provenance.lastVerifiedAt ?? provenance.sourceTimestamp;
+    return { metadata, policy, provenance, verifiedAt, lapsesAt: verifiedAt + (policy.requiresReverificationAfterMs ?? Infinity) };
+  });
+  const own = parts[0];
+  const first = parts.reduce((a, b) => (b.lapsesAt < a.lapsesAt ? b : a));
+  const policy: MemoryTrustPolicy = {
+    ...own.policy,
+    usableForAuthorization: !byAgent && parts.every((part) => part.policy.usableForAuthorization),
+    usableForPersonalization: parts.every((part) => part.policy.usableForPersonalization),
+    usableForFactClaim: !byAgent && parts.every((part) => part.policy.usableForFactClaim),
+  };
+  if (first !== own) {
+    return {
+      ...own.metadata,
+      policy: { ...policy, requiresReverificationAfterMs: first.policy.requiresReverificationAfterMs },
+      provenance: { ...own.provenance, lastVerifiedAt: first.verifiedAt },
+    };
+  }
+  return USES.every((use) => own.policy[use] === policy[use]) ? own.metadata : { ...own.metadata, policy };
+}
+
+/**
+ * The metadata of a row whose words were filed again from `sourceType`. The same source verifies them now, which one
+ * whose word lapses (`requiresReverificationAfterMs`) needs. Another one takes the place of the stored source when it
+ * permits all that the row does, and more. Otherwise the first source stays, and the metadata is returned as it is.
+ */
+export function withSourceAgain(
+  metadata: Record<string, unknown>,
+  tags: unknown,
+  sourceType: MemorySourceType,
+  now: number,
+): Record<string, unknown> {
+  const { provenance: stored } = metadata;
+  if (isStoredProvenance(stored) && stored.sourceType === sourceType) {
+    return { ...metadata, provenance: { ...stored, lastVerifiedAt: now, verificationCount: (stored.verificationCount ?? 0) + 1 } };
+  }
+  const own = tracePolicyOf(metadata, tags);
+  const policy = defaultTracePolicy(sourceType);
+  if (!USES.every((use) => policy[use] || !own[use]) || !USES.some((use) => policy[use] && !own[use])) return metadata;
+  return { ...metadata, provenance: { sourceType, sourceTimestamp: now, confidence: 1, verificationCount: 0 }, policy };
+}
+
+/**
+ * Convert a raw `memory_traces` row into a `MemoryTrace` object.
+ */
+export function traceOfRow(row: TraceRow, metadata = parseTraceMetadata(row.metadata)): MemoryTrace {
+  let tags: string[] = [];
+  try { tags = JSON.parse(row.tags); } catch { /* empty */ }
+
+  let emotions = {};
+  try { emotions = JSON.parse(row.emotions); } catch { /* empty */ }
+
+  const entities = Array.isArray(metadata.entities) ? metadata.entities as string[] : [];
+  const scopeId = typeof metadata.scopeId === 'string' ? metadata.scopeId : '';
+  const decayState = readPersistedDecayState(metadata, row.retrieval_count);
+  const provenance = provenanceOfRow(row, metadata);
+
+  return {
+    id: row.id,
+    type: row.type as MemoryTrace['type'],
+    scope: row.scope as MemoryTrace['scope'],
+    scopeId,
+    ...traceUsersOf(metadata),
+    content: row.content,
+    ...(metadata.structuredData && typeof metadata.structuredData === 'object'
+      ? { structuredData: metadata.structuredData as Record<string, unknown> } : {}),
+    entities,
+    tags,
+    provenance,
+    policy: tracePolicyOf(metadata, tags),
+    emotionalContext: {
+      valence: 0,
+      arousal: 0,
+      dominance: 0,
+      intensity: 0,
+      gmiMood: 'neutral',
+      ...emotions,
+    },
+    encodingStrength: row.strength,
+    stability: decayState.stability,
+    retrievalCount: row.retrieval_count,
+    lastAccessedAt: row.last_accessed ?? row.created_at,
+    accessCount: decayState.accessCount,
+    reinforcementInterval: decayState.reinforcementInterval,
+    ...(decayState.nextReinforcementAt !== undefined
+      ? { nextReinforcementAt: decayState.nextReinforcementAt }
+      : {}),
+    associatedTraceIds: [],
+    createdAt: row.created_at,
+    updatedAt: row.created_at,
+    isActive: row.deleted === 0,
+  };
+}
+
 /**
  * The scope id a row's metadata names: its `scopeId` when that is a string, else `''`. Text is parsed first, and text
  * that is not a JSON object reads as naming none; an object (a JSON column a driver hands back parsed) is read as it
@@ -104,6 +319,45 @@ export function scopeIdOfMetadata(metadata: unknown): string {
   const record = typeof metadata === 'string' ? parseTraceMetadata(metadata) : metadata;
   if (!isRecord(record)) return '';
   return typeof record.scopeId === 'string' ? record.scopeId : '';
+}
+
+/** The scope id in the column, falling back to the metadata for older rows. */
+export function rowScopeId(row: { scope_id?: string | null; metadata: unknown }): string {
+  return row.scope_id || scopeIdOfMetadata(row.metadata);
+}
+
+/** The speaker, thread filer and distinct contributors named on a stored or cached trace. */
+export function traceUsersOf(metadata: {
+  turnUserId?: unknown;
+  contributorIds?: unknown;
+  threadFiler?: unknown;
+}): Pick<MemoryTrace, 'turnUserId' | 'contributorIds' | 'threadFiler'> {
+  const { turnUserId, threadFiler } = metadata;
+  const contributorIds = Array.isArray(metadata.contributorIds)
+    ? [...new Set(metadata.contributorIds.filter((id): id is string => typeof id === 'string'))].sort()
+    : [];
+  return {
+    ...(typeof turnUserId === 'string' && turnUserId ? { turnUserId } : {}),
+    ...(typeof threadFiler === 'string' && threadFiler ? { threadFiler } : {}),
+    ...(contributorIds.length ? { contributorIds } : {}),
+  };
+}
+
+/** Whose trace a row or cached trace is, including the users named in its metadata. */
+export function traceOwnerOf(
+  row: { scope: string; scope_id?: string | null; metadata: string | null } | MemoryTrace,
+  defaultScopeId = '',
+) {
+  const scope = row.scope ?? 'user';
+  const metadata = 'metadata' in row ? parseTraceMetadata(row.metadata) : row;
+  const scopeId = 'metadata' in row ? rowScopeId({ scope_id: row.scope_id, metadata }) : row.scopeId ?? defaultScopeId;
+  const named = traceUsersOf(metadata);
+  return {
+    key: JSON.stringify([scope, scopeId, named.turnUserId ?? '', named.threadFiler ?? '', named.contributorIds ?? []]),
+    scope,
+    scopeId,
+    named,
+  };
 }
 
 /**
@@ -706,8 +960,8 @@ export async function writeTraceSnapshot(
  * (`turnUserId`), or among the users whose words a derivation summarizes (`contributorIds`). A scope delete for one
  * user takes the traces that name that user.
  */
-export function traceNamesUser(raw: string | null | undefined, userId: string): boolean {
-  const metadata = parseTraceMetadata(raw);
+export function traceNamesUser(raw: string | MemoryTrace | null | undefined, userId: string): boolean {
+  const metadata = typeof raw === 'object' && raw ? raw : parseTraceMetadata(raw);
   if (metadata.turnUserId === userId) return true;
   const contributors = metadata.contributorIds;
   return Array.isArray(contributors) && contributors.includes(userId);

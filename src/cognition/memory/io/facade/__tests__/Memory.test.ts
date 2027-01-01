@@ -530,6 +530,34 @@ describe('Memory facade', () => {
     expect(result.durationMs).toBeGreaterThanOrEqual(0);
   });
 
+  it('merges identical notes only within one scope id and speaker', async () => {
+    const mem = await createMemory();
+    const text = 'User prefers dark mode';
+    const speakers = ['alice', 'bob'];
+    for (const user of speakers) {
+      await mem.remember(text, { scope: 'user', scopeId: user, tags: [user] });
+      await mem.remember(text, {
+        scope: 'user', scopeId: 'shared', metadata: { turnUserId: user }, tags: [user],
+      });
+    }
+
+    expect((await mem.consolidate()).merged).toBe(0);
+    for (const user of speakers) {
+      const hits = await mem.recall('dark mode', { scope: 'user', scopeId: user });
+      expect(hits.map(({ trace }) => trace.tags)).toEqual([[user]]);
+    }
+    const shared = await mem.recall('dark mode', { scope: 'user', scopeId: 'shared' });
+    expect(shared).toHaveLength(2);
+    for (const user of speakers) {
+      expect(shared).toContainEqual(expect.objectContaining({
+        trace: expect.objectContaining({ turnUserId: user, tags: [user] }),
+      }));
+    }
+
+    await mem.remember(text, { scope: 'user', scopeId: 'alice', keepDuplicates: true });
+    expect((await mem.consolidate()).merged).toBe(1);
+  });
+
   // -----------------------------------------------------------------------
   // 7b. consolidate throws when disabled
   // -----------------------------------------------------------------------

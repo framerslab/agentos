@@ -19,6 +19,7 @@ import { createCurrentDateTimeTool } from './builtins/currentDateTime.js';
 import { ToolCallRequest, UserContext } from '../../cognition/substrate/IGMI';
 import type { IAuthService, ISubscriptionService } from '../types/auth';
 import { GMIError, GMIErrorCode, createGMIErrorFromError } from '../utils/errors.js';
+import { executeWithinLimit } from './executeWithinLimit.js';
 import { ExtensionRegistry, EXTENSION_KIND_TOOL, ToolDescriptor } from '../../extensions';
 import type { CallerTurnContext } from '../../api/runtime/agencyLaunch/types.js';
 import { listedErrorFields } from '../logging/events.js';
@@ -64,10 +65,12 @@ export interface ToolExecutionRequestDetails {
    * the workflow call's own. A call whose stop has come by the time its checks
    * pass is refused (`STEP_ABORTED`) before its approval is asked, so no one is
    * asked about a call that cannot run; one whose stop comes while its approval
-   * is pending is refused after it. Nothing runs either way, and a call already
-   * running is not cut.
+   * is pending is refused after it. A turn stop lets a running call finish.
+   * An execution timeout signals the tool and ends the wait for its answer.
    */
   signal?: AbortSignal;
+  /** Limit in milliseconds after validation and approval, unless the tool sets its own. Zero means no limit. */
+  timeoutMs?: number;
   /** The calling turn's live objects; copied into the tool's context (see ToolExecutionContext.callerTurn). */
   callerTurn?: CallerTurnContext;
   /**
@@ -81,6 +84,13 @@ export interface ToolExecutionRequestDetails {
    * sharing one executor each keep their own policy. Unset, the executor's own setting applies.
    */
   logToolCalls?: boolean;
+  /**
+   * Whether the permission manager has already allowed this call. Set by `ToolOrchestrator.processToolCall` once its
+   * manager answered yes, which covers the persona's capabilities under the manager's own setting
+   * (`strictCapabilityChecking`); a caller's own value is overwritten there. The executor then skips its capability
+   * check. Unset, as on a direct `executeTool()` call, the executor checks the capabilities itself.
+   */
+  permissionChecked?: boolean;
 }
 
 /**
@@ -329,7 +339,7 @@ export class ToolExecutor {
       return { success: false, error: errorMsg, details: { toolName, reason: "NotRegisteredInExecutor" } };
     }
     
-    if (tool.requiredCapabilities && tool.requiredCapabilities.length > 0) {
+    if (requestDetails.permissionChecked !== true && tool.requiredCapabilities && tool.requiredCapabilities.length > 0) {
       const hasAllCapabilities = tool.requiredCapabilities.every(cap => personaCapabilities.includes(cap));
       if (!hasAllCapabilities) {
         const missingCaps = tool.requiredCapabilities.filter(rc => !personaCapabilities.includes(rc));
@@ -409,7 +419,7 @@ export class ToolExecutor {
     try {
       if (logToolCalls) console.log(`${logContext}: Executing tool '${tool.name}' (ID: '${tool.id}') with validated arguments:`, parsedArgs);
       startTime = Date.now();
-      const result: ToolExecutionResult = await tool.execute(parsedArgs, executionContext);
+      const result = await executeWithinLimit(tool, parsedArgs, executionContext, toolName, requestDetails.timeoutMs);
       const durationMs = Date.now() - startTime;
       
       if (result.success) {

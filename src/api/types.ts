@@ -8,6 +8,8 @@
  */
 
 import type { AdaptableToolInput } from './runtime/toolAdapter.js';
+import type { SavedPass } from './runtime/savedRun.js';
+import type { ICheckpointStore } from '../orchestration/checkpoint/ICheckpointStore.js';
 import type { FallbackProviderEntry, FallbackSignal, GenerateTextOptions, HostLLMPolicy } from './generateText.js';
 import type { IModelRouter, ModelRouteParams } from '../core/llm/routing/IModelRouter.js';
 import type { CognitionConfig, CognitionProfile } from './runtime/gmiCognition.js';
@@ -107,8 +109,9 @@ export interface MemoryConfig {
    * Hourly consolidation and post-turn fact replacement on the GMI runtime.
    * On the GMI path (`agent({ runtime: 'gmi' })`), `enabled: true` starts the memory
    * manager's hourly consolidation cycle and `interval` is not applied (docs/GMI.md,
-   * "GMIs from agent()"). `souledAgent()` refuses `enabled: true` on that path: a cycle can
-   * merge two people's traces, and a souled agent files each person's memory under a key of their own.
+   * "GMIs from agent()"). `souledAgent()` refuses `enabled: true` on that path. Its mind files only
+   * conversation traces. The cycle reads the agent's own user scope and skips conversations for
+   * summaries. Only fact replacement can revisit them, and it already runs after turns when enabled.
    */
   consolidation?: {
     /** Whether to start the hourly timer. This does not control fact replacement. */
@@ -862,12 +865,11 @@ export interface ApprovalRequest {
   /**
    * Run context. A `beforeReturn` (`"output"`) request fills it from the
    * result it approves: its agent calls, token total and cost, and the
-   * milliseconds since the call started. An `"agent"` or `"emergent"`
-   * request carries zeros and the strategy's own list of agent calls, not a
-   * copy: it holds the calls made before the request and grows as later
-   * calls finish, including calls of the same graph tier that finish while
-   * the request waits (under the `parallel` strategy it is an empty list of
-   * its own). A `"tool"` request carries no agent calls and zeros.
+   * milliseconds since the call started. With a checkpoint store, each reader
+   * gets a copy of the records at the time of the request. Otherwise an
+   * `"agent"` or `"emergent"` request carries zeros and a copy of the list of
+   * calls completed when the request was made. Under `parallel` this list is
+   * empty. A `"tool"` request carries no agent calls and zeros.
    */
   context: {
     /** Agent call records (see above for which requests carry them). */
@@ -1013,6 +1015,8 @@ export interface AgentCallRecord {
 
 /** Emitted immediately before an agent begins processing its input. */
 export interface AgentStartEvent {
+  /** With a checkpoint store, the id of the run about to start or resume. */
+  runId?: string;
   /** Agent name. */
   agent: string;
   /** Input text provided to the agent. */
@@ -1255,6 +1259,12 @@ export interface CompiledStrategyStreamResult {
   fullStream?: AsyncIterable<AgencyStreamPart>;
   /** Final raw text assembled by the strategy, when available. */
   text?: Promise<string>;
+  /**
+   * The answer `generate()` would return when it differs from the streamed text.
+   * Sequential and graph stream every seat's text and resolve this promise with
+   * the last seat's answer before the agency's final checks.
+   */
+  answer?: Promise<string>;
   /** Aggregate usage for the strategy run, when available. */
   usage?: Promise<{
     promptTokens: number;
@@ -1309,6 +1319,8 @@ export interface CompiledStrategyStreamResult {
  * @typeParam R - The finalized result type `result` resolves to: {@link PanelResult} for a `panel` agency.
  */
 export interface AgencyStreamResult<R extends AgencyResult = AgencyResult> {
+  /** With a checkpoint store, the run's id as soon as `stream()` returns. */
+  runId?: string;
   /** Raw live text chunks from the underlying strategy. */
   textStream: AsyncIterable<string>;
   /**
@@ -1333,10 +1345,12 @@ export interface AgencyStreamResult<R extends AgencyResult = AgencyResult> {
   /** Final per-agent execution ledger for the streamed run. */
   agentCalls: Promise<AgentCallRecord[]>;
   /**
-   * Final structured payload, parsed from the finalized text (a
-   * `beforeReturn` approval's replacement when it carries one); resolves to
-   * `undefined` when structured output was not configured for the run or
-   * that text does not match the schema. A stream runs no validation retry.
+   * Final structured payload. Sequential and graph parse the last seat's
+   * answer. With output guardrails or final approval, they parse the checked
+   * text instead if it lacks the whole answer. Other strategies parse the finalized text.
+   * A `beforeReturn` replacement takes precedence in every strategy. Resolves
+   * to `undefined` without a schema or when the answer does not match it.
+   * A stream runs no validation retry.
    */
   parsed: Promise<unknown>;
   /**
@@ -1742,13 +1756,12 @@ export interface BaseAgentConfig {
    */
   on?: AgencyCallbacks;
   /**
-   * Resource limits (tokens, cost, time). `agency()` and the full runtime
-   * enforce every field against the entire run. The lightweight `agent()`
-   * helper forwards two of them per call: `maxTotalTokens` caps each LLM
-   * call's completion output (mapped to `maxTokens` when no explicit
-   * `maxTokens` is set, NOT the prompt+completion run total) and
-   * `maxDurationMs` bounds each LLM request (mapped to `requestTimeout`).
-   * The remaining fields stay agency()-only.
+   * `agency()` checks tokens, cost, duration and agent calls when a run ends.
+   * Before the next run it checks cumulative tokens and cost. It does not read
+   * `maxStepsPerAgent` or `maxEmergentAgents`. The full runtime has no `controls` setting.
+   * `agent()` and `gmi()` use `maxTotalTokens` as a completion cap per call when
+   * `maxTokens` is unset, `maxDurationMs` as the request timeout and
+   * `maxValidationRetries` for response validation.
    */
   controls?: ResourceControls;
   /**
@@ -1997,6 +2010,8 @@ export interface SeatMetadata {
  * See `BaseAgentConfig` for the shared config surface inherited by this interface.
  */
 export interface AgencyOptions extends BaseAgentConfig {
+  /** Saves a run each time a seat completes, so `resume()` can finish it. Sequential strategy only. */
+  checkpointStore?: ICheckpointStore;
   /**
    * Named roster of sub-agents.  Each value is either a seat config (the agency
    * builds it with `agent()`; see {@link AgencySeatConfig}) or a pre-built `Agent`
@@ -2067,17 +2082,19 @@ export interface CompiledStrategy {
    *
    * @param prompt - User prompt.
    * @param opts - Optional per-call overrides.
+   * @param pass - The current sequential pass when the agency saves runs.
    */
-  execute(prompt: string, opts?: Record<string, unknown>): Promise<unknown>;
+  execute(prompt: string, opts?: Record<string, unknown>, pass?: SavedPass): Promise<unknown>;
   /**
    * Stream the compiled strategy execution.
    *
    * @param prompt - User prompt.
    * @param opts - Optional per-call overrides.
+   * @param pass - The current sequential pass when the agency saves runs.
    * @returns The internal strategy stream surface consumed by the outer
    *   `agency()` wrapper.
    */
-  stream(prompt: string, opts?: Record<string, unknown>): CompiledStrategyStreamResult;
+  stream(prompt: string, opts?: Record<string, unknown>, pass?: SavedPass): CompiledStrategyStreamResult;
 }
 
 // ---------------------------------------------------------------------------
@@ -2283,13 +2300,17 @@ export interface PanelQuorumRecord {
 
 /** What `agency().generate()` resolves to. */
 export interface AgencyResult {
+  /** With a checkpoint store, the run's id. */
+  runId?: string;
   text: string;
   usage: { promptTokens: number; completionTokens: number; totalTokens: number; costUSD?: number; cacheReadTokens?: number; cacheCreationTokens?: number; cacheCreationExtendedTokens?: number };
   agentCalls: AgentCallRecord[];
   /**
-   * With `output`, the value `text` parses to: after a `beforeReturn`
-   * approval that replaced the final text, the replacement's; `undefined`
-   * when that text does not match the schema. Without `output`, the value
+   * With `output`, the value parsed from the final text or, for a sequential
+   * or graph stream, the last seat's answer. If the text that passed output
+   * guardrails or final approval lacks that answer, the agency parses the
+   * checked text. A `beforeReturn` replacement takes precedence.
+   * A mismatch gives `undefined`. Without `output`, the value
    * the strategy's result carried (an agent's own `parsed`, such as the last
    * seat's under sequential), and `undefined` after a `beforeReturn`
    * replacement that changed the text.
@@ -2327,6 +2348,11 @@ export interface PanelLedger {
  * @typeParam R - What `generate()` resolves to: {@link PanelResult} for a `panel` agency.
  */
 export interface AgencyInstance<R extends AgencyResult = AgencyResult> extends Agency {
+  /**
+   * Runs what is left of a saved run by its id or its newest checkpoint's id.
+   * Takes the same options as `generate()`. Present on agencies built with a checkpoint store.
+   */
+  resume?(runOrCheckpointId: string, opts?: Record<string, unknown>): Promise<R>;
   generate(prompt: string, opts?: Record<string, unknown>): Promise<R>;
   stream(prompt: string, opts?: Record<string, unknown>): AgencyStreamResult<R> & { result: Promise<R> };
 }

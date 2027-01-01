@@ -28,6 +28,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import type { ToolExecutionContext } from '../../../../../core/tools/ITool.js';
+import { MemoryMergeTool } from '../../tools/MemoryMergeTool.js';
+import { MemoryUpdateTool } from '../../tools/MemoryUpdateTool.js';
 import { Memory } from '../Memory.js';
 import type { AttachedWiki } from '../Memory.js';
 import type { Brain } from '../../../retrieval/store/Brain.js';
@@ -46,6 +49,12 @@ type Store = 'sqlite' | 'postgres';
 const STORES: Store[] = POSTGRES_URL ? ['sqlite', 'postgres'] : ['sqlite'];
 
 const brainOf = (memory: Memory): Brain => (memory as unknown as { _brain: Brain })._brain;
+
+const toolContext = {
+  gmiId: 'test-gmi',
+  personaId: 'test-persona',
+  userContext: { userId: 'test-user' },
+} as ToolExecutionContext;
 
 const dirs: string[] = [];
 const memories: Memory[] = [];
@@ -289,6 +298,118 @@ describe.each(STORES)('conversation scopes on %s', (store) => {
       expect(access.reinforcementInterval).toBe(filed.reinforcementInterval * 4);
       expect(access.nextReinforcementAt).toBe(MAY_30 + filed.reinforcementInterval * 4);
     }
+  });
+
+  /** A recall that read the trace before the agent changed it, and records its access after. */
+  async function recallDuring(
+    { memory, brain }: { memory: Memory; brain: Brain },
+    traceId: string,
+    change: { content?: string; tags?: string[] },
+    usableFor?: readonly ['authorization'],
+  ): Promise<string[]> {
+    const transaction = brain.transaction.bind(brain);
+    const spy = vi.spyOn(brain, 'transaction').mockImplementationOnce((async (work: never) => {
+      await new MemoryUpdateTool(brain).execute({ traceId, ...change }, toolContext);
+      return transaction(work);
+    }) as never);
+    try {
+      const found = await memory.recall('membership', { scope: 'conversation', scopeId: A, ...(usableFor ? { usableFor } : {}) });
+      return found.map(({ trace }) => trace.content);
+    } finally {
+      spy.mockRestore();
+    }
+  }
+
+  it.each([
+    { what: 'words', change: { content: 'Membership of an owner' }, words: 'Membership of an owner' },
+    { what: 'tags', change: { tags: ['premise:quarantined'] }, words: 'Membership confirmed' },
+  ])('a recall counts its access on new $what, or leaves the trace out when they took the use away', async ({ change, words }) => {
+    const opened = await open(store);
+    const { memory, brain } = opened;
+    const { id } = await memory.remember('Membership confirmed', { scope: 'conversation', scopeId: A, sourceType: 'tool_result' });
+    const stored = async () => {
+      const row = await brain.get<{ content: string; retrieval_count: number | string }>(
+        'SELECT content, retrieval_count FROM memory_traces WHERE brain_id = ? AND id = ?',
+        [brain.brainId, id],
+      );
+      return [row!.content, Number(row!.retrieval_count)];
+    };
+
+    expect(await recallDuring(opened, id, change, ['authorization'])).toEqual([]);
+    expect(await stored()).toEqual([words, 0]);
+    expect(await recallDuring(opened, id, { ...change, tags: ['premise:quarantined', 'seen'] })).toEqual([words]);
+    expect(await stored()).toEqual([words, 1]);
+    // the access did not bring the earlier policy back
+    expect(await memory.recall('membership', { scope: 'conversation', scopeId: A, usableFor: ['authorization'] })).toEqual([]);
+  });
+
+  it('lets merged words lapse with the one source that lapses, also where the other row names none', async () => {
+    const { memory, brain } = await open(store);
+    const here = { scope: 'conversation', scopeId: A } as const;
+    const chunk = await memory.remember('Membership costs ten euros', { ...here, metadata: { document_id: 'guide' } });
+    const said = await memory.remember('Membership is paid', { ...here, sourceType: 'identity_provider' });
+    await new MemoryMergeTool(brain).execute({ traceIds: [chunk.id, said.id] }, toolContext);
+    const facts = () => memory.recall('membership', { ...here, usableFor: ['factClaim'] });
+
+    expect(await facts()).toHaveLength(1);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(Date.now() + 2 * 3_600_000);
+      expect(await facts()).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('names a source past a few writes that come between, and says so when they never stop', async () => {
+    const { memory, brain } = await open(store);
+    const here = { scope: 'conversation', scopeId: A } as const;
+    const words = 'Membership confirmed';
+    const { id } = await memory.remember(words, here);
+    const run = brain.run.bind(brain);
+    let between = 5;
+    let writes = 0;
+    const spy = vi.spyOn(brain, 'run').mockImplementation((async (sql: string, params?: never) => {
+      if (between > 0 && /SET metadata = \?/.test(sql)) {
+        between -= 1;
+        writes += 1;
+        const row = await brain.get<{ metadata: string }>('SELECT metadata FROM memory_traces WHERE brain_id = ? AND id = ?', [brain.brainId, id]);
+        const metadata = JSON.stringify({ ...JSON.parse(row!.metadata), writes });
+        await run('UPDATE memory_traces SET metadata = ? WHERE brain_id = ? AND id = ?', [metadata, brain.brainId, id]);
+      }
+      return run(sql, params);
+    }) as never);
+    try {
+      expect(await memory.remember(words, { ...here, sourceType: 'tool_result' })).toMatchObject({ id, provenance: { sourceType: 'tool_result' } });
+      between = Infinity;
+      await expect(memory.remember(words, { ...here, sourceType: 'tool_result' })).rejects.toThrow('their source was not recorded');
+      expect(writes).toBe(15);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('files words anew when the trace that held them is given others before their source is named', async () => {
+    const { memory, brain } = await open(store);
+    const here = { scope: 'conversation', scopeId: A } as const;
+    const words = 'Membership confirmed';
+    const first = await memory.remember(words, here);
+    const run = brain.run.bind(brain);
+    let changed = false;
+    const spy = vi.spyOn(brain, 'run').mockImplementation((async (sql: string, params?: never) => {
+      if (!changed && /SET metadata = \?/.test(sql)) {
+        changed = true;
+        await new MemoryUpdateTool(brain).execute({ traceId: first.id, content: 'Membership of an owner' }, toolContext);
+      }
+      return run(sql, params);
+    }) as never);
+    const again = await memory.remember(words, { ...here, sourceType: 'tool_result' });
+    spy.mockRestore();
+
+    expect(changed).toBe(true);
+    expect(again.id).not.toBe(first.id);
+    const found = await memory.recall('membership', { ...here, usableFor: ['authorization'] });
+    expect(found.map(({ trace }) => trace.content)).toEqual([words]);
   });
 
   it("deleteScope takes the scope's registry row and leaves the other scope whole", async () => {
@@ -1533,6 +1654,41 @@ describe.each(STORES)('scopes kept apart on every path, on %s', (store) => {
     }
   });
 
+  it('a page a JSON import brings in lists its traces under the ids they have here', async () => {
+    const source = await open(store);
+    await source.memory.remember('Bob has a dog.', { id: 'r1', scope: 'conversation', scopeId: B });
+    await new UserWikiStore({ scopeId: B, pages: source.memory, chunk }).writePage(P('Bob has a dog.', ['r1', 'elsewhere']));
+    const json = await source.memory.exportToString();
+    const { memory, brain } = await open(store);
+    // The id is taken here, by somebody else's trace.
+    await memory.remember('Alice likes tea.', { id: 'r1', scope: 'conversation', scopeId: A });
+
+    const result = await memory.importFromString(json, 'json');
+
+    expect(result.errors).toEqual([]);
+    const chunks = await chunkTraceIdsUnder(brain, B);
+    const [message, ...rest] = (await traceIdsUnder(brain, B)).filter((id) => !chunks.includes(id));
+    expect(rest).toEqual([]);
+    expect(message).not.toBe('r1');
+    const page = await new UserWikiStore({ scopeId: B, pages: memory, chunk }).readPage('concepts/notes');
+    expect(page?.sources).toEqual([message, 'elsewhere']);
+    expect(bodyOf(page)).toBe('Bob has a dog.');
+  });
+
+  it('a recall by use returns only the traces whose source permits every use', async () => {
+    const { memory } = await open(store);
+    const here = { scope: 'conversation', scopeId: A } as const;
+    await memory.remember('Membership guessed', { ...here, sourceType: 'agent_inference' });
+    await memory.remember('Membership mentioned', here);
+    await memory.remember('Membership confirmed', { ...here, sourceType: 'tool_result' });
+    const found = async (...usableFor: Array<'authorization' | 'personalization' | 'factClaim'>) =>
+      (await memory.recall('membership', { usableFor })).map(({ trace }) => trace.content).sort();
+
+    expect(await found('authorization')).toEqual(['Membership confirmed']);
+    expect(await found('personalization', 'factClaim')).toEqual(['Membership confirmed']);
+    expect(await found('personalization')).toEqual(['Membership confirmed', 'Membership guessed', 'Membership mentioned']);
+  });
+
   it("a JSON import keeps a page the brain already holds, and brings none of the file's chunks for it", async () => {
     const { json } = await exportedJson();
     const { memory, brain } = await open(store);
@@ -1596,18 +1752,20 @@ describe.each(STORES)('scopes kept apart on every path, on %s', (store) => {
       const { memory, brain } = await openWith({ selfImprove: true });
       await memory.remember('I like tea.', { scope: 'conversation', scopeId: A });
       await memory.remember('I like tea.', { scope: 'conversation', scopeId: B });
-      // Two traces of the same text outside the conversation scope are merged, as before.
+      // Each thread also keeps its own copy of the text.
       await memory.remember('I like tea.', { scope: 'thread', scopeId: 't1' });
       await memory.remember('I like tea.', { scope: 'thread', scopeId: 't2' });
 
       const result = await memory.consolidate();
 
-      expect(result.merged).toBe(1);
+      expect(result.merged).toBe(0);
       const live = await brain.all<{ scope: string; scope_id: string }>(
-        `SELECT scope, scope_id FROM memory_traces WHERE brain_id = ? AND deleted = 0 AND scope = 'conversation'`,
+        `SELECT scope, scope_id FROM memory_traces WHERE brain_id = ? AND deleted = 0`,
         [brain.brainId],
       );
-      expect(live.map((row) => row.scope_id).sort()).toEqual([A, B].sort());
+      const ids = (scope: string) => live.filter((row) => row.scope === scope).map((row) => row.scope_id).sort();
+      expect(ids('conversation')).toEqual([A, B].sort());
+      expect(ids('thread')).toEqual(['t1', 't2']);
     });
 
     /** A brain that holds alice's page, one message of hers and a compile watermark, exported to a SQLite file. */
@@ -1661,6 +1819,47 @@ describe.each(STORES)('scopes kept apart on every path, on %s', (store) => {
       expect(await contentsUnder(brain, A)).toEqual(['Alice drinks espresso.', 'Alice said she likes tea.']);
       // The brain keeps its own watermark for a scope it already holds.
       expect((await memory.listScopes()).map((row) => [row.scopeId, row.compiledAt])).toEqual([[A, null]]);
+    });
+
+    it('brings new feedback for an unchanged page chunk on the next merge', async () => {
+      const source = await openWith({ selfImprove: true });
+      await new UserWikiStore({ scopeId: A, pages: source.memory, chunk }).writePage(P('Alice likes tea.'));
+      const chunkId = (await chunkTraceIdsUnder(source.brain, A))[0]!;
+      const { brain } = await openWith({ selfImprove: false });
+      const first = path.join(source.dir, 'first.sqlite');
+      await source.memory.export(first, { format: 'sqlite' });
+      await brain.importFromSqlite(first);
+      expect(await chunkTraceIdsUnder(brain, A)).toEqual([chunkId]);
+
+      await source.memory.feedback(chunkId, 'used', 'tea');
+      const next = path.join(source.dir, 'next.sqlite');
+      await source.memory.export(next, { format: 'sqlite' });
+      for (const added of [1, 0]) {
+        const { tablesImported } = await brain.importFromSqlite(next, { strategy: 'merge' });
+        expect(tablesImported.retrieval_feedback).toBe(added);
+        expect(await brain.all('SELECT trace_id FROM retrieval_feedback')).toEqual([{ trace_id: chunkId }]);
+      }
+    });
+
+    it('a merge leaves out feedback on a page chunk it does not copy', async () => {
+      const source = await openWith({ selfImprove: true });
+      await new UserWikiStore({ scopeId: A, pages: source.memory, chunk }).writePage(P('Alice likes tea.'));
+      const chunkId = (await chunkTraceIdsUnder(source.brain, A))[0]!;
+      await source.memory.feedback(chunkId, 'used', 'tea');
+      expect(await source.brain.all<{ trace_id: string }>('SELECT trace_id FROM retrieval_feedback')).toEqual([{ trace_id: chunkId }]);
+      const file = path.join(source.dir, 'with-feedback.sqlite');
+      await source.memory.export(file, { format: 'sqlite' });
+
+      const { memory, brain } = await openWith({ selfImprove: false });
+      const pages = new UserWikiStore({ scopeId: A, pages: memory, chunk });
+      await pages.writePage(P('Alice drinks espresso.'));
+      const held = await chunkTraceIdsUnder(brain, A);
+      const { tablesImported } = await brain.importFromSqlite(file, { strategy: 'merge' });
+
+      expect(tablesImported.retrieval_feedback).toBe(0);
+      expect(await brain.all<{ trace_id: string }>('SELECT trace_id FROM retrieval_feedback')).toEqual([]);
+      expect(bodyOf(await pages.readPage('concepts/notes'))).toBe('Alice drinks espresso.');
+      expect(await chunkTraceIdsUnder(brain, A)).toEqual(held);
     });
 
     it('a replace import removes the pages and the registry rows the brain held', async () => {

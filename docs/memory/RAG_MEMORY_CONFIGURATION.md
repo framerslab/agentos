@@ -114,6 +114,14 @@ with `includeReflect: true`, and logs a warning saying so; consolidate with
 
 ## High-Level API: AgentMemory
 
+With `AgentMemory.sqlite()`, pass `sourceType` to `remember()` to record where a trace
+came from. Remembering the same words from the same source again verifies them, which an
+`identity_provider` needs every hour. Another source takes the place of the first when it
+permits all that the trace does, and more. For example,
+`await memory.recall('membership', { usableFor: 'authorization' })` can return a
+`tool_result`. It excludes an `agent_inference` and a trace saved without a source.
+An array in `usableFor` requires the trace to permit every listed use.
+
 ```ts
 import { AgentMemory } from '@framers/agentos';
 
@@ -375,7 +383,6 @@ const agentos = await AgentOS.create({
   orchestratorConfig: {
     // AgentOS.create() replaces a top-level key it is given, so keep the defaults:
     maxToolCallIterations: 5,
-    defaultAgentTurnTimeoutMs: 120_000,
     enableConversationalPersistence: false,
     longTermMemoryRecall: {
       profile: 'balanced',
@@ -398,7 +405,6 @@ With `strictOrganizationIsolation: true` in single-tenant mode, a request whose 
 const agentos = await AgentOS.create({
   orchestratorConfig: {
     maxToolCallIterations: 5,
-    defaultAgentTurnTimeoutMs: 120_000,
     enableConversationalPersistence: false,
     tenantRouting: {
       mode: 'single_tenant',
@@ -479,6 +485,10 @@ const result = await rag.retrieveContext('How do GMIs work?', { topK: 5 });
 console.log(result.augmentedContext);
 ```
 
+`retrieveContext()` takes `topK` from the request, then the resolved policy, then the category's
+`defaultRetrievalOptions`, then `globalDefaultRetrievalOptions`. It falls back to 5. When sources
+have different limits, the largest limit sets the maximum number of results after merging.
+
 ## Vector Store Providers
 
 `VectorStoreManager` builds a store for each provider `type` in its config:
@@ -496,6 +506,20 @@ console.log(result.augmentedContext);
 
 File persistence failures in `InMemoryVectorStore` log the error type and supported filesystem codes without logging the path or exception message.
 
+Every key in a metadata filter must match, and every operator on the same key must match. See the [operator table](./POSTGRES_BACKEND.md#filters-on-array-fields) for list membership. For example, `{ aclGroups: { $in: ['legal', 'sales'] } }` accepts a passage filed with either group. An empty `$in` matches nothing.
+
+Local checks treat a missing, undefined or null field as absent. Only `$exists: false` matches it by default. Neo4j, HNSW and Qdrant searches also accept an absent field under `$ne` and `$nin`. HNSW requires a metadata object for that exception. A filter key set to `undefined` matches nothing locally. Pinecone rejects it, as do Qdrant searches and deletes.
+
+A filter with no keys selects nothing by itself. With no ids it still allows an explicit `deleteAll` where supported. Inherited enumerable keys count too. HNSW honours explicit ids and nonempty filters before `deleteAll`. SQL and Neo4j skip a document whose metadata changed between the filter check and the delete.
+
+A delete by `{ tags: { $all: [] } }` alone removes every document with a tag list, even an empty one. Qdrant and Pinecone remove nothing for this filter.
+
+For a list, the local check treats a plain value as membership and `$eq` as strict equality. It compares a stored string with the text of a range bound and distinguishes booleans, numbers and strings for `$ne` and `$nin`.
+
+Native Postgres queries and deletes compare a plain value with the whole field as text. Use `$in` for list membership. They compare scalar membership as text and cast fields to numbers for numeric bounds. On strings, `$contains` uses `LIKE`, so `_` and `%` act as wildcards and can widen a delete.
+
+On [Pinecone](./PINECONE_BACKEND.md), lists hold text. `$contains` and `$all` compare each value as text, so one value can also match an equal text field. Use strings or numbers in `$in` and `$nin`. An empty `$in` sends no request. An empty `$nin` or `$all` adds no condition. A filter with keys still conflicts with ids or `deleteAll` even if no conditions remain.
+
 `SqlVectorStore` uses the SQLite file as the base for per-collection HNSW files. With an in-memory or remote database it searches SQL rows directly. Set `hnswIndexPath` to supply an explicit base path for the local index files.
 
 Collection and document timestamps are stored as 64-bit milliseconds. Opening the store widens 32-bit PostgreSQL timestamp columns in the current schema and preserves their existing values.
@@ -505,6 +529,16 @@ Set `persistHnswInAdapter: true` to store the binary HNSW index and its label ma
 ### Qdrant Provider (Remote or Self-Hosted)
 
 [`QdrantVectorStore`](https://github.com/framerslab/agentos/blob/master/src/cognition/rag/vector_stores/QdrantVectorStore.ts) lets you point AgentOS at a Qdrant instance (local Docker or managed cloud) without changing any higher-level RAG code.
+
+[Qdrant datetime searches](https://qdrant.tech/documentation/search/filtering/) require server version 1.8.0 or later. The server compares instants and the local scan compares text. Write dates and bounds in UTC with the same format and precision.
+
+Searches let missing fields pass `$ne` and `$nin` and count empty lists as absent. A list element can satisfy `$eq` or a range. A single value in `$all` can match a scalar, and `$contains` on text requires equality.
+
+Scans check each row locally, including literal keys with dots or brackets, text searches, substrings and text bounds. They count empty lists as present and require the field for `$ne` and `$nin`, even for `$nin: []`. Searches and deletes reject `$textSearch` and string bounds other than ISO dates or instants.
+
+Only plain values and `$in` can delete directly. Other accepted filters scan first. Non-empty ids restrict both the scan and the delete. An empty `ids` array counts as absent, so the filter alone selects the documents to delete. Each batch sends the matching ids and repeats the server conditions, so a replacement that fails those conditions survives. The server cannot recheck conditions evaluated only locally.
+
+An empty `$in` matches nothing and sends no request. An empty `$all` or `$nin` adds no server condition. With no ids or other conditions, a delete removes nothing.
 
 Example `VectorStoreManager` provider config:
 
@@ -532,6 +566,32 @@ const vsmConfig: VectorStoreManagerConfig = {
 [`GraphRAGEngine`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/retrieval/graph/graphrag/GraphRAGEngine.ts) is a TypeScript implementation built on `graphology` and Louvain community detection (`graphology` and `graphology-communities-louvain` are optional peer dependencies). GMIs do not use it; a host that wants entity and relationship structure constructs it.
 
 A persistent graph logs one warning per engine when it uses the generic `graphrag_` prefix or the empty prefix. Set `tablePrefix` to give the graph its own tables in a shared database.
+
+Give each table prefix to one process. Each save replaces the whole graph, so if two processes
+share a prefix, the last save wins. A save or `clear()` inside a tracked transaction uses a
+savepoint without waiting for standalone saves. If you roll back after ingesting documents,
+the database undoes the write, but the engine keeps the documents in memory. The next save
+or `shutdown()` writes the whole graph again, and sending the same text again triggers that
+save. A standalone save that waited for the transaction writes the graph as it is when its
+turn comes.
+
+- With a `better-sqlite3` or PostgreSQL adapter that offers transactions (a `transaction()` method,
+  and `transactions` among its capabilities when it lists any), the engine opens one for a standalone
+  save or `clear()`. On `better-sqlite3`, other statements on the connection wait for it to finish.
+- On sql.js, a standalone save runs without a transaction. During a save inside a caller's
+  transaction, other writes through the brain wait. A write sent straight to the shared adapter
+  while the savepoint is open joins the save and can roll back with it.
+- Other adapters also run standalone saves without a transaction.
+
+Without a transaction, a save can leave a partial graph. The engine empties the document list
+first and writes it last. If all contribution rows were written, the engine recognizes
+unlisted documents from those rows. You can remove them or send the same text again to
+replace their contributions.
+
+If the save stopped partway through the contribution rows, sending a document again can
+count its relationships twice. The engine warns once per load if an entity or relationship
+names a document with no contribution rows. To repair a partial graph, call `clear()` and
+send all documents again.
 
 - If you use non-OpenAI embedding models (e.g., Ollama), set `GraphRAGConfig.embeddingDimension`, or provide an `embeddingManager` so the engine can probe the embedding dimension at runtime.
 - `GraphRAGEngine` can run without embeddings and/or without an LLM:
@@ -606,11 +666,11 @@ With `AGENTOS_RAG_VECTOR_PROVIDER=hnswlib`, the service builds an hnswlib store 
 - `similarity`: Dense similarity search (bi-encoder) via `IVectorStore.query()`.
 - `hybrid`: Dense + lexical fusion via `IVectorStore.hybridSearch()` when the store implements it.
   - `SqlVectorStore.hybridSearch()` performs BM25-style lexical scoring and fuses dense + lexical rankings (default: RRF).
-- `mmr`: Maximal Marginal Relevance. The augmentor fetches five times `topK` candidates with their embeddings and selects a diverse top-K set using `strategyParams.mmrLambda` (0 to 1, default 0.7).
+- `mmr`: Maximal Marginal Relevance. The augmentor fetches five times `topK` candidates with their embeddings and selects a diverse top-K set using `strategyParams.mmrLambda` (0 to 1, default 0.7). When several sources are merged, the request's `mmrLambda` applies, else that of the first source queried: the order of `targetDataSourceIds`, then of `targetMemoryCategories`. Name it in the request when sources disagree.
 
 Notes:
 - If a store does not implement `hybridSearch()`, AgentOS falls back to dense `query()`.
-- For `mmr`, embeddings are used internally even if `includeEmbeddings=false`; embeddings are stripped from the output unless explicitly requested.
+- For `mmr`, the augmentor uses embeddings internally. It returns them only when `includeEmbeddings` is true for that source, taking the request setting first, then the category default, then the global default.
 
 ## Reranking and the Reranker Chain {#reranker-chain}
 

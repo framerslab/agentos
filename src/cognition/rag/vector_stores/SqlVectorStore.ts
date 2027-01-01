@@ -59,8 +59,8 @@ import {
   MetadataFilter,
   MetadataValue,
   MetadataFieldCondition,
-  MetadataScalarValue,
 } from '../IVectorStore.js';
+import { checkMetadataFilter, matchesMetadataFilter } from '../../../core/vector-store/metadataFilter.js';
 import { GMIError, GMIErrorCode } from '../../../core/utils/errors.js';
 import { errorFields } from '../../../core/logging/events.js';
 import { createLogger } from '../../../core/logging/loggerFactory.js';
@@ -246,7 +246,7 @@ export class SqlVectorStore implements IVectorStore {
   private lifetime = 0;
   /** True while `shutdown()` runs: no sidecar opens then. */
   private closing = false;
-  /** The last sidecar step of each collection's upserts; each step starts once the one before it has settled. */
+  /** Upserts and deletes update each collection's sidecar one at a time. */
   private sidecarSteps = new Map<string, Promise<void>>();
 
   /** Cached HNSW sidecar constructor when the dependency is available. */
@@ -680,6 +680,7 @@ export class SqlVectorStore implements IVectorStore {
     queryEmbedding: number[],
     options?: QueryOptions
   ): Promise<QueryResult> {
+    if (options?.filter) checkMetadataFilter(options.filter, 'SqlVectorStore');
     this.ensureInitialized();
 
     const collection = await this.getCollectionMetadata(collectionName);
@@ -716,7 +717,7 @@ export class SqlVectorStore implements IVectorStore {
         const scoreMap = new Map(hnswCandidates.map(c => [c.id, c.score]));
         const candidates: RetrievedVectorDocument[] = rows.map(row => {
           const metadata = row.metadata_json ? JSON.parse(row.metadata_json) : undefined;
-          if (options?.filter && !this.matchesFilter(metadata, options.filter)) {
+          if (options?.filter && !matchesMetadataFilter(metadata, options.filter)) {
             return null;
           }
           const embedding = options?.includeEmbedding
@@ -771,13 +772,13 @@ export class SqlVectorStore implements IVectorStore {
     const candidates: RetrievedVectorDocument[] = [];
 
     for (const row of rows) {
-      const embedding = this.decodeStoredEmbedding(row.embedding_blob);
       const metadata = row.metadata_json ? JSON.parse(row.metadata_json) : undefined;
-      if (options?.filter && !this.matchesFilter(metadata, options.filter)) {
+      if (options?.filter && !matchesMetadataFilter(metadata, options.filter)) {
         continue;
       }
 
       // Compute similarity
+      const embedding = this.decodeStoredEmbedding(row.embedding_blob);
       let similarityScore: number;
       switch (collection.similarityMetric) {
         case 'euclidean':
@@ -834,6 +835,7 @@ export class SqlVectorStore implements IVectorStore {
     collectionName: string,
     options?: MetadataScanOptions
   ): Promise<MetadataScanResult> {
+    if (options?.filter) checkMetadataFilter(options.filter, 'SqlVectorStore');
     this.ensureInitialized();
     await this.getCollectionMetadata(collectionName);
 
@@ -849,7 +851,7 @@ export class SqlVectorStore implements IVectorStore {
     const documents: RetrievedVectorDocument[] = [];
     for (const row of rows) {
       const metadata = row.metadata_json ? JSON.parse(row.metadata_json) as Record<string, MetadataValue> : undefined;
-      if (options?.filter && !this.matchesFilter(metadata, options.filter)) {
+      if (options?.filter && !matchesMetadataFilter(metadata, options.filter)) {
         continue;
       }
 
@@ -904,6 +906,7 @@ export class SqlVectorStore implements IVectorStore {
     queryText: string,
     options?: QueryOptions & { alpha?: number; fusion?: 'rrf' | 'weighted'; rrfK?: number; lexicalTopK?: number }
   ): Promise<QueryResult> {
+    if (options?.filter) checkMetadataFilter(options.filter, 'SqlVectorStore');
     this.ensureInitialized();
 
     const alphaRaw = options?.alpha ?? 0.7;
@@ -966,7 +969,7 @@ export class SqlVectorStore implements IVectorStore {
 
       // SQL pre-filter narrows the candidate set; JS post-filter keeps the
       // full MetadataFilter semantics for array and mixed-type operators.
-      if (options?.filter && !this.matchesFilter(metadata, options.filter)) {
+      if (options?.filter && !matchesMetadataFilter(metadata, options.filter)) {
         continue;
       }
 
@@ -1156,14 +1159,17 @@ export class SqlVectorStore implements IVectorStore {
     ids?: string[],
     options?: DeleteOptions
   ): Promise<DeleteResult> {
+    const filter = checkMetadataFilter(options?.filter, 'SqlVectorStore');
     this.ensureInitialized();
 
     const collection = await this.getCollectionMetadata(collectionName);
     let deletedCount = 0;
     let deletedIds: string[] = [];
+    // One collection and up to two values per row fit in 999 SQLite parameters.
+    const batchSize = 499;
     const errors: Array<{ id?: string; message: string; details?: any }> = [];
 
-    if (options?.deleteAll && !ids && !options.filter) {
+    if (options?.deleteAll && !ids?.length && !filter) {
       // Delete all documents in collection
       const rows = await this.adapter.all<{ id: string }>(
         `SELECT id FROM ${this.tablePrefix}documents WHERE collection_name = ?`,
@@ -1185,29 +1191,33 @@ export class SqlVectorStore implements IVectorStore {
         [collectionName, ...ids]
       );
       deletedCount = result.changes;
-    } else if (options?.filter) {
-      // Delete by filter (fetch matching docs first, then delete)
-      const rows = await this.adapter.all<DocumentRow>(
+    } else if (filter) {
+      const rows = await this.adapter.all<Pick<DocumentRow, 'id' | 'metadata_json'>>(
         `SELECT id, metadata_json FROM ${this.tablePrefix}documents WHERE collection_name = ?`,
         [collectionName]
       );
 
-      const idsToDelete: string[] = [];
-      for (const row of rows) {
+      const matches = rows.filter(row => {
         const metadata = row.metadata_json ? JSON.parse(row.metadata_json) : undefined;
-        if (this.matchesFilter(metadata, options.filter)) {
-          idsToDelete.push(row.id);
-        }
-      }
+        return matchesMetadataFilter(metadata, filter);
+      });
 
-      if (idsToDelete.length > 0) {
-        deletedIds = idsToDelete;
-        const placeholders = idsToDelete.map(() => '?').join(',');
+      // Check the original text again in case an upsert replaced a row after the read.
+      for (let i = 0; i < matches.length; i += batchSize) {
+        const batch = matches.slice(i, i + batchSize);
+        const params = [collectionName];
+        const conditions = batch.map(row => {
+          params.push(row.id);
+          if (row.metadata_json === null) return '(id = ? AND metadata_json IS NULL)';
+          params.push(row.metadata_json);
+          return '(id = ? AND metadata_json = ?)';
+        });
         const result = await this.adapter.run(
-          `DELETE FROM ${this.tablePrefix}documents WHERE collection_name = ? AND id IN (${placeholders})`,
-          [collectionName, ...idsToDelete]
+          `DELETE FROM ${this.tablePrefix}documents WHERE collection_name = ? AND (${conditions.join(' OR ')})`,
+          params
         );
-        deletedCount = result.changes;
+        deletedCount += result.changes;
+        deletedIds.push(...batch.map(row => row.id));
       }
     }
 
@@ -1222,10 +1232,27 @@ export class SqlVectorStore implements IVectorStore {
       [countResult?.count ?? 0, now, collectionName]
     );
 
-    const sidecar = await this.getOrCreateSidecar(collection);
-    if (sidecar?.isActive() && deletedIds.length > 0) {
-      await sidecar.removeBatch(deletedIds);
-    }
+    await this.onSidecarStep(collectionName, async (lifetime) => {
+      const sidecar = await this.getOrCreateSidecar(collection);
+      if (lifetime !== this.lifetime || !sidecar?.isActive() || !deletedIds.length) return;
+      if (!filter || ids?.length) {
+        await sidecar.removeBatch(deletedIds);
+        return;
+      }
+      // A conditional delete can leave a replacement in the collection.
+      for (let i = 0; i < deletedIds.length; i += batchSize) {
+        const batch = deletedIds.slice(i, i + batchSize);
+        const placeholders = batch.map(() => '?').join(',');
+        const remaining = await this.adapter.all<{ id: string }>(
+          `SELECT id FROM ${this.tablePrefix}documents WHERE collection_name = ? AND id IN (${placeholders})`,
+          [collectionName, ...batch]
+        );
+        if (lifetime !== this.lifetime) return;
+        const present = new Set(remaining.map(row => row.id));
+        const gone = batch.filter(id => !present.has(id));
+        if (gone.length) await sidecar.removeBatch(gone);
+      }
+    });
 
     return {
       deletedCount,
@@ -1505,7 +1532,7 @@ export class SqlVectorStore implements IVectorStore {
   /**
    * Translate a MetadataFilter into dialect-aware SQL WHERE clauses.
    * Pushes the easy scalar predicates into SQL so fewer rows are loaded into JS.
-   * Exact semantics are enforced by `matchesFilter()` after row hydration.
+   * Exact semantics are enforced by `matchesMetadataFilter()` after row hydration.
    *
    * @param filter   - The metadata filter to translate.
    * @param column   - The JSON column name (default: 'metadata_json').
@@ -1517,64 +1544,49 @@ export class SqlVectorStore implements IVectorStore {
   ): { clause: string; params: unknown[] } {
     const conditions: string[] = [];
     const params: unknown[] = [];
+    const postgres = this.features.dialect.name === 'postgres';
+    // JSONB prints exponent notation as a decimal, so text equality can lose a match.
+    const hasExponent = (value: unknown) => postgres && typeof value === 'number' && String(value).includes('e');
 
     for (const [field, condition] of Object.entries(filter)) {
+      // A filter key names a literal field. Dots in a JSON path would traverse nested objects.
+      if (!/^[A-Za-z0-9_-]+$/.test(field)) continue;
       const path = this.features.dialect.jsonExtract(column, `$.${field}`);
 
-      // Direct scalar match (implicit $eq)
+      // Let the exact check decide membership for any array.
       if (typeof condition !== 'object' || condition === null) {
-        conditions.push(`${path} = ?`);
+        if (condition === undefined || hasExponent(condition)) continue;
+        conditions.push(`(${path} = ? OR ${path} LIKE '[%')`);
         params.push(condition);
         continue;
       }
 
       const cond = condition as MetadataFieldCondition;
 
-      if (cond.$eq !== undefined) {
+      if (cond.$eq !== undefined && !hasExponent(cond.$eq)) {
         conditions.push(`${path} = ?`);
         params.push(cond.$eq);
       }
-      if (cond.$ne !== undefined) {
-        conditions.push(`${path} != ?`);
-        params.push(cond.$ne);
+      // Leave $ne and $nin to the exact check. Extraction can turn true into 1 or 2 into '2'.
+      for (const [op, sql] of [['$gt', '>'], ['$gte', '>='], ['$lt', '<'], ['$lte', '<=']] as const) {
+        const bound = cond[op];
+        if (bound === undefined || (postgres && typeof bound !== 'string')) continue;
+        // UTF-8 and UTF-16 can disagree on the order of text at and above U+D800.
+        if (typeof bound === 'string' && /[\uD800-\uFFFF]/.test(bound)) continue;
+        // A stored string compares with the bound as text, even when the bound is a number.
+        const textPath = postgres ? `(${path}) COLLATE "C"` : path;
+        conditions.push(typeof bound === 'number'
+          ? `(${path} ${sql} ? OR typeof(${path}) = 'text')`
+          : `${textPath} ${sql} ?`);
+        params.push(bound);
       }
-      if (cond.$gt !== undefined) {
-        conditions.push(`${path} > ?`);
-        params.push(cond.$gt);
-      }
-      if (cond.$gte !== undefined) {
-        conditions.push(`${path} >= ?`);
-        params.push(cond.$gte);
-      }
-      if (cond.$lt !== undefined) {
-        conditions.push(`${path} < ?`);
-        params.push(cond.$lt);
-      }
-      if (cond.$lte !== undefined) {
-        conditions.push(`${path} <= ?`);
-        params.push(cond.$lte);
-      }
-      if (cond.$in !== undefined && Array.isArray(cond.$in)) {
+      if (cond.$in !== undefined && !cond.$in.some(hasExponent)) {
         const placeholders = cond.$in.map(() => '?').join(', ');
-        conditions.push(`${path} IN (${placeholders})`);
+        conditions.push(placeholders ? `(${path} IN (${placeholders}) OR ${path} LIKE '[%')` : '1 = 0');
         params.push(...cond.$in);
-      }
-      if (cond.$nin !== undefined && Array.isArray(cond.$nin)) {
-        const placeholders = cond.$nin.map(() => '?').join(', ');
-        conditions.push(`${path} NOT IN (${placeholders})`);
-        params.push(...cond.$nin);
       }
       if (cond.$exists !== undefined) {
         conditions.push(cond.$exists ? `${path} IS NOT NULL` : `${path} IS NULL`);
-      }
-      if (cond.$contains !== undefined) {
-        // For string fields: LIKE %value%. For JSON arrays: json_each check.
-        conditions.push(`${path} LIKE ?`);
-        params.push(`%${cond.$contains}%`);
-      }
-      if (cond.$textSearch !== undefined) {
-        conditions.push(`${path} LIKE ?`);
-        params.push(`%${cond.$textSearch}%`);
       }
     }
 
@@ -1648,103 +1660,5 @@ export class SqlVectorStore implements IVectorStore {
       bytes[i] = binary.charCodeAt(i);
     }
     return bytes;
-  }
-
-  // Distance methods removed — now imported from rag/utils/vectorMath.ts
-
-  /**
-   * Checks if metadata matches a filter.
-   * @private
-   */
-  private matchesFilter(metadata: Record<string, MetadataValue> | undefined, filter: MetadataFilter): boolean {
-    if (!metadata) {
-      // Check if filter only has $exists: false conditions
-      for (const key in filter) {
-        const condition = filter[key];
-        if (typeof condition === 'object' && condition !== null && (condition as MetadataFieldCondition).$exists === false) {
-          continue;
-        }
-        return false;
-      }
-      return true;
-    }
-
-    for (const key in filter) {
-      const docValue = metadata[key];
-      const filterValue = filter[key];
-
-      if (typeof filterValue === 'object' && filterValue !== null) {
-        if (!this.evaluateCondition(docValue, filterValue as MetadataFieldCondition)) {
-          return false;
-        }
-      } else {
-        // Direct equality check
-        if (Array.isArray(docValue)) {
-          if (!docValue.includes(filterValue as MetadataScalarValue)) {
-            return false;
-          }
-        } else if (docValue !== filterValue) {
-          return false;
-        }
-      }
-    }
-
-    return true;
-  }
-
-  /**
-   * Evaluates a single filter condition.
-   * @private
-   */
-  private evaluateCondition(docValue: MetadataValue | undefined, condition: MetadataFieldCondition): boolean {
-    if (condition.$exists !== undefined) {
-      return condition.$exists === (docValue !== undefined);
-    }
-
-    if (docValue === undefined) return false;
-
-    if (condition.$eq !== undefined && docValue !== condition.$eq) return false;
-    if (condition.$ne !== undefined && docValue === condition.$ne) return false;
-
-    if (typeof docValue === 'number') {
-      if (typeof condition.$gt === 'number' && !(docValue > condition.$gt)) return false;
-      if (typeof condition.$gte === 'number' && !(docValue >= condition.$gte)) return false;
-      if (typeof condition.$lt === 'number' && !(docValue < condition.$lt)) return false;
-      if (typeof condition.$lte === 'number' && !(docValue <= condition.$lte)) return false;
-    } else if (typeof docValue === 'string') {
-      if (condition.$gt !== undefined && !(docValue > String(condition.$gt))) return false;
-      if (condition.$gte !== undefined && !(docValue >= String(condition.$gte))) return false;
-      if (condition.$lt !== undefined && !(docValue < String(condition.$lt))) return false;
-      if (condition.$lte !== undefined && !(docValue <= String(condition.$lte))) return false;
-    }
-
-    if (condition.$in !== undefined) {
-      if (Array.isArray(docValue)) {
-        if (!docValue.some(val => (condition.$in as MetadataScalarValue[]).includes(val))) return false;
-      } else {
-        if (!(condition.$in as MetadataScalarValue[]).includes(docValue as MetadataScalarValue)) return false;
-      }
-    }
-
-    if (condition.$nin !== undefined) {
-      if (Array.isArray(docValue)) {
-        if (docValue.some(val => (condition.$nin as MetadataScalarValue[]).includes(val))) return false;
-      } else {
-        if ((condition.$nin as MetadataScalarValue[]).includes(docValue as MetadataScalarValue)) return false;
-      }
-    }
-
-    if (Array.isArray(docValue)) {
-      if (condition.$contains !== undefined && !docValue.includes(condition.$contains as MetadataScalarValue)) return false;
-      if (condition.$all !== undefined && !condition.$all.every(item => docValue.includes(item))) return false;
-    } else if (typeof docValue === 'string' && condition.$contains !== undefined) {
-      if (!docValue.includes(String(condition.$contains))) return false;
-    }
-
-    if (condition.$textSearch !== undefined && typeof docValue === 'string') {
-      if (!docValue.toLowerCase().includes(condition.$textSearch.toLowerCase())) return false;
-    }
-
-    return true;
   }
 }

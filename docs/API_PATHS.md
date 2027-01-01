@@ -1,6 +1,6 @@
 # Two API paths: lightweight agents and the runtime
 
-AgentOS exposes two ways to run a model, and they do not share a runtime. The lightweight path is a set of functions over a provider call; the runtime path is a server-shaped process that owns a Generalized Mind Instance (GMI) per session. Between them, `agent({ runtime: 'gmi' })` keeps the lightweight `agent()` surface and serves each session with a GMI built in process. Options are named the same on all of them, and the capability contract says what each of its four surfaces (`agent`, `generation` for `generateText()` and `streamText()`, `runtime`, and `gmi` for `agent({ runtime: 'gmi' })` and `gmi()`) does with each one.
+AgentOS exposes two ways to run a model, and they do not share a runtime. The lightweight path is a set of functions over a provider call; the runtime path is a server-shaped process that owns a Generalized Mind Instance (GMI) per session. Between them, `agent({ runtime: 'gmi' })` keeps the lightweight `agent()` surface and serves each session with a GMI built in process. `agent()`, `gmi()` and the generation helpers share option names. The full runtime has its own settings in `AgentOSConfig`. The capability contract compares `agent`, `generation` (`generateText()` and `streamText()`), `runtime` and `gmi` (`agent({ runtime: 'gmi' })` and `gmi()`).
 
 ## The lightweight path
 
@@ -18,31 +18,35 @@ AgentOS exposes two ways to run a model, and they do not share a runtime. The li
 
 ## The capability contract
 
-[`capabilityContract.ts`](https://github.com/framerslab/agentos/blob/master/src/api/runtime/capabilityContract.ts) records, per option, what each surface does with it:
+[`capabilityContract.ts`](https://github.com/framerslab/agentos/blob/master/src/api/runtime/capabilityContract.ts) records how each surface handles each option. In the runtime column, “set elsewhere” means the host configures the capability under the names in the last column, and a dash there means no setting for it exists. “Runtime only” means that only the full runtime has the capability, and “refused” that construction throws.
 
-| Option | `agent` | `generation` | `runtime` | `gmi` |
-|---|---|---|---|---|
-| `tools` | enforced | enforced | enforced | enforced |
-| `memory` | partially enforced | runtime only | enforced | enforced |
-| `rag` | accepted but deferred | runtime only | enforced | partially enforced |
-| `discovery` | accepted but deferred | runtime only | enforced | accepted but deferred |
-| `guardrails` | accepted but deferred | partially enforced | enforced | partially enforced |
-| `security` | accepted but deferred | accepted but deferred | accepted but deferred | accepted but deferred |
-| `permissions` | accepted but deferred | accepted but deferred | accepted but deferred | accepted but deferred |
-| `hitl` | accepted but deferred | runtime only | enforced | accepted but deferred |
-| `emergent` | accepted but deferred | runtime only | enforced | accepted but deferred |
-| `voice` | partially enforced | runtime only | accepted but deferred | runtime only |
-| `channels` | accepted but deferred | runtime only | enforced | runtime only |
-| `output` | accepted but deferred | runtime only | enforced | accepted but deferred |
-| `provenance` | accepted but deferred | runtime only | enforced | accepted but deferred |
-| `observability` | partially enforced | partially enforced | enforced | partially enforced |
-| `controls` | partially enforced | runtime only | enforced | partially enforced |
-| `agencies` | accepted but deferred | runtime only | enforced | enforced |
+| Option | `agent` | `generation` | `runtime` | `gmi` | `AgentOSConfig` settings |
+|---|---|---|---|---|---|
+| `tools` | enforced | enforced | enforced | enforced | `tools` |
+| `memory` | partially enforced | runtime only | set elsewhere | enforced | `gmiManagerConfig`, `standaloneMemory`, `memoryTools` |
+| `rag` | accepted but deferred | runtime only | set elsewhere | partially enforced | `ragConfig`, `retrievalAugmentor` |
+| `discovery` | accepted but deferred | runtime only | set elsewhere | accepted but deferred | `turnPlanning` |
+| `guardrails` | accepted but deferred | partially enforced | set elsewhere | partially enforced | `guardrailService`, `requiredGuardrails`, `extensionManifest` |
+| `security` | accepted but deferred | accepted but deferred | accepted but deferred | accepted but deferred | — |
+| `permissions` | accepted but deferred | accepted but deferred | set elsewhere | accepted but deferred | `toolPermissionManagerConfig` |
+| `hitl` | accepted but deferred | runtime only | set elsewhere | accepted but deferred | `toolOrchestratorConfig`, `hitlManager` |
+| `emergent` | accepted but deferred | runtime only | enforced | accepted but deferred | `emergent` |
+| `voice` | partially enforced | accepted but deferred | accepted but deferred | refused | — |
+| `channels` | accepted but deferred | runtime only | set elsewhere | refused | `extensionManifest` loads the adapters; the host routes their messages through a [`ChannelRouter`](./features/CHANNELS.md) |
+| `output` | accepted but deferred | runtime only | set elsewhere | accepted but deferred | `structuredSchemas` with `options.structuredReply` on the request |
+| `provenance` | accepted but deferred | runtime only | set elsewhere | accepted but deferred | `extensionManifest` |
+| `observability` | partially enforced | partially enforced | enforced | partially enforced | `observability` |
+| `controls` | partially enforced | accepted but deferred | accepted but deferred | partially enforced | — |
+| `agencies` | accepted but deferred | runtime only | enforced | enforced | `agencies` |
 
-No surface acts on `security` or `permissions`: AgentOS ties no policy to a security tier and applies none of the permission fields ([`types.ts`](https://github.com/framerslab/agentos/blob/master/src/api/types.ts), `SecurityTier` and `PermissionsConfig`), so the contract marks both deferred on every surface. `agent()`, `gmi()` and `agency()` accept them; the options of `generateText()` and `streamText()` and the runtime's `AgentOSConfig` do not declare them. To gate tools, use `hitl.approvals.beforeTool` on `agency()` or an `onBeforeToolExecution` hook; the full runtime's tool permission checks are set through its own `toolPermissionManagerConfig`.
+`agent()` and `gmi()` read `controls.maxTotalTokens` and `controls.maxDurationMs` per model call and `controls.maxValidationRetries` for response validation. Their construction warning names any other controls you set. Use `budget: { maxCostUSD }` to cap spending on calls and `maxSteps` to limit steps. The full runtime has no `controls` setting.
+
+No surface acts on `security` or `permissions`: AgentOS ties no policy to a security tier and applies none of the permission fields ([`types.ts`](https://github.com/framerslab/agentos/blob/master/src/api/types.ts), `SecurityTier` and `PermissionsConfig`), so the contract marks neither as enforced anywhere. `agent()`, `gmi()` and `agency()` accept them; the options of `generateText()` and `streamText()` and the runtime's `AgentOSConfig` do not declare them. To gate tools, use `hitl.approvals.beforeTool` on `agency()` or an `onBeforeToolExecution` hook; the full runtime's tool permission checks are set through its own `toolPermissionManagerConfig`.
 
 `agent()` and `gmi()` each log one warning naming the options set that their surface accepts but defers. On the `gmi` surface, `rag` is partially enforced because it retrieves through `rag.retrievalAugmentor` alone, and `guardrails` because its ids resolve only against the guardrails the agent's `extensions` packs register: `rag` without an augmentor and `guardrails` without packs are named in that warning. `gmi()` throws an `AgentOptionUnsupportedError` at construction for `voice` and `channels` (and for `avatar`, which the contract does not list), unless the config sets only `enabled: false`; the error names the option, the runtime that refused it and the runtimes that apply it. `agent()` without `runtime: 'gmi'` throws the same error for `extensions`, which the contract does not list either: it has no extension manager. `agent()` without `runtime: 'gmi'` throws at construction when `agencies.launch` is set, since only a GMI runs `launch_agency`; when another `agencies` field is set, its warning says that it applies none of them. On the full runtime, `AgentOSConfig.agencies` with `launch: true` registers `launch_agency`, which requires the `agency:launch` capability, so only a persona granted it lists and calls it; without `launch` the runtime registers no such tool and checks the option's bounds at initialization. The default runtime reads a `memory.working` callback once per session send and prepends its text to the configured system text; other memory settings remain deferred and produce a warning. `agent()` applies voice only through a configured `voice.session` binding, which its `voiceSession()` method starts; other voice fields remain deferred and produce a warning, and the full runtime reads no voice field. `agent()` without `runtime: 'gmi'` and `agency()` warn when they receive a `cognitiveMechanisms` config, because they run no cognitive memory manager; with `runtime: 'gmi'` and memory on, the memory manager runs the mechanisms.
 
 ## Choosing
+
+`processRequest()` ends with the text of every step, adding a blank line between steps when the model left no whitespace there. `gmi()` and `agent()` return the text of the last step that produced any.
 
 Use the lightweight path for a call, a session with tools, or a roster of agents over one request. Use `agent({ runtime: 'gmi' })` when an agent's sessions need a persona, mood, sentiment-triggered metaprompts or cognitive memory in process; it also loads extension packs, runs their guardrails and a call's `guards` at every stage, and retrieves through an augmentor the host built ([Extensions, guardrails and retrieval](./GMI.md#extensions-guardrails-and-retrieval)), and it refuses `voice` and `channels` with a typed error. Use the runtime when the agent must sit behind channels, build its retrieval pipeline from configuration, forge tools, or serve personas loaded from definitions.

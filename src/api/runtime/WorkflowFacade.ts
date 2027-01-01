@@ -11,13 +11,14 @@
  * The class owns the `WorkflowEngine`, `WorkflowRuntime`, `IWorkflowStore`,
  * and `AgencyRegistry` instances. It receives its remaining dependencies
  * (extension manager, tool orchestrator, orchestrator for broadcasting,
- * streaming/GMI managers, logger) via constructor injection.
+ * GMI manager, logger) via constructor injection.
  *
  * AgentOS retains thin public delegates that forward to this facade, so the
  * external API surface remains unchanged.
  */
 
 import type { ILogger } from '../../core/logging/ILogger';
+import { listedErrorFields } from '../../core/logging/events';
 import type { IToolOrchestrator } from '../../core/tools/IToolOrchestrator';
 import type {
   ExtensionManager,
@@ -28,18 +29,15 @@ import type {
 import { EXTENSION_KIND_WORKFLOW } from '../extensions';
 import type { WorkflowDescriptor } from '../../extensions/types';
 import type { AgentOSOrchestrator } from './AgentOSOrchestrator';
+import type { AgentOSTenantRoutingConfig } from '../types/OrchestratorConfig';
+import { resolveOrganizationContext } from './organizationContext';
 import type { GMIManager } from '../../cognition/substrate/GMIManager';
-import type { StreamingManager } from '../../core/streaming/StreamingManager';
 
 import { WorkflowEngine } from '../../orchestration/workflows/WorkflowEngine';
-import type {
-  WorkflowEngineConfig,
-  WorkflowEngineEventListener,
-} from '../../orchestration/workflows/IWorkflowEngine';
+import type { WorkflowEngineConfig } from '../../orchestration/workflows/IWorkflowEngine';
 import type {
   WorkflowDefinition,
   WorkflowDescriptorPayload,
-  WorkflowEvent,
   WorkflowInstance,
   WorkflowProgressUpdate,
   WorkflowStatus,
@@ -50,7 +48,7 @@ import type {
   WorkflowTaskUpdate,
 } from '../../orchestration/workflows/storage/IWorkflowStore';
 import { InMemoryWorkflowStore } from '../../orchestration/workflows/storage/InMemoryWorkflowStore';
-import { WorkflowRuntime } from '../../orchestration/workflows/runtime/WorkflowRuntime';
+import { WorkflowRuntime, type WorkflowRuntimeDependencies } from '../../orchestration/workflows/runtime/WorkflowRuntime';
 import { AgencyRegistry } from '../../agents/agency/AgencyRegistry';
 
 import type { AgentOSInput } from '../types/AgentOSInput';
@@ -70,6 +68,10 @@ export interface WorkflowFacadeDependencies {
   workflowEngineConfig?: WorkflowEngineConfig;
   /** Optional caller-supplied workflow store; defaults to in-memory. */
   workflowStore?: IWorkflowStore;
+  /** The routing rules used for chat turns. */
+  tenantRouting?: AgentOSTenantRoutingConfig;
+  /** Supplies the guardrails active when each GMI step starts. */
+  stepGuardrails?: WorkflowRuntimeDependencies['stepGuardrails'];
 }
 
 /**
@@ -80,7 +82,6 @@ export interface WorkflowFacadeDependencies {
  */
 export interface WorkflowFacadeRuntimeDependencies {
   gmiManager: GMIManager;
-  streamingManager: StreamingManager;
   toolOrchestrator: IToolOrchestrator;
   /** The orchestrator used for broadcasting workflow progress updates. */
   orchestrator?: AgentOSOrchestrator;
@@ -98,7 +99,7 @@ export class WorkflowFacade {
   private workflowStore!: IWorkflowStore;
   private workflowRuntime?: WorkflowRuntime;
   private agencyRegistry?: AgencyRegistry;
-  private workflowEngineListener?: WorkflowEngineEventListener;
+  private stopProgress?: () => void;
   private workflowExtensionListener?: ExtensionEventListener;
 
   private runtimeDeps?: WorkflowFacadeRuntimeDependencies;
@@ -159,10 +160,7 @@ export class WorkflowFacade {
     };
     this.deps.extensionManager.on(this.workflowExtensionListener);
 
-    this.workflowEngineListener = async (event: WorkflowEvent) => {
-      await this.handleWorkflowEngineEvent(event);
-    };
-    this.workflowEngine.onEvent(this.workflowEngineListener);
+    this.stopProgress = this.workflowEngine.onProgress((id) => { void this.emitWorkflowUpdate(id); });
   }
 
   /**
@@ -199,8 +197,8 @@ export class WorkflowFacade {
       );
       return;
     }
-    const { gmiManager, streamingManager, toolOrchestrator } = this.runtimeDeps;
-    if (!gmiManager || !streamingManager || !toolOrchestrator) {
+    const { gmiManager, toolOrchestrator } = this.runtimeDeps;
+    if (!gmiManager || !toolOrchestrator) {
       this.deps.logger.warn(
         'Workflow runtime start skipped because core dependencies are not ready.',
       );
@@ -218,7 +216,10 @@ export class WorkflowFacade {
     this.workflowRuntime = new WorkflowRuntime({
       workflowEngine: this.workflowEngine,
       gmiManager,
-      streamingManager,
+      stepGuardrails: this.deps.stepGuardrails,
+      onAgencyUpdate: async (agency, userId) => {
+        await this.runtimeDeps?.orchestrator?.broadcastAgencyUpdate(agency, userId);
+      },
       toolOrchestrator,
       extensionManager: this.deps.extensionManager,
       agencyRegistry: this.agencyRegistry,
@@ -236,10 +237,8 @@ export class WorkflowFacade {
    * engine, agency registry.
    */
   public async shutdown(): Promise<void> {
-    if (this.workflowEngineListener && this.workflowEngine) {
-      this.workflowEngine.offEvent(this.workflowEngineListener);
-      this.workflowEngineListener = undefined;
-    }
+    this.stopProgress?.();
+    this.stopProgress = undefined;
     if (this.workflowExtensionListener && this.deps.extensionManager) {
       this.deps.extensionManager.off(this.workflowExtensionListener);
       this.workflowExtensionListener = undefined;
@@ -280,6 +279,7 @@ export class WorkflowFacade {
       workflowId?: string;
       conversationId?: string;
       createdByUserId?: string;
+      organizationId?: string;
       context?: Record<string, unknown>;
       roleAssignments?: Record<string, string>;
       metadata?: Record<string, unknown>;
@@ -295,8 +295,9 @@ export class WorkflowFacade {
         { definitionId },
       );
     }
+    const organizationId = resolveOrganizationContext(this.deps.tenantRouting, options.organizationId ?? input.organizationId);
     return this.workflowEngine.startWorkflow({
-      input,
+      input: { ...input, organizationId },
       definition,
       workflowId: options.workflowId,
       conversationId: options.conversationId,
@@ -433,21 +434,6 @@ export class WorkflowFacade {
   }
 
   /**
-   * Handle a workflow engine event by emitting a progress update.
-   */
-  private async handleWorkflowEngineEvent(event: WorkflowEvent): Promise<void> {
-    try {
-      await this.emitWorkflowUpdate(event.workflowId);
-    } catch (error) {
-      this.deps.logger.error('Failed to handle workflow engine event', {
-        workflowId: event.workflowId,
-        eventType: event.type,
-        error,
-      });
-    }
-  }
-
-  /**
    * Emit a workflow progress update via the orchestrator's broadcast channel.
    */
   private async emitWorkflowUpdate(workflowId: string): Promise<void> {
@@ -477,7 +463,7 @@ export class WorkflowFacade {
     } catch (error) {
       this.deps.logger.error('Failed to generate workflow progress update', {
         workflowId,
-        error,
+        ...listedErrorFields(error),
       });
     }
   }

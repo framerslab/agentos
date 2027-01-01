@@ -41,6 +41,7 @@ import { ToolOrchestratorConfig } from '../config/ToolOrchestratorConfig';
 import { ToolCallResult, UserContext } from '../../cognition/substrate/IGMI';
 import type { GMIToolCallRefusal } from '../../cognition/substrate/IGMI';
 import { GMIError, GMIErrorCode, createGMIErrorFromError } from '../utils/errors.js';
+import { untilAborted } from '../utils/untilAborted.js';
 import type {
   ActionSeverity,
   IHumanInteractionManager,
@@ -49,7 +50,7 @@ import type {
 import type { EmergentConfig, EmergentConfigOverrides, EmergentTool } from '../../cognition/emergent/types.js';
 import { DEFAULT_EMERGENT_CONFIG } from '../../cognition/emergent/types.js';
 import { resolveSelfImprovementConfig, type SelfImprovementConfig } from '../../cognition/emergent/SelfImprovementConfig.js';
-import { EmergentCapabilityEngine } from '../../cognition/emergent/EmergentCapabilityEngine.js';
+import { EmergentCapabilityEngine, type EmergentExecutableTool } from '../../cognition/emergent/EmergentCapabilityEngine.js';
 import { ComposableToolBuilder } from '../../cognition/emergent/ComposableToolBuilder.js';
 import { EmergentJudge } from '../../cognition/emergent/EmergentJudge.js';
 import { EmergentToolRegistry } from '../../cognition/emergent/EmergentToolRegistry.js';
@@ -71,7 +72,7 @@ import type {
   ForgeTrace,
   KnownForgeTraceStage,
 } from '../../cognition/emergent/ForgeTrace.js';
-import type { StepGate } from '../../cognition/emergent/StepGate.js';
+import { checkStepPermissions, type StepGate } from '../../cognition/emergent/StepGate.js';
 import type { SelfImprovementToolDeps } from '../../cognition/emergent/EmergentCapabilityEngine.js';
 
 /**
@@ -149,7 +150,7 @@ export class ToolOrchestrator implements IToolOrchestrator {
    */
   private static readonly DEFAULT_CONFIG: Required<ToolOrchestratorConfig> = {
     orchestratorId: '',
-    defaultToolCallTimeoutMs: 30000,
+    defaultToolCallTimeoutMs: 0,
     maxConcurrentToolCalls: 10,
     // tool arguments and outputs reach the console in development only; a host turns it on elsewhere by name
     logToolCalls: typeof process !== 'undefined' && process.env?.NODE_ENV === 'development',
@@ -563,6 +564,40 @@ export class ToolOrchestrator implements IToolOrchestrator {
     return this.toolExecutor.getTool(toolName);
   }
 
+  /** @inheritdoc */
+  public hasPersonaToolList(personaId: string): boolean {
+    return this.permissionManager.hasPersonaToolList?.(personaId) ?? false;
+  }
+
+  /** @inheritdoc */
+  public checkPersonaToolList(personaId: string, tool: Pick<ITool, 'id' | 'name'>): PermissionCheckResult {
+    return this.permissionManager.checkPersonaToolList?.(personaId, tool) ?? { isAllowed: true };
+  }
+
+  /** Check the exact registration the caller will use, including any nested steps. */
+  public async checkToolPermission(context: PermissionCheckContext): Promise<PermissionCheckResult> {
+    this.ensureInitialized();
+    const { tool } = context;
+    const result = await this.permissionManager.isExecutionAllowed(context);
+    if (!result.isAllowed) return result;
+    const steps = (tool as EmergentExecutableTool).stepTools;
+    return steps?.length ? this.checkStepPermissions(steps, context) : result;
+  }
+
+  /** A host can resolve a composition's steps in its own registry. */
+  private checkStepPermissions(
+    names: readonly string[],
+    caller: Omit<PermissionCheckContext, 'tool'>,
+  ): Promise<PermissionCheckResult> {
+    return checkStepPermissions({
+      resolve: (name) => this.toolExecutor.getTool(name),
+      permissionManager: this.permissionManager,
+      isDisabled: (tool) => Boolean(
+        this.config.globalDisabledTools?.includes(tool.name) || this.config.globalDisabledTools?.includes(tool.id)
+      ),
+    }, names, caller);
+  }
+
   /**
    * @inheritdoc
    */
@@ -574,6 +609,7 @@ export class ToolOrchestrator implements IToolOrchestrator {
     this.ensureInitialized();
     const availableToolsLLM: ToolDefinitionForLLM[] = [];
     const activeTools = this.toolExecutor.listAvailableTools();
+    const { personaId, personaCapabilities, userContext } = context ?? {};
 
     for (const toolSummary of activeTools) {
       const tool = await this.getTool(toolSummary.name);
@@ -593,20 +629,15 @@ export class ToolOrchestrator implements IToolOrchestrator {
         continue;
       }
 
-      if (context && context.personaId && context.userContext && context.personaCapabilities) {
-        const permissionContext: PermissionCheckContext = {
-          tool,
-          personaId: context.personaId,
-          personaCapabilities: context.personaCapabilities,
-          userContext: context.userContext,
-        };
+      if (personaId !== undefined) {
         try {
-          const permissionResult =
-            await this.permissionManager.isExecutionAllowed(permissionContext);
+          const permissionResult = personaId && personaCapabilities && userContext
+            ? await this.checkToolPermission({ tool, personaId, personaCapabilities, userContext })
+            : this.checkPersonaToolList(personaId, tool);
           if (!permissionResult.isAllowed) {
             if (this.config.logToolCalls) {
               console.log(
-                `ToolOrchestrator (ID: ${this.orchestratorId}): Tool '${tool.name}' filtered out for persona '${context.personaId}' due to permission policy. Reason: ${permissionResult.reason || 'N/A'}.`
+                `ToolOrchestrator (ID: ${this.orchestratorId}): Tool '${tool.name}' filtered out for persona '${personaId}' due to permission policy. Reason: ${permissionResult.reason || 'N/A'}.`
               );
             }
             continue;
@@ -620,9 +651,13 @@ export class ToolOrchestrator implements IToolOrchestrator {
         }
       }
 
+      // Discovery tools have shorter descriptions that do not recommend another tool.
+      const description = 'restrictedDescription' in tool && typeof tool.restrictedDescription === 'string' &&
+        personaId !== undefined && this.hasPersonaToolList(personaId)
+        ? tool.restrictedDescription : tool.description;
       availableToolsLLM.push({
         name: tool.name,
-        description: tool.description,
+        description,
         inputSchema: tool.inputSchema as JSONSchemaObject,
         outputSchema: tool.outputSchema as JSONSchemaObject | undefined,
       });
@@ -694,6 +729,12 @@ export class ToolOrchestrator implements IToolOrchestrator {
   private buildStepGate(): StepGate {
     return {
       resolve: (name) => this.toolExecutor.getTool(name),
+      checkPermissions: (names, context) => this.checkStepPermissions(names, {
+        personaId: context.personaId,
+        personaCapabilities: context.personaCapabilities ?? [],
+        gmiId: context.gmiId,
+        userContext: context.userContext,
+      }),
       run: async (step, args, context, signal) => {
         const request: ToolExecutionRequestDetails = {
           toolCallRequest: { id: `step-${uuidv4()}`, name: step.name, arguments: args },
@@ -905,7 +946,7 @@ export class ToolOrchestrator implements IToolOrchestrator {
     };
     let permissionResult: PermissionCheckResult;
     try {
-      permissionResult = await this.permissionManager.isExecutionAllowed(permissionContext);
+      permissionResult = await this.checkToolPermission(permissionContext);
     } catch (permError: any) {
       const errorMsg = `An unexpected error occurred during permission check for tool '${toolName}'.`;
       if (quietForge) {
@@ -961,7 +1002,7 @@ export class ToolOrchestrator implements IToolOrchestrator {
 
     // A call whose stop has already come (the next call of a turn that stopped, a step its composed call or workflow
     // reached after the stop) is refused here, after its checks and before its approval, so no one is asked about a
-    // call that cannot run; a stop that comes while the approval is pending refuses the call after it, below.
+    // call that cannot run; a stop that comes while the approval is pending ends the wait and refuses the call, below.
     if (signal?.aborted) {
       return ended(stopped(), 'orchestrator_refused');
     }
@@ -1065,7 +1106,8 @@ export class ToolOrchestrator implements IToolOrchestrator {
         }
 
         try {
-          const decision = await this.hitlManager.requestApproval(pending);
+          const asked = this.hitlManager.requestApproval(pending);
+          const decision = await (signal ? untilAborted(asked, signal) : asked);
           const approved = decision?.approved;
           if (typeof approved !== 'boolean') {
             throw new Error('the approval manager returned a malformed decision: approved must be a boolean');
@@ -1093,6 +1135,8 @@ export class ToolOrchestrator implements IToolOrchestrator {
             );
           }
         } catch (hitlError: any) {
+          // The turn stopped while the approval was pending. A yes that comes later runs nothing.
+          if (signal?.aborted) return ended(stopped(), 'orchestrator_refused');
           const errorMsg = `Approval request failed: ${hitlError?.message ?? String(hitlError)}`;
           console.warn(`${logPrefix} ${quietForge ? 'Approval request failed.' : errorMsg}`);
           return ended(
@@ -1148,7 +1192,13 @@ export class ToolOrchestrator implements IToolOrchestrator {
     let coreExecutorResult: ToolExecutionResult;
     try {
       // the executor's console lines follow this orchestrator's setting for this call (another orchestrator may share the executor)
-      const executorRequest: ToolExecutionRequestDetails = { ...requestDetails, logToolCalls: this.config.logToolCalls === true };
+      // The permission manager allowed this call above, capabilities included, so the executor does not ask again.
+      const executorRequest: ToolExecutionRequestDetails = {
+        ...requestDetails,
+        logToolCalls: this.config.logToolCalls === true,
+        timeoutMs: this.config.defaultToolCallTimeoutMs,
+        permissionChecked: true,
+      };
       // An own forge call runs in its record's scope, so forge_tool takes the record this call started with. The
       // executor is still entered synchronously: forgeCallScope.run calls its function at once.
       coreExecutorResult = await (forgeRecord
@@ -1209,6 +1259,7 @@ export class ToolOrchestrator implements IToolOrchestrator {
             message:
               coreExecutorResult.error ||
               `Tool '${toolName}' reported failure without a specific error message.`,
+            ...(coreExecutorResult.details?.code === GMIErrorCode.TIMEOUT ? { code: GMIErrorCode.TIMEOUT } : {}),
             details: coreExecutorResult.details,
           }
         : undefined,

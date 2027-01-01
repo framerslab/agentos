@@ -24,6 +24,7 @@ import { reply, script, type ProviderScript } from '../../src/api/__tests__/help
 import { globalLLMProviderHealth } from '../../src/core/safety/LLMProviderHealthRegistry.js';
 import { HARD_LIMITS_HEADING } from '../../src/cognition/substrate/personas/hardLimits.js';
 import { brainOf } from '../../src/cognition/memory/io/facade/handedBrain.js';
+import { Brain } from '../../src/cognition/memory/retrieval/store/Brain.js';
 import { leavesSubjectRows } from '../../src/cognition/memory/io/forgetUserMemory.js';
 import { CognitiveMemoryBridge } from '../../src/cognition/substrate/CognitiveMemoryBridge.js';
 import { GMIMood } from '../../src/cognition/substrate/IGMI.js';
@@ -601,6 +602,160 @@ describe('All 5 closed-loop consumers end-to-end', () => {
 });
 
 describe('GDPR erasure (forgetUser), sibling Brains, failure reporting, tombstone replay, retention sweep, exportUserMemory & MemoryPolicy', () => {
+  function learningAgent(store?: IRelationshipStore) {
+    const apiKey = nextKey();
+    const provider = script('openai', apiKey, { whole: true, replies: spareReplies() });
+    const embeddingKey = nextKey();
+    script('openai', embeddingKey);
+    vi.stubEnv('OPENAI_API_KEY', embeddingKey);
+    const file = tempFile('learning.sqlite');
+    const handle = gmi({
+      provider: 'openai', model: 'stub-model', apiKey, fallbackProviders: [],
+      learning: { agentKey: 'guide', namespace: 'class' },
+      memory: { store: { path: file }, embedding: { provider: 'openai' } },
+      relationship: store ? { profile: 'friendly', store } : 'friendly',
+    });
+    closables.push(handle);
+    return { handle, file, provider };
+  }
+
+  async function expectOnlyBob(file: string): Promise<void> {
+    const brain = await Brain.openSqlite(file, { brainId: 'guide' });
+    try {
+      for (const table of [brain.tables.agentos_relationships, brain.tables.agentos_relationship_events]) {
+        const rows = await brain.all<{ counterparty_id: string }>(
+          `SELECT DISTINCT counterparty_id FROM ${table} WHERE counterparty_kind = 'user'`,
+        );
+        expect(rows).toEqual([{ counterparty_id: 'bob' }]);
+      }
+    } finally {
+      await brain.close();
+    }
+  }
+
+  it.each(['evaluator', 'store'])('undoes a write held in the %s when a second handle forgets the user', async (where) => {
+    const store = new InMemoryRelationshipStore();
+    const { handle: eraser, file } = learningAgent(store);
+    const apiKey = nextKey();
+    script('openai', apiKey, { whole: true, replies: spareReplies() });
+    let entered!: () => void;
+    let resume!: () => void;
+    const started = new Promise<void>((resolve) => { entered = resolve; });
+    const released = new Promise<void>((resolve) => { resume = resolve; });
+    const writer = gmi({
+      provider: 'openai', model: 'stub-model', apiKey, fallbackProviders: [],
+      learning: { agentKey: 'guide', namespace: 'class' },
+      memory: { store: { path: file }, embedding: { provider: 'openai' } },
+      relationship: {
+        profile: 'friendly', store, writeMode: 'sync',
+        evaluator: async () => {
+          entered();
+          await released;
+          return { reasonCode: 'thanks', deltas: { trust: 5 } };
+        },
+      },
+    });
+    closables.push(writer);
+    if (where === 'store') {
+      const apply = store.applyTransition.bind(store);
+      vi.spyOn(store, 'applyTransition').mockImplementationOnce(async (input) => {
+        entered();
+        await released;
+        return apply(input);
+      });
+    }
+    const pending = where === 'store'
+      ? writer.recordRelationshipEvent!('alice', {
+          source: 'operator', reasonCode: 'late', deltas: { trust: 5 },
+        })
+      : writer.session('first', { userId: 'alice' }).send('Thank you so much!');
+    await started;
+    try {
+      const report = await eraser.learning!.forgetUser!('alice');
+      expect(report.stores).toContainEqual(expect.objectContaining({ store: 'relationship store', reached: true }));
+    } finally {
+      resume();
+    }
+    if (where === 'store') await expect(pending).rejects.toThrow(/suppressed/i);
+    else await pending;
+    await writer.close();
+    expect(await store.listHeldUserIds('guide')).toEqual([]);
+  });
+
+  it('clears the avatar scores before an erase and keeps them clear when it fails', async () => {
+    const store = new InMemoryRelationshipStore();
+    const { handle } = learningAgent(store);
+    await handle.recordRelationshipEvent!('alice', { source: 'operator', reasonCode: 'seed', deltas: { trust: 10 } });
+    expect(handle.getAvatarBindings('alice').trust).toBeGreaterThan(0);
+    let during: number | undefined;
+    vi.spyOn(store, 'eraseUser').mockImplementationOnce(async () => {
+      during = handle.getAvatarBindings('alice').trust;
+      throw new Error('erase unavailable');
+    });
+    const report = await handle.learning!.forgetUser!('alice');
+    expect(report.stores).toContainEqual({ store: 'relationship store', reached: false, reason: 'erase unavailable' });
+    expect(during).toBe(0);
+    expect(handle.getAvatarBindings('alice').trust).toBe(0);
+  });
+
+  it('erases scores and events after close and keeps them out of later sessions', async () => {
+    const { handle, file, provider } = learningAgent();
+    const warm = 'Thank you so much, you are wonderful and brilliant!';
+    for (const userId of ['alice', 'bob']) {
+      await handle.session(`first-${userId}`, { userId }).send(warm);
+    }
+    await handle.close();
+
+    const report = await handle.learning!.forgetUser!('alice');
+    const entry = report.stores.find((row) => row.store === 'relationship store')!;
+    expect(entry.reached && entry.deleted).toBeGreaterThan(0);
+    expect(await handle.getRelationship!('alice')).toBeNull();
+    expect((await handle.getRelationship!('bob'))!.axes.trust).toBeGreaterThan(50);
+    await handle.close();
+    await expectOnlyBob(file);
+
+    const before = provider.seen.length;
+    await handle.session('again', { userId: 'alice' }).send(warm);
+    await handle.close();
+    expect(provider.seen.length).toBeGreaterThan(before);
+    expect(systemTextOfCall(provider.seen[before]!)).not.toContain('Relationship Context');
+    await expectOnlyBob(file);
+    await expect(handle.recordRelationshipEvent!('alice', {
+      source: 'operator', reasonCode: 'late_event', deltas: { trust: 5 },
+    })).rejects.toThrow(/suppressed/i);
+  });
+
+  it('reports a failed relationship erase and retries it on the next deletion', async () => {
+    const store = new InMemoryRelationshipStore();
+    const { handle } = learningAgent(store);
+    await handle.recordRelationshipEvent!('alice', {
+      source: 'operator', reasonCode: 'seed', deltas: { trust: 10 },
+    });
+    const erase = vi.spyOn(store, 'eraseUser').mockRejectedValueOnce(new Error('erase unavailable'));
+    const failed = await handle.learning!.forgetUser!('alice');
+    expect(failed.stores).toContainEqual({ store: 'relationship store', reached: false, reason: 'erase unavailable' });
+    expect(await handle.getRelationship!('alice')).toBeNull();
+    const retried = await handle.learning!.forgetUser!('alice');
+    expect(retried.stores).toContainEqual({ store: 'relationship store', reached: true, deleted: 2 });
+    expect(erase).toHaveBeenCalledTimes(2);
+  });
+
+  it('reports the relationship store exactly once with or without a soul', async () => {
+    const { handle } = learningAgent();
+    const apiKey = nextKey();
+    script('openai', apiKey, { whole: true, replies: spareReplies() });
+    const souled = await souledAgent({
+      provider: 'openai', model: 'stub-model', apiKey, fallbackProviders: [],
+      soul: makeSoulDir(), retention: { traces: 'until-deletion' }, tombstoneKey: nextKey(),
+      runtime: 'gmi', learning: true, relationship: 'friendly',
+    });
+    closables.push(souled);
+    for (const current of [souled, handle]) {
+      const report = await current.learning!.forgetUser!('alice');
+      expect(report.stores.filter((row) => row.store === 'relationship store')).toHaveLength(1);
+    }
+  });
+
   it('erases user rows across primary + sibling Brains while keeping peer-agent rows, handles external store failure, replays on backup restore, and sweeps orphaned events', async () => {
     const apiKey = nextKey();
     script('openai', apiKey, { whole: true, replies: spareReplies(30) });

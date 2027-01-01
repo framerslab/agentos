@@ -209,7 +209,7 @@ export function getEnvironmentConfig(): EnvironmentConfig {
     ENABLE_PERSISTENCE: process.env.ENABLE_PERSISTENCE || 'true',
     ENABLE_UTILITY_AI: process.env.ENABLE_UTILITY_AI || 'false',
     MAX_CONCURRENT_STREAMS: process.env.MAX_CONCURRENT_STREAMS || '1000',
-    MAX_TOOL_CALL_ITERATIONS: process.env.MAX_TOOL_CALL_ITERATIONS || '5',
+    MAX_TOOL_CALL_ITERATIONS: process.env.MAX_TOOL_CALL_ITERATIONS,
   };
 
   // Whether the host set Ollama's URL is read with the rest of the snapshot, before the default fills it in.
@@ -604,13 +604,11 @@ export async function createAgentOSConfig(
     const gmiManagerConfig: GMIManagerConfig = {
       personaLoaderConfig: createPersonaLoaderConfig(env),
       defaultGMIInactivityCleanupMinutes: 60,
-      defaultWorkingMemoryType: 'in_memory',
       defaultGMIBaseConfigDefaults,
     };
 
     const orchestratorConfig: AgentOSOrchestratorConfig = {
-      maxToolCallIterations: parseInt(env.MAX_TOOL_CALL_ITERATIONS || '5'),
-      defaultAgentTurnTimeoutMs: 120000,
+      ...(env.MAX_TOOL_CALL_ITERATIONS ? { maxToolCallIterations: Number(env.MAX_TOOL_CALL_ITERATIONS) } : {}),
       enableConversationalPersistence: env.ENABLE_PERSISTENCE === 'true',
     };
 
@@ -646,13 +644,10 @@ export async function createAgentOSConfig(
 
     const toolOrchestratorConfig: ToolOrchestratorConfig = {
       orchestratorId: 'default-tool-orchestrator',
-      defaultToolCallTimeoutMs: 30000,
-      maxConcurrentToolCalls: 10,
       logToolCalls: env.NODE_ENV === 'development',
       globalDisabledTools: [],
       toolRegistrySettings: {
         allowDynamicRegistration: true,
-        persistRegistry: false,
       },
     };
 
@@ -695,13 +690,11 @@ export async function createAgentOSConfig(
         messagesToKeepVerbatimHead: 2,
       },
       maxActiveConversationsInMemory: 1000,
-      inactivityTimeoutMs: 3600000,
       persistenceEnabled: env.ENABLE_PERSISTENCE === 'true',
     };
 
     const streamingManagerConfig: StreamingManagerConfig = {
       maxConcurrentStreams: parseInt(env.MAX_CONCURRENT_STREAMS || '1000'),
-      defaultStreamInactivityTimeoutMs: 300000, // 5 minutes
       maxClientsPerStream: 10,
       onClientSendErrorBehavior: 'log_and_continue',
     };

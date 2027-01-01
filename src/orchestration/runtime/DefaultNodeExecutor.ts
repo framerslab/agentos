@@ -55,6 +55,7 @@ import {
   type NodeExecutionResult,
   type NodeExecutorDeps,
 } from './NodeExecutor.js';
+import { renderGraphPrompt, renderGraphText, renderValue } from './graphText.js';
 import type { AdaptableToolInput } from '../../api/runtime/toolAdapter.js';
 import type { ITool, ToolExecutionContext } from '../../core/tools/ITool.js';
 import type { ToolExecutor } from '../../core/tools/ToolExecutor.js';
@@ -65,7 +66,9 @@ import {
   type IGuardrailService,
 } from '../../safety/guardrails/IGuardrailService.js';
 import { AgentOSResponseChunkType, type AgentOSFinalResponseChunk } from '../../api/types/AgentOSResponse.js';
-import type { ILogger } from '../../core/logging/ILogger.js';
+import { warn } from './warn.js';
+
+export { renderGraphPrompt };
 
 // ---------------------------------------------------------------------------
 // Options
@@ -188,75 +191,6 @@ export function pickDefaultNodeExecutorOptions(
   if (source.apiKey !== undefined) picked.apiKey = source.apiKey;
   if (source.baseUrl !== undefined) picked.baseUrl = source.baseUrl;
   return picked;
-}
-
-// ---------------------------------------------------------------------------
-// The text a gmi node receives and a guardrail node judges
-// ---------------------------------------------------------------------------
-
-/** Longest rendering of one state section; a longer one is cut and marked. */
-const SECTION_CAP = 16_000;
-
-function renderValue(value: unknown, cap: number = SECTION_CAP): string {
-  let text: string;
-  if (typeof value === 'string') {
-    text = value;
-  } else {
-    try {
-      text = JSON.stringify(value, null, 2) ?? String(value);
-    } catch {
-      text = String(value);
-    }
-  }
-  return text.length > cap ? `${text.slice(0, cap)}\n[truncated]` : text;
-}
-
-/** A state partition without its runtime keys (`_`-prefixed), or undefined when nothing is left. */
-function visiblePartition(partition: unknown): Record<string, unknown> | undefined {
-  if (!partition || typeof partition !== 'object' || Array.isArray(partition)) return undefined;
-  const entries = Object.entries(partition as Record<string, unknown>).filter(([key]) => !key.startsWith('_'));
-  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
-}
-
-/**
- * The user message a default `gmi` node sends: the run's input (a string as it
- * is, anything else as JSON), then its results so far (`artifacts`) and its
- * notes (`scratch`) as JSON when they hold anything. Keys starting with `_` are
- * left out, and each section is cut at 16,000 characters. A default `guardrail`
- * node judges the same text uncut.
- */
-export function renderGraphPrompt(state: Partial<GraphState>): string {
-  return renderGraphText(state, SECTION_CAP);
-}
-
-/** {@link renderGraphPrompt} with each section cut at `cap` characters (`Infinity`: uncut, as a guard judges it). */
-function renderGraphText(state: Partial<GraphState>, cap: number): string {
-  const sections: string[] = [];
-  const input = state.input;
-  if (typeof input === 'string') {
-    if (input.trim()) sections.push(renderValue(input, cap));
-  } else if (input !== undefined && input !== null) {
-    sections.push(`Input:\n${renderValue(input, cap)}`);
-  }
-  const results = visiblePartition(state.artifacts);
-  if (results) sections.push(`Results so far:\n${renderValue(results, cap)}`);
-  const notes = visiblePartition(state.scratch);
-  if (notes) sections.push(`Notes so far:\n${renderValue(notes, cap)}`);
-  return sections.length > 0 ? sections.join('\n\n') : 'Begin.';
-}
-
-// ---------------------------------------------------------------------------
-// Logging
-// ---------------------------------------------------------------------------
-
-let loggerPromise: Promise<ILogger> | undefined;
-
-/** Writes one warning through the library's logger. Lines carry ids and counts, never run content. */
-function warn(message: string, meta: Record<string, unknown>): void {
-  loggerPromise ??= import('../../core/logging/loggerFactory.js').then(({ createLogger }) =>
-    createLogger('DefaultNodeExecutor'),
-  );
-  void loggerPromise.then((logger) => logger.warn(message, meta)).catch(() => undefined);
 }
 
 // ---------------------------------------------------------------------------
@@ -392,6 +326,8 @@ interface GmiCallTarget {
   model?: string;
   apiKey?: string;
   baseUrl?: string;
+  /** The call takes no key and no base URL from a default that names no provider. */
+  __strictCredentials?: true;
 }
 
 /** A non-empty string, else undefined: a planner's node assignment is not type-checked when it is read. */
@@ -429,32 +365,48 @@ async function resolvedProvider(target: { provider?: string; model?: string }): 
 
 /**
  * The provider, model and credentials a default `gmi` node calls. The node's own `llm`
- * assignment wins. `apiKey`, `baseUrl` and `model` belong to the executor's provider
- * ({@link executorProvider}): they go with an assigned call only when it reaches that
- * same provider, as `generateText()` resolves it (the assignment's `providerId`, else
- * the executor's `provider`, with the assignment's model and its `provider:` prefix).
- * A call that reaches another provider, or one that resolves to none, leaves them
- * behind, so that provider is called with its own key and base URL (the
- * `setDefaultProvider()` default naming it, else its environment variables) and the
- * assignment's model, else its default model.
+ * assignment wins. A model assigned without a provider stays on the executor's own
+ * ({@link executorProvider}), unless its `provider:` prefix names another; under Ollama a
+ * colon id is a tag, so no prefix leads away from it. `apiKey`, `baseUrl` and `model`
+ * belong to the executor's provider: they go with an assigned call only when it reaches
+ * that same provider, as `generateText()` resolves it. A call that reaches another
+ * provider, or one that resolves to none, leaves them behind, so that provider is called
+ * with its own key and base URL (the `setDefaultProvider()` default naming it, else its
+ * environment variables) and the assignment's model, else its default model. A default
+ * that holds a key and names no provider is the executor's too, and never follows a call
+ * to another one.
  */
 async function gmiCallTarget(options: DefaultNodeExecutorOptions, node: GraphNode | undefined): Promise<GmiCallTarget> {
-  const assignedProvider = nonEmpty(node?.llm?.providerId);
-  const assignedModel = nonEmpty(node?.llm?.model);
-  const assigned = assignedProvider !== undefined || assignedModel !== undefined;
-  const provider = assignedProvider ?? options.provider;
-  let ownProvider = true;
-  if (assigned) {
-    const own = await executorProvider(options);
-    const reached = assignedModel !== undefined ? await resolvedProvider({ provider, model: assignedModel }) : provider;
-    ownProvider = own !== undefined && reached === own;
+  let provider = nonEmpty(node?.llm?.providerId);
+  let model = nonEmpty(node?.llm?.model);
+  const { apiKey, baseUrl } = options;
+  const credentials = { ...(apiKey !== undefined ? { apiKey } : {}), ...(baseUrl !== undefined ? { baseUrl } : {}) };
+  if (provider === undefined && model === undefined) {
+    return {
+      ...(options.provider !== undefined ? { provider: options.provider } : {}),
+      ...(options.model !== undefined ? { model: options.model } : {}),
+      ...credentials,
+    };
   }
-  const model = assignedModel ?? (ownProvider ? options.model : undefined);
+  const own = await executorProvider(options);
+  if (provider === undefined && model !== undefined) {
+    const { knownProviderPrefixOf } = await import('../../api/model.js');
+    provider = own === 'ollama' ? own : knownProviderPrefixOf(model) ?? own;
+  }
+  // The resolver keeps every colon of a model id once the provider is Ollama, the prefix's too.
+  if (provider === 'ollama') model = model?.replace(/^ollama:/, '');
+  const reached = model !== undefined ? await resolvedProvider({ provider, model }) : provider;
+  if (own !== undefined && reached === own) {
+    model ??= options.model;
+    return { ...(provider !== undefined ? { provider } : {}), ...(model !== undefined ? { model } : {}), ...credentials };
+  }
+  const { getDefaultProvider } = await import('../../api/runtime/global-default.js');
+  const shared = getDefaultProvider();
+  const unnamed = shared !== undefined && !shared.provider && (shared.apiKey !== undefined || shared.baseUrl !== undefined);
   return {
     ...(provider !== undefined ? { provider } : {}),
     ...(model !== undefined ? { model } : {}),
-    ...(ownProvider && options.apiKey !== undefined ? { apiKey: options.apiKey } : {}),
-    ...(ownProvider && options.baseUrl !== undefined ? { baseUrl: options.baseUrl } : {}),
+    ...(unnamed ? { __strictCredentials: true } : {}),
   };
 }
 
@@ -472,9 +424,11 @@ function createGmiExecutor(
       ]);
       // generateText() reads a setDefaultProvider() default only when it names a provider.
       if (!getDefaultProvider()?.provider && !autoDetectProvider('text')) {
-        warn('A gmi node ran without a model: no provider is configured. Set a provider key or pass `provider` or `model`.', {
-          event: 'graph.gmi.no_provider',
-        });
+        warn(
+          'DefaultNodeExecutor',
+          { event: 'graph.gmi.no_provider' },
+          'A gmi node ran without a model: no provider is configured. Set a provider key or pass `provider` or `model`.',
+        );
         return { success: true, output: 'gmi-placeholder' };
       }
     }
@@ -579,7 +533,7 @@ function createGuardrailEngine(guardrails: GraphGuardrails): NonNullable<NodeExe
       // A guardrail node passes its state. The human node's post-approval check passes none and
       // names its own ids (`pii-redaction`, `code-safety`): it runs those that are registered.
       const fromGuardrailNode = state !== undefined;
-      const text = fromGuardrailNode ? renderGraphText(state, Infinity) : renderValue(content, Infinity);
+      const text = fromGuardrailNode ? renderGraphText(state, Infinity) || 'Begin.' : renderValue(content, Infinity);
       const results: GraphGuardrailResult[] = [];
       let passed = true;
       for (const guardrailId of guardrailIds) {

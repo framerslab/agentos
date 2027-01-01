@@ -7,6 +7,7 @@ import {
   PermissionCheckResult,
 } from '../../../src/core/tools/permissions/IToolPermissionManager';
 import { ToolExecutor, ToolExecutionRequestDetails } from '../../../src/core/tools/ToolExecutor';
+import { ToolPermissionManager } from '../../../src/core/tools/permissions/ToolPermissionManager';
 import { GMIError, GMIErrorCode } from '@framers/agentos/core/utils/errors';
 import { UserContext } from '../../../src/cognition/substrate/IGMI.js';
 
@@ -89,6 +90,89 @@ const makeRequest = (
   personaId: 'persona-1',
   personaCapabilities: ['can_echo'],
   userContext,
+});
+
+describe('a tool that names a capability the persona lacks', () => {
+  /** The real permission manager, executor and orchestrator, with one tool that needs `capability:web_search`. */
+  async function searchSetup(strictCapabilityChecking: boolean | undefined) {
+    const permissions = new ToolPermissionManager();
+    await permissions.initialize({ strictCapabilityChecking, logToolCalls: false, toolToSubscriptionFeatures: {} });
+    const search = buildEchoTool({ id: 'search-tool', name: 'search', requiredCapabilities: ['capability:web_search'] });
+    const orch = new ToolOrchestrator();
+    await orch.initialize({ logToolCalls: false }, permissions, new ToolExecutor(), [search]);
+    const persona = { personaId: 'persona-1', personaCapabilities: ['can_echo'], userContext };
+    return { orch, search, persona };
+  }
+
+  it('is offered and runs when strictCapabilityChecking is off', async () => {
+    const { orch, search, persona } = await searchSetup(false);
+    expect((await orch.listAvailableTools(persona)).map((tool) => tool.name)).toContain('search');
+    const result = await orch.processToolCall(makeRequest('search', { text: 'weather' }));
+    expect(result).toMatchObject({ isError: false, output: { echoed: 'weather' } });
+    expect(search.execute).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([true, undefined])('is neither offered nor run with strictCapabilityChecking %s, and a caller cannot claim the check was made', async (setting) => {
+    const { orch, search, persona } = await searchSetup(setting);
+    expect((await orch.listAvailableTools(persona)).map((tool) => tool.name)).not.toContain('search');
+    const result = await orch.processToolCall({ ...makeRequest('search', { text: 'weather' }), permissionChecked: true });
+    expect(result.isError).toBe(true);
+    expect(search.execute).not.toHaveBeenCalled();
+  });
+});
+
+it('allows a 31-second call with no configured timeout', async () => {
+  const executor = new ToolExecutor();
+  const execute = vi.spyOn(executor, 'executeTool');
+  const orchestrator = new ToolOrchestrator();
+  await orchestrator.initialize(undefined, createPermissionManager(), executor, [
+    buildEchoTool({
+      execute: async () => {
+        await new Promise<void>(resolve => setTimeout(resolve, 31_000));
+        return { success: true, output: { echoed: 'hello' } };
+      },
+    }),
+  ]);
+  vi.useFakeTimers();
+  try {
+    const result = orchestrator.processToolCall(makeRequest());
+    await vi.advanceTimersByTimeAsync(31_000);
+    expect(await result).toMatchObject({ isError: false, output: { echoed: 'hello' } });
+    expect(execute).toHaveBeenCalledWith(expect.objectContaining({ timeoutMs: 0 }));
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('stops waiting for an approval when the turn stops, and a later yes runs nothing', async () => {
+  let approve!: (decision: { approved: boolean }) => void;
+  const hitlManager = {
+    requestApproval: vi.fn(() => new Promise((resolve) => { approve = resolve; })),
+  } as unknown as HumanInteractionManager;
+  const tool = buildEchoTool({ hasSideEffects: true });
+  const orchestrator = new ToolOrchestrator();
+  await orchestrator.initialize({ hitl: { enabled: true } }, createPermissionManager(), new ToolExecutor(), [tool], hitlManager);
+  const turn = new AbortController();
+  const result = orchestrator.processToolCall({ ...makeRequest(), signal: turn.signal });
+  await vi.waitFor(() => expect(hitlManager.requestApproval).toHaveBeenCalledTimes(1));
+  turn.abort();
+  expect(await result).toMatchObject({ isError: true, errorDetails: { code: 'STEP_ABORTED' } });
+  approve({ approved: true });
+  await Promise.resolve();
+  expect(tool.execute).not.toHaveBeenCalled();
+});
+
+it('lets a call run under a limit longer than a timer can hold', async () => {
+  const orchestrator = new ToolOrchestrator();
+  await orchestrator.initialize({ defaultToolCallTimeoutMs: 3_000_000_000 }, createPermissionManager(), new ToolExecutor(), [
+    buildEchoTool({
+      execute: async () => {
+        await new Promise<void>(resolve => setTimeout(resolve, 20));
+        return { success: true, output: { echoed: 'hello' } };
+      },
+    }),
+  ]);
+  expect(await orchestrator.processToolCall(makeRequest())).toMatchObject({ isError: false, output: { echoed: 'hello' } });
 });
 
 describe('ToolOrchestrator', () => {

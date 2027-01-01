@@ -24,9 +24,9 @@
  */
 import { addModelUsage, generateText, hasBillableUsage, sumTokenUsage, usageOfError, type TokenUsage } from '../../../api/generateText.js';
 import { resolveModelOption } from '../../../api/model.js';
-import { estimateMaxCallCostUSD } from '../../../api/runtime/modelPricing.js';
 import { tokensOfChars } from '../../../api/runtime/spendBudget.js';
 import { isOpenAIReasoningModel } from '../../../core/llm/providers/implementations/openaiModelFamilies.js';
+import { maxCallMicro } from '../../../safety/runtime/SpendReservations.js';
 import { TranslationProviderError } from './interfaces.js';
 import { logTranslationFailed, statusOf } from './log.js';
 
@@ -243,7 +243,7 @@ export class TranscriptTranslator {
 
   /**
    * The most one `translateLine` with these options can cost, in micro-dollars, times the attempts: the request as
-   * `generateText` sends it, bounded by `estimateMaxCallCostUSD`, which counts a prompt at up to a token a byte, where
+   * `generateText` sends it, bounded by `maxCallMicro`, which counts a prompt at up to a token a byte, where
    * `estimateCallCostUSD`'s four characters a token undercounts CJK text, emoji and base64, and the output cap the call
    * sends, a reasoning model's room for its reasoning included. The model is read as the call reads it:
    * `openai:gpt-6-luna` is priced as the `gpt-6-luna` it sends.
@@ -259,14 +259,13 @@ export class TranscriptTranslator {
     timeoutOf(options);
     const { modelId } = resolveModelOption(options, 'text');
     const maxOutputTokens = capOf(line, options, modelId);
-    const usd = estimateMaxCallCostUSD(options.provider, modelId, {
+    const micro = maxCallMicro(options.provider, modelId, {
       system: systemFor(target, sourceOf(line)),
       messages: [{ role: 'user', content: promptFor(line, maxContextLines) }],
       maxOutputTokens,
     });
-    if (usd === undefined) throw new Error(`TranscriptTranslator: no bound for ${options.provider} ${options.model}`);
-    // Up to the micro-dollar from the dollars themselves: a bound never rounds an attempt's fraction away.
-    return Math.ceil(usd * 1_000_000) * attempts;
+    if (micro === undefined) throw new Error(`TranscriptTranslator: no bound for ${options.provider} ${options.model}`);
+    return micro * attempts;
   }
 
   /**

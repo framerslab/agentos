@@ -5,7 +5,7 @@
  */
 
 import { uuidv4 } from '../../core/utils/uuid';
-import { IGMI, GMIBaseConfig, ReasoningEntryType } from './IGMI';
+import { IGMI, GMIBaseConfig, GMIPrimeState, ReasoningEntryType } from './IGMI';
 import { GMI } from './GMI';
 import { IPersonaDefinition } from './personas/IPersonaDefinition';
 import { 
@@ -38,8 +38,9 @@ import type { PersonaEvolutionRule } from '../../orchestration/workflows/Workflo
 import type { ICognitiveMemoryManager } from '../memory/CognitiveMemoryManager.js';
 import { feedbackTraceMessage, normalizeUserFeedback } from './userFeedback';
 import { settlesWithin, shutdownTimeoutOrDefault } from './shutdownBound';
+import { stepLimitOrUnset } from './stepLimit';
 import { normalizeHexacoTraits } from './personas/hexaco';
-import { normalizePersonaDefinition } from './personas/personaNormalization';
+import { copyPersonaToolIds, normalizePersonaDefinition } from './personas/personaNormalization';
 import { traitOverlayPatch } from './personas/personalityPrompt';
 import { deferLearnerSession } from '../learning/LearnerSession.js';
 import { releaseLearningMemory } from '../learning/LearningLayer.js';
@@ -99,12 +100,21 @@ export class GMIManagerError extends GMIError {
   }
 }
 
+/** How long the idle cleanup passes over a running turn. A tool that never answers would keep its session for good. */
+const RUNNING_TURN_KEPT_MS = 24 * 3_600_000;
+
 /**
  * Configuration options for the GMIManager.
  */
 export interface GMIManagerConfig {
   personaLoaderConfig: PersonaLoaderConfig;
   defaultGMIInactivityCleanupMinutes?: number;
+  /**
+   * Maximum model steps per session turn. In `AgentOS`, `orchestratorConfig.maxToolCallIterations` comes before it. A
+   * value that is not a whole number of 1 or more counts as unset, which is five.
+   */
+  maxToolLoopIterations?: number;
+  /** @deprecated it has no effect. */
   defaultWorkingMemoryType?: 'in_memory' | string;
   defaultGMIBaseConfigDefaults?: Partial<Pick<GMIBaseConfig, 'defaultLlmProviderId' | 'defaultLlmModelId' | 'customSettings' | 'defaultReasoningTraceMaxEntries' | 'defaultReasoningTraceMaxMessageLength'>>;
   /** Strict validation enforcement configuration (optional, defaults to permissive). */
@@ -198,13 +208,16 @@ export interface AgencySeatSpec {
  * Manages the lifecycle of Generalized Mind Instances (GMIs).
  */
 export class GMIManager {
-  private config!: Required<Omit<GMIManagerConfig, 'defaultGMIBaseConfigDefaults' | 'personaValidationStrict' | 'cognitiveMemoryFactory' | 'learningLayer' | 'agencySeatPromptEngineConfig'>> &
-    Pick<GMIManagerConfig, 'defaultGMIBaseConfigDefaults' | 'personaValidationStrict' | 'cognitiveMemoryFactory' | 'learningLayer' | 'agencySeatPromptEngineConfig'>;
+  private config!: Required<Omit<GMIManagerConfig, 'defaultGMIBaseConfigDefaults' | 'personaValidationStrict' | 'cognitiveMemoryFactory' | 'learningLayer' | 'agencySeatPromptEngineConfig' | 'maxToolLoopIterations'>> &
+    Pick<GMIManagerConfig, 'defaultGMIBaseConfigDefaults' | 'personaValidationStrict' | 'cognitiveMemoryFactory' | 'learningLayer' | 'agencySeatPromptEngineConfig' | 'maxToolLoopIterations'>;
   private personaLoader: IPersonaLoader;
   private allPersonaDefinitions: Map<string, IPersonaDefinition>;
+  private readonly loadedToolIds = new Map<string, readonly string[] | undefined>();
   private allPersonaRecords: Map<string, LoadedPersonaRecord>;
   public activeGMIs: Map<string, IGMI>;
   public gmiSessionMap: Map<string, string>;
+  /** Time of the last acquisition for each session. Seats are released by their owner. */
+  private readonly lastAcquiredAt = new Map<string, number>();
   private readonly personaOverlayManager: PersonaOverlayManager;
   private readonly agencySeatOverlays: Map<string, PersonaStateOverlay>;
 
@@ -253,6 +266,7 @@ export class GMIManager {
     toolOrchestrator: IToolOrchestrator,
     retrievalAugmentor?: IRetrievalAugmentor,
     personaLoader?: IPersonaLoader,
+    private readonly externalToolNames: readonly string[] = [],
   ) {
     this.managerId = `gmi-manager-${uuidv4()}`;
     if (!config || !config.personaLoaderConfig) {
@@ -262,6 +276,7 @@ export class GMIManager {
     this.config = {
       personaLoaderConfig: config.personaLoaderConfig,
       defaultGMIInactivityCleanupMinutes: config.defaultGMIInactivityCleanupMinutes ?? 60,
+      maxToolLoopIterations: stepLimitOrUnset(config.maxToolLoopIterations),
       defaultWorkingMemoryType: config.defaultWorkingMemoryType ?? 'in_memory',
       defaultGMIBaseConfigDefaults: config.defaultGMIBaseConfigDefaults,
       personaValidationStrict: config.personaValidationStrict,
@@ -402,9 +417,9 @@ export class GMIManager {
   public async initialize(): Promise<void> {
     if (this.isInitialized) {
       console.warn(`GMIManager (ID: ${this.managerId}) already initialized. Re-initializing persona definitions.`);
-      this.allPersonaDefinitions.clear();
     }
     try {
+      // Keep the current permissions until loadAllPersonaDefinitions replaces the definitions.
       await this.personaLoader.initialize(this.config.personaLoaderConfig);
       await this.loadAllPersonaDefinitions();
     } catch (error: any) {
@@ -425,20 +440,23 @@ export class GMIManager {
     try {
       const loadedDefs = await this.personaLoader.loadAllPersonaDefinitions();
       this.allPersonaDefinitions.clear();
+      // A missing or unreadable persona can still be in a turn, so keep its last list.
       loadedDefs.forEach(persona => {
         if (persona && persona.id) {
           // Every loader's definitions are normalized here, a host's own IPersonaLoader included, so a stored
-          // persona matches the shipped loaders' output. A clean persona comes back as the same object. A
+          // persona matches the shipped loaders' output. A clean persona without a list keeps its identity. A
           // definition the normalizer cannot read is skipped, so it never takes the others, or their
           // validation, down.
           let normalized: IPersonaDefinition;
           try {
-            normalized = normalizePersonaDefinition(persona);
+            normalized = copyPersonaToolIds(normalizePersonaDefinition(persona));
           } catch (normalizeError: any) {
             console.warn(`GMIManager (ID: ${this.managerId}): Could not read persona '${persona.id}'; skipping it: ${normalizeError?.message ?? normalizeError}`);
             return;
           }
           this.allPersonaDefinitions.set(persona.id, normalized);
+          // A definition without a list can be shared with the host. Remember its absence too.
+          this.loadedToolIds.set(persona.id, Array.isArray(normalized.toolIds) ? [...normalized.toolIds] : normalized.toolIds);
         } else {
           console.warn(`GMIManager (ID: ${this.managerId}): Encountered an invalid persona definition (missing ID or null) during load. Skipping.`);
         }
@@ -464,6 +482,15 @@ export class GMIManager {
                 return identifiers;
               }),
             );
+            // Discovery needs an embedding provider, which may be absent on this runtime.
+            knownToolIds.add('discover_capabilities');
+            // The host declares external tools before a turn installs their proxies.
+            for (const name of this.externalToolNames) knownToolIds.add(name);
+            // The runtime lists tools by name. Their registered definitions also carry the IDs.
+            for (const { name } of availableTools) {
+              const id = (await this.toolOrchestrator.getTool(name))?.id;
+              if (id) knownToolIds.add(id);
+            }
           } catch (toolListError) {
             console.warn(
               `GMIManager (ID: ${this.managerId}): Failed to enumerate registered tools for persona validation.`,
@@ -530,7 +557,17 @@ export class GMIManager {
 
   public getPersonaDefinition(personaId: string): IPersonaDefinition | undefined {
     this.ensureInitialized();
-    return this.allPersonaDefinitions.get(personaId);
+    const persona = this.allPersonaDefinitions.get(personaId);
+    return persona && copyPersonaToolIds(persona);
+  }
+
+  /**
+   * The tools a loaded persona lists in `toolIds`, for the permission manager. It never throws: a manager that has
+   * loaded no persona yet knows no list, which is no limit.
+   */
+  public personaToolIds(personaId: string): readonly string[] | undefined {
+    const ids = this.loadedToolIds.get(personaId);
+    return Array.isArray(ids) ? [...ids] : ids;
   }
 
   public async listAvailablePersonas(userId?: string): Promise<Partial<IPersonaDefinition>[]> {
@@ -573,7 +610,7 @@ export class GMIManager {
 
     const stripped: Partial<IPersonaDefinition> = {
       ...publicPersonaData,
-      toolIds: persona.toolIds,
+      toolIds: Array.isArray(persona.toolIds) ? [...persona.toolIds] : persona.toolIds,
       allowedCapabilities: persona.allowedCapabilities,
       memoryConfig: persona.memoryConfig ? {
         enabled: persona.memoryConfig.enabled,
@@ -755,6 +792,7 @@ export class GMIManager {
       defaultReasoningTraceMaxEntries: this.config.defaultGMIBaseConfigDefaults?.defaultReasoningTraceMaxEntries,
       defaultReasoningTraceMaxMessageLength: this.config.defaultGMIBaseConfigDefaults?.defaultReasoningTraceMaxMessageLength,
       customSettings: persona.customFields,
+      maxToolLoopIterations: this.config.maxToolLoopIterations,
       // A GMI waits as long for the turns its shutdown stops as the manager waits for the GMI.
       shutdownTimeoutMs: this.config.shutdownTimeoutMs,
       ...(await this.assembleLearning(persona, runtimeContext, learningSource, cognitiveMemory)),
@@ -823,6 +861,9 @@ export class GMIManager {
    * @throws {GMIError} `PERMISSION_DENIED`, naming neither user.
    */
   public async assertSessionAccess(userId: string, sessionId: string, conversationId?: string): Promise<void> {
+    if (sessionId?.startsWith('workflow:')) {
+      throw new GMIManagerError('Workflow sessions are reserved for steps.', GMIErrorCode.PERMISSION_DENIED);
+    }
     this.assertGMIServes(this.liveGMIOf(sessionId), userId);
     await this.conversationManager.assertSessionOwner(sessionId, userId);
     // Session ids and conversation ids are not compared with each other: a host may number each on its own.
@@ -945,6 +986,7 @@ export class GMIManager {
     let currentConversationContext: ConversationContext;
 
     if (gmi && gmiInstanceId) {
+      this.lastAcquiredAt.set(sessionId, Date.now());
       console.log(`GMIManager (ID: ${this.managerId}): Reusing GMI instance ${gmiInstanceId} for session ${sessionId}.`);
       currentConversationContext = await this.conversationManager.getOrCreateConversationContext(
         conversationIdInput || sessionId,
@@ -1013,6 +1055,7 @@ export class GMIManager {
 
       this.activeGMIs.set(newGmiInstanceId, gmi);
       this.gmiSessionMap.set(sessionId, newGmiInstanceId);
+      this.lastAcquiredAt.set(sessionId, Date.now());
       this.gmiUsers.set(gmi, userId);
 
       try {
@@ -1025,7 +1068,7 @@ export class GMIManager {
       } catch (error) {
         // Another user's turn opened the conversation first: this GMI must not hold the session it was built for.
         if (error instanceof GMIError && error.code === GMIErrorCode.PERMISSION_DENIED) {
-          if (this.gmiSessionMap.get(sessionId) === newGmiInstanceId) this.gmiSessionMap.delete(sessionId);
+          if (this.gmiSessionMap.get(sessionId) === newGmiInstanceId) this.removeSessionBinding(sessionId);
           this.activeGMIs.delete(newGmiInstanceId);
           await this.shutDownGMI(newGMI, newGmiInstanceId, sessionId);
         }
@@ -1129,6 +1172,23 @@ export class GMIManager {
    * @throws {GMIError} `GMI_INITIALIZATION_ERROR` when the GMI does not initialize.
    */
   public async createAgencySeat(spec: AgencySeatSpec): Promise<{ gmi: IGMI; personaId: string; release(): Promise<void> }> {
+    return this.createSeat(spec);
+  }
+
+  /** The same bound applies to the workflow calls that own a seat. */
+  public get shutdownTimeoutMs(): number {
+    return this.config.shutdownTimeoutMs;
+  }
+
+  /** A step owns its GMI until release. It never opens a chat or claims its session in storage. */
+  public createWorkflowSeat(userId: string, seatSessionId: string, personaId: string, agency: GMIAgencyContextOptions) {
+    return this.createSeat({
+      userId, seatSessionId, persona: { personaId }, toolView: (base) => base, maxToolLoopIterations: this.config.maxToolLoopIterations,
+    }, agency);
+  }
+
+  /** Tracks both kinds of seat through initialization so shutdown waits for their builds. */
+  private async createSeat(spec: AgencySeatSpec, workflow?: GMIAgencyContextOptions) {
     this.ensureInitialized();
     // shutdown() waits for this build to settle, as it waits for a session's; a GMI the build makes once shutdown has
     // begun is shut down instead of registered.
@@ -1138,20 +1198,45 @@ export class GMIManager {
     });
     this.creationsInFlight.add(inFlight);
     try {
-      return await this.buildAgencySeat(spec);
+      return await this.buildAgencySeat(spec, workflow);
     } finally {
       this.creationsInFlight.delete(inFlight);
       settle();
     }
   }
 
-  /** The work of {@link GMIManager.createAgencySeat}. */
-  private async buildAgencySeat(spec: AgencySeatSpec): Promise<{ gmi: IGMI; personaId: string; release(): Promise<void> }> {
+  /** A step can search shared sources. An empty `forUserId` prevents falling back to `userId` or a default metadataFilter user, excluding filed conversation turns. */
+  private workflowSources(base: IRetrievalAugmentor): IRetrievalAugmentor {
+    /** Only the host manages the source and its documents. */
+    const readOnly = async (): Promise<never> => {
+      throw new GMIManagerError('Workflow sources are read-only.', GMIErrorCode.METHOD_NOT_SUPPORTED);
+    };
+    return {
+      augmenterId: base.augmenterId,
+      retrieveContext: (query, options) => base.retrieveContext(query, { ...options, forUserId: '', userId: undefined }),
+      checkHealth: () => base.checkHealth(),
+      embedTexts: (texts) => base.embedTexts(texts),
+      initialize: readOnly,
+      shutdown: readOnly,
+      ingestDocuments: readOnly,
+      deleteDocuments: readOnly,
+      updateDocuments: readOnly,
+    };
+  }
+
+  /** Builds a seat with private working memory and registers it only after initialization succeeds. */
+  private async buildAgencySeat(spec: AgencySeatSpec, workflow?: GMIAgencyContextOptions): Promise<{ gmi: IGMI; personaId: string; release(): Promise<void> }> {
     const taken = (): GMIManagerError =>
       new GMIManagerError(`Session '${spec.seatSessionId}' already has a GMI; a seat runs in a session of its own.`, GMIErrorCode.INVALID_STATE, { sessionId: spec.seatSessionId });
     if (this.gmiSessionMap.has(spec.seatSessionId)) throw taken();
-    const persona = await this.agencySeatPersona(spec);
-    const promptEngine = await this.agencySeatPromptEngine();
+    const registryPersona = await this.agencySeatPersona(spec);
+    let { persona } = this.resolvePersonaWithAgencyOverlay(registryPersona, workflow);
+    const memory = persona.memoryConfig;
+    if (workflow && memory?.ragConfig) {
+      // Disable turn filing on the step's copy before the GMI can summarize an unjudged reply.
+      persona = { ...persona, memoryConfig: { ...memory, ragConfig: { ...memory.ragConfig, ingestionTriggers: undefined } } };
+    }
+    const promptEngine = workflow ? this.promptEngine : await this.agencySeatPromptEngine();
     const gmiInstanceId = `gmi-instance-${uuidv4()}`;
     const utilityAI = new StatisticalUtilityAI(`agency-seat-utility-${gmiInstanceId}`);
     await utilityAI.initialize({ utilityId: `agency-seat-utility-${gmiInstanceId}` });
@@ -1161,6 +1246,7 @@ export class GMIManager {
       llmProviderManager: spec.providerManager ? spec.providerManager(this.llmProviderManager) : this.llmProviderManager,
       utilityAI,
       toolOrchestrator: spec.toolView(this.toolOrchestrator),
+      ...(workflow && this.retrievalAugmentor ? { retrievalAugmentor: this.workflowSources(this.retrievalAugmentor) } : {}),
       // The runtime's model and provider as one pair: the GMI reads the persona's own pair above them, and a persona
       // that names a provider and no model runs on that provider's default model, never on this pair's model.
       defaultLlmProviderId: this.config.defaultGMIBaseConfigDefaults?.defaultLlmProviderId,
@@ -1172,7 +1258,7 @@ export class GMIManager {
       shutdownTimeoutMs: this.config.shutdownTimeoutMs,
       ...(spec.maxToolLoopIterations !== undefined ? { maxToolLoopIterations: spec.maxToolLoopIterations } : {}),
       // A workflow seat's source: with a learning layer, the seat's turns have no learner.
-      ...(await this.assembleLearning(persona, { gmiInstanceId, sessionId: spec.seatSessionId, userId: spec.userId }, { registryPersona: persona, workflowSeat: true })),
+      ...(await this.assembleLearning(persona, { gmiInstanceId, sessionId: spec.seatSessionId, userId: spec.userId }, { registryPersona, workflowSeat: true })),
     };
     const gmi = new GMI(gmiInstanceId);
     try {
@@ -1254,6 +1340,11 @@ export class GMIManager {
     return deactivation;
   }
 
+  private removeSessionBinding(sessionId: string): void {
+    this.gmiSessionMap.delete(sessionId);
+    this.lastAcquiredAt.delete(sessionId);
+  }
+
   /** The work of {@link GMIManager.deactivateSession}, run once at a time for a session. */
   private async shutDownSessionGMI(sessionId: string): Promise<boolean> {
     const gmiInstanceId = this.gmiSessionMap.get(sessionId);
@@ -1269,13 +1360,13 @@ export class GMIManager {
         await this.shutDownGMI(gmi, gmiInstanceId, sessionId);
       } finally {
         this.activeGMIs.delete(gmiInstanceId);
-        this.gmiSessionMap.delete(sessionId);
+        this.removeSessionBinding(sessionId);
         console.log(`GMIManager (ID: ${this.managerId}): GMI instance ${gmiInstanceId} (session ${sessionId}) maps removed.`);
       }
       return true;
     } else {
       console.warn(`GMIManager (ID: ${this.managerId}): GMI instance ${gmiInstanceId} for session ${sessionId} was in session map but not active map. Cleaning map.`);
-      this.gmiSessionMap.delete(sessionId);
+      this.removeSessionBinding(sessionId);
       return false;
     }
   }
@@ -1369,30 +1460,16 @@ export class GMIManager {
 
       const gmi = this.activeGMIs.get(gmiInstanceId);
       if (!gmi) {
-        this.gmiSessionMap.delete(sessionId);
+        this.removeSessionBinding(sessionId);
         continue;
       }
 
       try {
-        const contextsSummary = await this.conversationManager.listContextsForSession(sessionId);
-        let lastActivityOverall = 0;
-
-        if (contextsSummary.length > 0) {
-          for (const ctxSummary of contextsSummary) {
-            if (!ctxSummary.sessionId) {
-              continue;
-            }
-            const lastActiveTimestamp = await this.conversationManager.getLastActiveTimeForConversation(ctxSummary.sessionId);
-            if (lastActiveTimestamp && lastActiveTimestamp > lastActivityOverall) {
-              lastActivityOverall = lastActiveTimestamp;
-            }
-          }
-        } else {
-          lastActivityOverall = gmi.creationTimestamp.getTime();
-        }
-        
-        if (lastActivityOverall > 0 && (now - lastActivityOverall > thresholdMs)) {
-          console.log(`GMIManager (ID: ${this.managerId}): GMI ${gmiInstanceId} (session ${sessionId}) inactive since ${new Date(lastActivityOverall).toISOString()}. Deactivating.`);
+        const state = gmi.getCurrentState();
+        const running = state === GMIPrimeState.PROCESSING || state === GMIPrimeState.AWAITING_TOOL_RESULT;
+        const lastUsed = Math.max(this.lastAcquiredAt.get(sessionId) ?? now, gmi.lastTurnEndedAt ?? 0);
+        if (now - lastUsed > (running ? Math.max(thresholdMs, RUNNING_TURN_KEPT_MS) : thresholdMs)) {
+          console.log(`GMIManager (ID: ${this.managerId}): GMI ${gmiInstanceId} (session ${sessionId}) inactive since ${new Date(lastUsed).toISOString()}. Deactivating.`);
           await this.deactivateGMIForSession(sessionId);
           cleanedUpCount++;
         }
@@ -1434,8 +1511,10 @@ export class GMIManager {
 
     this.activeGMIs.clear();
     this.gmiSessionMap.clear();
+    this.lastAcquiredAt.clear();
     this.agencySeatSessions.clear();
     this.allPersonaDefinitions.clear();
+    this.loadedToolIds.clear();
     console.log(`GMIManager (ID: ${this.managerId}): Shutdown complete.`);
   }
 

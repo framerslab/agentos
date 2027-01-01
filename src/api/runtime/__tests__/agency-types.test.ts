@@ -9,7 +9,9 @@
  * - `BaseAgentConfig` and `AgencyOptions` accept valid configurations.
  */
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { agency } from '../../agency.js';
+import { resolveAgent } from '../strategies/shared.js';
 import type {
   SecurityTier,
   MemoryType,
@@ -516,6 +518,52 @@ describe('BaseAgentConfig structural shapes', () => {
 // ---------------------------------------------------------------------------
 
 describe('AgencyOptions', () => {
+  it('names the unused limits of a team seat once, though every call builds the seat again, and no limit that is null', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const seat = { instructions: 'Answer briefly.', controls: { maxCostUSD: 1 } };
+      resolveAgent(seat, { agents: { seat } });
+      resolveAgent(seat, { agents: { seat } });
+      expect(warn).toHaveBeenCalledTimes(1);
+
+      const unset = { controls: { maxCostUSD: null } as unknown as ResourceControls };
+      resolveAgent(unset, { agents: { unset } });
+      expect(warn).toHaveBeenCalledTimes(1);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('warns once for the agency options it does not apply and skips empty guardrails', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const agents = { solo: { instructions: 'Answer briefly.' } };
+    try {
+      const empty: GuardrailsConfig = { input: [] };
+      await agency({ agents, guardrails: empty }).close();
+      expect(warn).not.toHaveBeenCalled();
+
+      await agency({
+        agents,
+        guardrails: ['pii-redaction'],
+        security: { tier: 'strict' },
+        permissions: { requireApproval: ['send_mail'] },
+      }).close();
+      expect(warn).toHaveBeenCalledTimes(1);
+      const message = String(warn.mock.calls[0][0]);
+      for (const name of ['guardrails', 'security', 'permissions', 'hitl.approvals.beforeTool', 'full runtime']) {
+        expect(message).toContain(name);
+      }
+
+      // what a seat may not do is a choice, though it reads as off
+      warn.mockClear();
+      await agency({ agents, permissions: { network: false, tools: [] } }).close();
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(String(warn.mock.calls[0][0])).toContain('permissions');
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it('requires agents and accepts strategy', () => {
     const opts: AgencyOptions = {
       agents: {

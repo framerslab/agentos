@@ -47,6 +47,7 @@ import type {
   MemoryTypeStats,
   TrustCapability,
 } from './core/types.js';
+import { canUseFor } from './core/types.js';
 import type { PADState, CognitiveMemoryConfig } from './core/config.js';
 import type {
   ExtractionCallOptions,
@@ -257,6 +258,7 @@ export class AgentMemory {
             type: options?.type ?? 'episodic',
             scope: options?.scope ?? 'thread',
             scopeId: options?.scopeId,
+            sourceType: options?.sourceType,
             tags: options?.tags,
             entities: options?.entities,
             importance: options?.importance,
@@ -525,8 +527,8 @@ export class AgentMemory {
       for (const node of nodes) {
         const nodeEdges = graph.getEdges(node.id);
         for (const edge of nodeEdges) {
-          // Avoid duplicates (edges are bidirectional)
-          if (edge.sourceId <= edge.targetId) {
+          // Both endpoints return the link. List it at its source.
+          if (edge.sourceId === node.id) {
             edges.push({
               sourceId: edge.sourceId,
               targetId: edge.targetId,
@@ -690,8 +692,8 @@ export class AgentMemory {
     for (const trace of allTraces) {
       const contradictions = graph.getConflicts(trace.id);
       for (const edge of contradictions) {
-        // Avoid duplicates
-        if (edge.sourceId < edge.targetId) {
+        // Both endpoints return the conflict. List it at its source.
+        if (edge.sourceId === trace.id) {
           conflicts.push({ traceA: edge.sourceId, traceB: edge.targetId, type: edge.type });
         }
       }
@@ -821,7 +823,7 @@ export class AgentMemory {
     if (graph) {
       for (const trace of allTraces) {
         for (const edge of graph.getEdges(trace.id)) {
-          if (edge.sourceId <= edge.targetId) {
+          if (edge.sourceId === trace.id) {
             graphEdges.push({
               sourceId: edge.sourceId,
               targetId: edge.targetId,
@@ -963,6 +965,8 @@ export class AgentMemory {
   private async recallFromStandalone(query: string, options?: SearchOptions): Promise<RecallResult> {
     const requestedLimit = options?.limit ?? 10;
     const requestedTypes = options?.types ?? [];
+    const usableFor = options?.usableFor;
+    const uses = usableFor === undefined ? [] : Array.isArray(usableFor) ? usableFor : [usableFor];
     const needsPostFilter =
       requestedTypes.length > 1 ||
       (options?.tags?.length ?? 0) > 0 ||
@@ -975,6 +979,7 @@ export class AgentMemory {
     const recalled = await this.standalone!.recall(query, {
       limit: resultLimit,
       ...(requestedTypes.length === 1 ? { type: requestedTypes[0] } : {}),
+      ...(uses.length > 0 ? { usableFor: uses } : {}),
     });
 
     const filtered = recalled.filter(({ trace }) => {
@@ -993,7 +998,8 @@ export class AgentMemory {
       ) {
         return false;
       }
-      return true;
+      // Asked here too: a backend of the host's own may not know the option.
+      return uses.every((use) => canUseFor(trace, use));
     });
 
     return {

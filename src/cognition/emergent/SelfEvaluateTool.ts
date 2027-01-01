@@ -153,7 +153,7 @@ export interface SelfEvaluateDeps {
     evaluationModel?: string;
   };
   /** Optional AdaptPersonalityTool for delegating personality adjustments. */
-  adaptPersonality?: AdaptPersonalityTool;
+  adaptPersonality?: Pick<AdaptPersonalityTool, 'execute'>;
   /**
    * Optional callback to persist evaluation traces to long-term memory.
    * Receives the tool's execution context so the host can store the trace in

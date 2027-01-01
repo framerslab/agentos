@@ -17,7 +17,7 @@
  * in a schema of the run's own, dropped once the cases have run.
  */
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createHash, createHmac } from 'node:crypto';
+import { createHash, createHmac, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -492,6 +492,39 @@ describe('the forgotten-user ledger', () => {
     await expect(stale.reconcile()).rejects.toMatchObject({ code: 'KEY_REQUIRED' });
     // The handle given both keys reconciles.
     await expect(rotated.reconcile()).resolves.toBeDefined();
+  });
+
+  it('keeps both provider hooks closed while another handle has written with an unknown key', async () => {
+    const file = path.join(folder(), 'memory.sqlite');
+    const first = randomUUID();
+    const stale = await ForgottenLedger.open({ primary: await sqliteAt(file), key: { current: first } });
+    const provider = {
+      observe: vi.fn(async () => undefined),
+      getContext: vi.fn(async () => ({ contextText: 'stored' })),
+    };
+    const guarded = root.guardMemoryProvider(provider, stale);
+    const rotated = await ForgottenLedger.open({
+      primary: await sqliteAt(file),
+      key: { current: randomUUID(), previous: [first] },
+    });
+    await rotated.markForgotten(ALICE);
+
+    for (const subject of [ALICE, BOB]) {
+      const context: root.MemoryHookContext = { sessionId: 's', userId: subject.id, subject, call: 'session' };
+      expect(await stale.isForgotten(subject)).toBe(false);
+      expect(await guarded.observe!('user', 'hello', context)).toEqual({
+        role: 'user', outcome: 'skipped', reason: 'forgotten',
+      });
+      expect(await guarded.getContext!('hello', { context })).toBeNull();
+    }
+    expect(provider.observe).not.toHaveBeenCalled();
+    expect(provider.getContext).not.toHaveBeenCalled();
+
+    const context: root.MemoryHookContext = { sessionId: 's', userId: BOB.id, subject: BOB, call: 'session' };
+    const compatible = root.guardMemoryProvider(provider, { isForgotten: (subject) => rotated.isForgotten(subject) });
+    await compatible.observe!('user', 'hello', context);
+    expect(provider.observe).toHaveBeenCalledOnce();
+    expect(await compatible.getContext!('hello', { context })).toEqual({ contextText: 'stored' });
   });
 
   it('seeds a new copy with the tombstones the primary already holds', async () => {

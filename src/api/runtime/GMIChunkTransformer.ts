@@ -43,6 +43,7 @@ import { CapabilityContextAssembler } from '../../cognition/discovery/Capability
 import { filterCapabilityDiscoveryResultByDisabledSkills } from './selfImprovementRuntime.js';
 import { multimodalTurnParts } from '../../cognition/substrate/turnContent';
 import { streamedToolCalls, toolCallChunkMode } from './externalToolPause';
+import { stepGap } from './stepText.js';
 import { finalResponseFieldsOf, memoryRecallFieldOf } from './turnFinalResponse';
 import type { MemoryRecallCapture } from '../../cognition/memory/retrieval/recall/capture.js';
 
@@ -59,7 +60,11 @@ export interface TransformerStreamContext {
   organizationId?: string;
   conversationContext: ConversationContext;
   userApiKeys?: Record<string, string>;
-  processingOptions?: { preferredModelId?: string; preferredProviderId?: string };
+  processingOptions?: { preferredModelId?: string; preferredProviderId?: string; structuredReply?: unknown };
+  /** Last nonempty text on the stream, including across steps with no text. */
+  lastTextDelta?: string;
+  /** Whether a step has ended since the last text delta. */
+  stepFinished?: boolean;
   languageNegotiation?: any;
   /** The sources the stream announced last, which the transformer records as it streams them. */
   ragSources?: import('../../cognition/rag/IRetrievalAugmentor.js').RagRetrievedChunk[];
@@ -320,13 +325,18 @@ export class GMIChunkTransformer {
     switch (gmiChunk.type) {
       case GMIOutputChunkType.TEXT_DELTA:
         if (gmiChunk.content && typeof gmiChunk.content === 'string') {
+          const gap = streamContext.stepFinished && !streamContext.processingOptions?.structuredReply
+            ? stepGap(streamContext.lastTextDelta ?? '', gmiChunk.content)
+            : '';
+          streamContext.lastTextDelta = gmiChunk.content;
+          streamContext.stepFinished = false;
           await this.chunks.pushChunk(
             agentOSStreamId,
             AgentOSResponseChunkType.TEXT_DELTA,
             gmiInstanceIdForChunks,
             personaId,
             gmiChunk.isFinal ?? false,
-            { textDelta: gmiChunk.content },
+            { textDelta: gap + gmiChunk.content },
           );
         }
         break;
@@ -446,6 +456,7 @@ export class GMIChunkTransformer {
         break;
       }
       case GMIOutputChunkType.STEP_FINISHED: {
+        streamContext.stepFinished = true;
         if (streamContext.emitGuardrailMemory === true) {
           const rawStepMem = (gmiChunk.content as StepFinishedChunkPayload | undefined)?.memoryContext;
           // Emit empty string when a later step omitted memory so the dispatcher clears any prior step's block.

@@ -109,14 +109,15 @@ import { endSessionGeneration, readSessionGeneration, sessionGenerationKey, type
 import { transcriptToConversation } from './runtime/gmiTranscript.js';
 import { SessionHistoryBuffer, SESSION_HISTORY_DEFAULTS } from './sessionHistory.js';
 import type { SessionTranscriptMessage } from './sessionTranscript.js';
-import { accumulateUsage, createEmptyUsageAggregate, mergeAggregates } from './runtime/usageAccumulator.js';
+import { accumulateUsage, createEmptyUsageAggregate } from './runtime/usageAccumulator.js';
 import type { AgentOSUsageAggregate, AgentOSUsageLedgerOptions } from './runtime/usageLedger.js';
 import { exportAgentConfig, exportAgentConfigJSON } from './agentExportCore.js';
-import { getDeferredCapabilities, isMeaningfullyConfigured } from './runtime/lightweightAgentDiagnostics.js';
+import { controlWarning, getDeferredCapabilities, isMeaningfullyConfigured } from './runtime/lightweightAgentDiagnostics.js';
 import { resolveTurnMode } from '../cognition/learning/config.js';
 import {
   adoptLearningMemory,
   createLearningLayer,
+  forgottenUserCheckOf,
   learningAgentHasLearners,
   learningUserIds,
   learnerSessionIdsOfLayer,
@@ -442,9 +443,10 @@ function mergeLedger(...parts: Array<AgentOSUsageLedgerOptions | undefined>): Ag
   return Object.keys(merged).length > 0 ? merged : undefined;
 }
 
-async function recordedUsage(ledger: AgentOSUsageLedgerOptions | undefined, sessionId?: string): Promise<AgentOSUsageAggregate> {
+async function recordedUsage(ledger: AgentOSUsageLedgerOptions | undefined, sessionId?: string): Promise<AgentOSUsageAggregate | undefined> {
   // Imported on use, as agent() imports it: the ledger reads files.
-  const { getRecordedAgentOSUsage } = await import('./runtime/usageLedger.js');
+  const { getRecordedAgentOSUsage, usageLedgerInEffect } = await import('./runtime/usageLedger.js');
+  if (!usageLedgerInEffect(ledger)) return undefined;
   return getRecordedAgentOSUsage({ enabled: ledger?.enabled, path: ledger?.path, ledger: ledger?.ledger, sessionId });
 }
 
@@ -863,6 +865,7 @@ function hostLoopsOf(cognition: ResolvedCognition, retrieves: boolean): Partial<
  * @param beforeForget - Runs before `forgetUser`: with `memory.store`, it hands the layer the agent's memory.
  * @param running - Holds each call until it settles: `agent.close()` lets the calls already running finish before it
  *   closes the memory and the Brain they run on.
+ * @param engine - The relationship engine to erase through. A souled agent handles that deletion itself.
  *
  * Beside the calls, the layer's deletion under a receipt is recorded for the calls object (`setReceiptErase`), with
  * the same `beforeForget` and the same hold: a souled agent's deletion, which writes the person's tombstone itself,
@@ -874,6 +877,7 @@ function learningHostCalls(
   agent: { agentKey: () => Promise<string | undefined>; namespace: string },
   beforeForget?: () => Promise<void>,
   running?: Set<Promise<unknown>>,
+  engine?: RelationshipEngine,
 ): AgentLearning {
   const learnerOf = async (userId: string, call: string): Promise<LearnerKey> => {
     const agentKey = await agent.agentKey();
@@ -901,7 +905,18 @@ function learningHostCalls(
       layer.importLearnedState(doc, target ? await learnerOf(target.userId, 'importLearnedState') : undefined),
     forgetUser: async (userId) => {
       await beforeForget?.();
-      return layer.forgetUser(userId, { namespace: agent.namespace });
+      const report = await layer.forgetUser(userId, { namespace: agent.namespace });
+      if (!engine) return report;
+      // The tombstone now blocks new writes. Let writes already started finish before erasing their rows.
+      const store = 'relationship store';
+      try {
+        await engine.drainWrites(userId);
+        const { snapshotsDeleted, eventsDeleted } = await engine.eraseUser(userId);
+        report.stores.push({ store, reached: true, deleted: snapshotsDeleted + eventsDeleted });
+      } catch (error) {
+        report.stores.push({ store, reached: false, reason: error instanceof Error ? error.message : String(error) });
+      }
+      return report;
     },
   };
   const layerErase = receiptEraseOfLayer(layer, agent.namespace);
@@ -963,8 +978,10 @@ export function gmi(opts: GmiOptions): GmiHandle {
     if (isMeaningfullyConfigured((opts as unknown as Record<string, unknown>)[key])) throw refusedOnGmi(key);
   }
   const deferred = getDeferredCapabilities(opts, 'gmi');
-  if (deferred.length > 0) {
-    console.warn(`[AgentOS] gmi() accepted config it does not enforce yet: ${deferred.join(', ')}.`);
+  const limits = controlWarning('gmi', opts.controls);
+  if (deferred.length > 0 || limits) {
+    const message = deferred.length ? `gmi() accepted config it does not enforce yet: ${deferred.join(', ')}.` : '';
+    console.warn(`[AgentOS] ${[message, limits].filter(Boolean).join(' ')}`);
   }
   // Retrieval runs through the augmentor the host built (`rag.retrievalAugmentor`), with `rag.topK`. The other `rag`
   // fields build nothing on this path, and a set one beside the augmentor is named.
@@ -1089,7 +1106,16 @@ export function gmi(opts: GmiOptions): GmiHandle {
               }
             : forgotten
               ? { ledger: forgotten }
-              : {}),
+              : cognition.learning
+                ? {
+                    ledger: {
+                      isForgotten: async ({ id }: { id: string }) => {
+                        const check = layer && forgottenUserCheckOf(layer, learningConfig?.namespace ?? '');
+                        return (await check?.(id)) ?? false;
+                      },
+                    },
+                  }
+                : {}),
         });
         soulRelCtx?.attachEngine(engine);
         return engine;
@@ -1376,7 +1402,7 @@ export function gmi(opts: GmiOptions): GmiHandle {
     await permissions.initialize({ strictCapabilityChecking: false, logToolCalls: false, toolToSubscriptionFeatures: {} });
     const orchestrator = new ToolOrchestrator();
     await orchestrator.initialize(
-      { orchestratorId: `gmi-tools-${persona.id}`, defaultToolCallTimeoutMs: 30_000, maxConcurrentToolCalls: 10, logToolCalls: false, globalDisabledTools: [] },
+      { orchestratorId: `gmi-tools-${persona.id}`, maxConcurrentToolCalls: 10, logToolCalls: false, globalDisabledTools: [] },
       permissions,
       // Each build's executor has a registry of its own, holding exactly the tools the model is offered, each under its
       // name: the agent's own and the packs' it kept. A pack tool that shares a name with one of the agent's is in
@@ -2327,7 +2353,7 @@ export function gmi(opts: GmiOptions): GmiHandle {
         drainHistoryEvents: () => history?.drainHistoryEvents() ?? [],
         usage: async () => {
           const persisted = await recordedUsage(ledger, sessionId);
-          return (ledger?.ledger || ledger?.enabled) ? persisted : mergeAggregates(tally, persisted);
+          return persisted ?? { ...tally };
         },
         // An outside cost is charged to the agent's budget, as agent()'s session charges it; without one it does nothing.
         recordExternalCost: (costUSD: number, meta?: { kind?: string }) => agentBudget?.recordExternal(costUSD, meta?.kind ?? 'external'),
@@ -2412,7 +2438,7 @@ export function gmi(opts: GmiOptions): GmiHandle {
     async usage(sessionId?: string): Promise<AgentOSUsageAggregate> {
       const persisted = await recordedUsage(ledger, sessionId);
       const inMemory = sessionId ? sessionTallies.get(sessionId) ?? createEmptyUsageAggregate(sessionId) : agentTally;
-      return (ledger?.ledger || ledger?.enabled) ? persisted : mergeAggregates(inMemory, persisted);
+      return persisted ?? { ...inMemory };
     },
 
     /**
@@ -2517,6 +2543,7 @@ export function gmi(opts: GmiOptions): GmiHandle {
           { agentKey: async () => learningConfig?.agentKey?.trim() || (await learnersKey.get()) || undefined, namespace: learningConfig?.namespace ?? '' },
           memoryForForget,
           runningHostCalls,
+          soulRelCtx ? undefined : relationshipEngine ?? undefined,
         ) } : {}),
   };
   Object.defineProperty(handle, '__config', { value: opts, enumerable: false, configurable: true });

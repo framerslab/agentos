@@ -26,9 +26,10 @@ import { SqlCheckpointStore, checkpointDdl } from '../SqlCheckpointStore.js';
 import { GraphRuntime } from '../../runtime/GraphRuntime.js';
 import { NodeExecutor, type NodeExecutorDeps } from '../../runtime/NodeExecutor.js';
 import { LoopController, type LoopChunk, type LoopOutput } from '../../runtime/LoopController.js';
-import { gmiNode, humanNode } from '../../builders/nodes.js';
+import { AgentGraph } from '../../builders/AgentGraph.js';
+import { gmiNode, humanNode, routerNode } from '../../builders/nodes.js';
 import { START, END } from '../../ir/types.js';
-import type { CompiledExecutionGraph, GraphNode } from '../../ir/types.js';
+import type { CompiledExecutionGraph, GraphNode, GraphState } from '../../ir/types.js';
 import type { GraphEvent } from '../../events/GraphEvent.js';
 
 // ---------------------------------------------------------------------------
@@ -298,6 +299,73 @@ function runCheckpointStoreCases(open: () => Promise<OpenDatabase>): void {
 
   it('delete is a no-op for a non-existent checkpoint id', async () => {
     await expect(store.delete('does-not-exist')).resolves.toBeUndefined();
+  });
+
+  it('a compiled graph follows each review without rewriting the suspended run', async () => {
+    const model = scriptedModel({ [PUBLISH]: 'Published.' });
+    const graph = new AgentGraph({ input: {}, scratch: {}, artifacts: {} })
+      .addNode('approve', humanNode({ prompt: 'Publish these notes?' }))
+      .addNode('route', routerNode(reviewTarget))
+      .addNode('publish', gmiNode({ instructions: PUBLISH }))
+      .addEdge(START, 'approve')
+      .addEdge('approve', 'route')
+      .addEdge('route', 'publish')
+      .addEdge('route', END)
+      .addEdge('publish', END)
+      .compile({ checkpointStore: store, deps: { loopController: new LoopController(), providerCall: model.providerCall } });
+
+    const seen = await readUntil(graph.stream({}), 'interrupt');
+    const first = seen[0];
+    if (first?.type !== 'run_start') throw new Error('missing run_start');
+    const halted = await store.latest(first.runId);
+    if (!halted) throw new Error('missing approval checkpoint');
+    const refusal = { artifacts: { review: { approved: false } } };
+    expect(await graph.resume(first.runId, refusal)).toEqual(refusal.artifacts);
+    expect(model.calls).toEqual([]);
+    expect(await store.latest(first.runId)).toEqual(halted);
+
+    const approval = { artifacts: { review: { approved: true } } };
+    expect(await graph.resume(first.runId, approval)).toEqual({ ...approval.artifacts, publish: 'Published.' });
+    expect(model.calls).toEqual([PUBLISH]);
+    expect(await store.get(halted.id)).toEqual(halted);
+  });
+
+  it('streamResume applies the review before the human node routes and saves under the same run id', async () => {
+    const model = scriptedModel({ [DRAFT]: 'Draft.', [PUBLISH]: 'Published.' });
+    const runtime = runtimeOver(store, model.providerCall);
+    const graph = releaseGraph();
+    graph.checkpointPolicy = 'every_node';
+    graph.edges = graph.edges.filter(edge => edge.source !== 'approve');
+    for (const target of ['publish', END]) {
+      graph.edges.push({
+        id: `approve-${target}`, source: 'approve', target, type: 'conditional',
+        condition: { type: 'function', fn: reviewTarget },
+      });
+    }
+    const [first] = await readUntil(runtime.stream(graph, { release: 'v2' }), 'interrupt');
+    if (first?.type !== 'run_start') throw new Error('missing run_start');
+    const halted = await store.latest(first.runId);
+    if (!halted) throw new Error('missing approval checkpoint');
+    const patch: Partial<GraphState> = {
+      input: { format: 'short' },
+      scratch: { reviewed: true },
+      artifacts: { review: { approved: true } },
+      diagnostics: { ...halted.state.diagnostics, memoryReads: 3 },
+      visitedNodes: ['publish'],
+    };
+    const events = await readUntil(runtime.streamResume(graph, halted.id, patch), 'run_end');
+    expect(events[0]).toMatchObject({ type: 'run_start', runId: first.runId });
+    expect(model.calls).toEqual([DRAFT, PUBLISH]);
+    expect(await store.latest(first.runId)).toMatchObject({
+      nodeId: 'publish',
+      state: {
+        input: { release: 'v2', format: 'short' },
+        scratch: { reviewed: true },
+        artifacts: { draft: 'Draft.', review: { approved: true }, publish: 'Published.' },
+        diagnostics: { memoryReads: 3 },
+      },
+    });
+    expect(await store.get(halted.id)).toEqual(halted);
   });
 
   it('fork creates a new runId and the forked checkpoint is queryable', async () => {
@@ -707,6 +775,11 @@ describe('SqlCheckpointStore: its table', () => {
 
 const DRAFT = 'Draft the release notes.';
 const PUBLISH = 'Publish the release notes.';
+
+function reviewTarget(state: GraphState): string {
+  const { review } = state.artifacts as { review?: { approved: boolean } };
+  return review?.approved === true ? 'publish' : END;
+}
 
 /** A scripted model for GMI nodes: each node's instructions map to the text the model streams back. */
 function scriptedModel(replies: Record<string, string>) {

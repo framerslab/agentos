@@ -14,6 +14,7 @@
  *
  * @module memory/io/importPages
  */
+import { readFrontMatter, writeFrontMatter } from '../../../core/utils/frontMatter.js';
 import type { Brain } from '../retrieval/store/Brain.js';
 import { brainTableNames, type BrainTableNames } from '../retrieval/store/brain-tables.js';
 import { CONVERSATION_SCOPE, parseConversationScopeKey } from '../retrieval/store/conversationScopeKey.js';
@@ -58,6 +59,23 @@ export interface ImportedPageRow {
   content_hash: string;
   chunk_ids: string;
   updated_at?: number | string | null;
+}
+
+/**
+ * A page's text with the traces it lists named as this brain holds them. An import files a trace under a new id when
+ * its own is taken here, and a page that went on naming the old one would count as built from somebody else's trace.
+ * The text stays as it is when no id changed, or when its front matter does not parse.
+ */
+function withResolvedSources(text: string, resolved: ReadonlyMap<string, string>): string {
+  try {
+    const { data, content } = readFrontMatter(text);
+    const listed: unknown = data.sources;
+    if (!Array.isArray(listed)) return text;
+    const sources = listed.map((id) => resolved.get(String(id)) ?? String(id));
+    return sources.every((id, index) => id === String(listed[index])) ? text : writeFrontMatter(content, { ...data, sources });
+  } catch {
+    return text;
+  }
 }
 
 /** The ids of the chunk traces a page row lists; none when its list cannot be read. */
@@ -149,7 +167,7 @@ export async function registeredConversationScopes(
  * @param pages - The source's pages this brain does not hold.
  * @param written - For each source trace this import wrote, the id it was written under.
  * @param resolved - For each source trace, the id the brain holds it under after the import, written or found as a
- *   duplicate: a scope's `rebuild_sources` are mapped through it.
+ *   duplicate: a scope's `rebuild_sources` and the traces a page lists are mapped through it.
  * @param stored - The source's traces this import wrote; they move back the watermark of a scope in `held` this brain
  *   had compiled past their time.
  * @param errors - Where a row that cannot be written is reported.
@@ -224,7 +242,16 @@ export async function mergeImportedScopesAndPages(
       await trx.run(
         `INSERT INTO ${tables.memory_pages} (brain_id, scope, scope_id, page_id, content, content_hash, chunk_ids, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        [brainId, CONVERSATION_SCOPE, page.scope_id, page.page_id, page.content, page.content_hash, JSON.stringify(chunkIds), updatedAt],
+        [
+          brainId,
+          CONVERSATION_SCOPE,
+          page.scope_id,
+          page.page_id,
+          withResolvedSources(page.content, input.resolved ?? input.written),
+          page.content_hash,
+          JSON.stringify(chunkIds),
+          updatedAt,
+        ],
       );
       imported += 1;
     } catch (err) {

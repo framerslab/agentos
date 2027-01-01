@@ -172,8 +172,8 @@ function cognitiveMemoryOf(opts: CognitionInputs): boolean {
  * - `memory.embedding.model` must not carry another provider's prefix (`'openai:text-embedding-3-small'` under
  *   `provider: 'gemini'`): a known `provider:` prefix wins over `provider` when the model is resolved, so the words
  *   would go to the prefix's provider. A prefix that repeats the provider is accepted.
- * - `memory.consolidation.enabled` must not be `true`: a consolidation cycle can merge two people's traces into one,
- *   and a souled agent files each person's memory under a key of their own.
+ * - Leave `memory.consolidation.enabled` off. The mind files only conversation traces. The cycle reads the agent's
+ *   user scope and skips conversations for summaries. Only fact replacement can revisit those conversations.
  *
  * Nothing is probed: no call leaves the process before a turn does.
  *
@@ -195,7 +195,7 @@ function assertSoulMindMemory(memory: Exclude<ResolvedCognition['memory'], false
   }
   if (memory.consolidation?.enabled === true) {
     throw new TypeError(
-      "souledAgent: memory.consolidation.enabled is true, and a consolidation cycle can merge two people's traces into one, while a souled agent files each person's memory under a key of their own; leave memory.consolidation off",
+      "souledAgent: leave memory.consolidation.enabled off. The mind files only conversation traces. The cycle reads the agent's own user scope and skips conversations for summaries. Only fact replacement can revisit them, and it already runs after turns when enabled.",
     );
   }
 }

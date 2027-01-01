@@ -14,6 +14,7 @@ import { SpendBudget, type SpendLimitInfo } from '../runtime/spendBudget';
 import { GMIErrorCode } from '../../core/utils/errors';
 import { reply, script } from './helpers/stubProviders';
 import { globalLLMProviderHealth } from '../../core/safety/LLMProviderHealthRegistry';
+import { ToolExecutor } from '../../core/tools/ToolExecutor';
 
 let n = 0;
 const key = () => `k-budget-${++n}`;
@@ -455,12 +456,12 @@ describe('a spend budget on the GMI path', () => {
     const k = key();
     const s = script('openai', k, { replies: [reply.tools([{ id: 't1', name: 'lookup', args: {} }]), reply.text('Done.')] });
     const budget = new SpendBudget({ maxCostUSD: 1, unpriced: 'allow' });
-    // A capability list written as one string: the executor's capability check throws outside the tool's own catches.
+    // The executor's own pipeline throws, outside the tool's catches.
+    vi.spyOn(ToolExecutor.prototype, 'executeTool').mockRejectedValueOnce(new TypeError('capabilities.every is not a function'));
     const lookup = {
       name: 'lookup',
       description: 'Look up.',
       inputSchema: { type: 'object', properties: {} },
-      requiredCapabilities: 'search' as unknown as string[],
       execute: async () => ({ success: true, output: 'found' }),
     };
     const a = gmi({ provider: 'openai', model: 'stub-model', apiKey: k, instructions: 'Answer.', maxTokens: 100, budget, tools: [lookup] });

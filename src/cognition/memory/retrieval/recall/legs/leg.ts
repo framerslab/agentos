@@ -19,6 +19,8 @@ export interface LegQuery {
   minConfidence?: number;
   /** `CognitiveRetrievalOptions.timeRange.after`, on the trace's `createdAt`. */
   after?: number;
+  /** `CognitiveRetrievalOptions.timeRange.before`, on the trace's `createdAt`. */
+  before?: number;
   /** `CognitiveRetrievalOptions.usableFor`: every capability must be allowed by the trace's trust policy at `now`. */
   usableFor?: TrustCapability[];
   /** The leg's own limit, counted after the scope filter. */

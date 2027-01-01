@@ -1,5 +1,7 @@
 # Checkpointing and Time-Travel
 
+A sequential [`agency()`](./AGENCY_API.md#saved-runs-and-resume) can use the same checkpoint store as a workflow, mission or graph. Give the agency a `checkpointStore` to enable saving after each completed seat.
+
 The AgentOS Unified Orchestration Layer saves checkpoints, resumes a run after an interruption or a failure, and forks a run from a past checkpoint through the [`ICheckpointStore`](https://github.com/framerslab/agentos/blob/master/src/orchestration/checkpoint/ICheckpointStore.ts) interface. [`InMemoryCheckpointStore`](https://github.com/framerslab/agentos/blob/master/src/orchestration/checkpoint/InMemoryCheckpointStore.ts) is the default implementation. [`SqlCheckpointStore`](https://github.com/framerslab/agentos/blob/master/src/orchestration/checkpoint/SqlCheckpointStore.ts) keeps checkpoints in SQLite or Postgres through [`@framers/sql-storage-adapter`](https://www.npmjs.com/package/@framers/sql-storage-adapter), so a run resumes after the process that saved it has stopped. Pass either, or an implementation of your own, to `compile({ checkpointStore })`.
 
 ## ICheckpointStore
@@ -148,9 +150,34 @@ interface Checkpoint {
 }
 ```
 
-`state` holds the `input`, `scratch`, `artifacts` and `diagnostics` partitions; the `memory` partition is not saved. The runtime never sets `memorySnapshot`, and a resumed run starts with an empty memory view and fresh diagnostics. `pendingEdges` lists the edges a node chose when its checkpoint was taken after it ran, and is empty otherwise.
+`state` holds the `input`, `scratch`, `artifacts` and `diagnostics` partitions. The runtime never sets `memorySnapshot`, so a resumed run starts with an empty memory view. Diagnostics start fresh unless you pass a patch, which starts from the saved diagnostics. `pendingEdges` lists the edges a node chose when its checkpoint was taken after it ran, and is empty otherwise.
 
 `nodeResults` holds the results recorded when the checkpoint was saved: those of the nodes in `visitedNodes` and, in the checkpoint of a run that a node interrupted, that node's, as in the checkpoint saved before an expansion that came after a `write`, `external` or `human` node (see [The Checkpoint Before an Expansion](#the-checkpoint-before-an-expansion)). A result recorded later reaches only the checkpoints saved after it, so a resume or a fork from an earlier checkpoint runs the nodes after it again, and a human node among them asks again.
+
+## Runs `agency()` Saved
+
+Each save includes every completed seat in the current pass. A resume accepts the run id
+or its newest checkpoint id. Fork an older checkpoint to repeat later seats
+under a new run id. Graphs refuse agency records, and an agency refuses a
+graph's checkpoints, even when their names match.
+
+| Field | What the store holds |
+|---|---|
+| `id` | A new UUID for each checkpoint |
+| `graphId` | The first agency's name, or `__agency__` |
+| `runId` | The run's UUID |
+| `nodeId` | The last completed seat's name, or `__END__` when the run has ended |
+| `timestamp` | Epoch milliseconds, always later than the run's previous save |
+| `state.input` | The prepared prompt for this pass, including any schema hint, or `null` at the end |
+| `state.scratch['@framers/agentos/agency-run']` | `{ v: 1, mode, seats, next }`, or `{ v: 1, ended: true }` at the end |
+| `state.artifacts`, `state.diagnostics`, `nodeResults`, `visitedNodes`, `pendingEdges` | Empty collections and zero counts |
+
+`mode` is `generate` or `stream`. The ordered `seats` array holds the call
+records, including each seat's input, output, tool calls and usage. `next`
+names the seat where work continues or is `null` when only the final steps
+remain. Keep the reserved scratch key intact when patching a fork.
+The [agency guide](./AGENCY_API.md#saved-runs-and-resume) explains what a
+stop can repeat and how to request a new final approval.
 
 ## Checkpoint Policies
 
@@ -248,11 +275,23 @@ for await (const event of graph.stream(input)) {
 const result = await graph.resume(runId!);
 ```
 
-The same API applies to compiled `workflow()` and `mission()` graphs. The `resume()` of `AgentGraph` and `mission()` accepts a second `patch` argument and does not apply it; patch state with `fork()` instead. A mission refuses a run that visited a step it does not have. One with `style: 'llm'` takes only the runs it started itself, so after a restart give the mission the saved plan with `.planner({ plan })` ([Resuming a run](./MISSION_API.md#resuming-a-run)):
+On a compiled `AgentGraph` or `mission()`, pass a patch to continue the same run with a reviewer's answer. The runtime marks the suspended human step complete. A refusal holds a step back only where [a router reads the answer](../architecture/AGENT_GRAPH.md#humannode). A mission is a plain chain of steps and has none: leave it suspended when the answer is no.
 
 ```typescript
-const result = await workflow.resume(checkpointId);
-const result = await missionCompiled.resume(checkpointId);
+await graph.resume(runId!, { artifacts: { review: { approved: false } } });
+```
+
+`resume(id, patch)` merges the top-level fields of `input`, `scratch`, `artifacts` and `diagnostics` into a copy of the saved state before routing. As in `fork()`, a non-object value such as a text input replaces the partition. Other state fields are ignored. The original checkpoint stays intact, and the run keeps a copy of the patch, so changing your object afterwards changes nothing. The next checkpoint saves the change under the same run id. If the process stops before then, pass the patch again. A run that ends first, as one does when a refusal skips its last step, saves nothing more, and its latest checkpoint still holds the open question: keep the answer yourself.
+
+The patch applies to the checkpoint the id names. A run id names the run's latest one: where several people answer, or the run may have gone on, pass the exact checkpoint id the answer was given for (`checkpointId` on `checkpoint_saved`). A step that is complete does not run again, so an answer that comes once the router has run changes nothing: a refusal does not take `publish` back, and an approval after a refusal does not bring it back. To decide again, resume the checkpoint of the interrupt itself.
+
+ To keep the original run separate, use [`fork(checkpointId, patch)`](#time-travel-with-fork) and resume the new run id.
+
+A compiled `workflow()` takes only the id. A mission refuses a run that visited a step it does not have. One with `style: 'llm'` takes only the runs it started itself, so after a restart give the mission the saved plan with `.planner({ plan })` ([Resuming a run](./MISSION_API.md#resuming-a-run)).
+
+```typescript
+const workflowResult = await workflow.resume(checkpointId);
+const missionResult = await missionCompiled.resume(checkpointId);
 ```
 
 ## When a Save or an Edge Throws

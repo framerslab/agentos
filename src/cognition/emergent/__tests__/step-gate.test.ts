@@ -189,6 +189,19 @@ describe('ComposableToolBuilder with a gate', () => {
     expect(result.details).toMatchObject({ code: 'compose_needs_gate' });
   });
 
+  it('checks the final step before the first step runs for a direct caller', async () => {
+    const sent = vi.fn();
+    const tools = new Map<string, ITool>([['send', tool('send', true, sent)], ['read', tool('read', false)]]);
+    const builder = new ComposableToolBuilder(createStepGate({
+      resolve: (name) => tools.get(name),
+      permissionManager: { hasPersonaToolList: () => true, isExecutionAllowed: async ({ tool }) => ({ isAllowed: tool.name === 'send' }) },
+    }));
+    builder.bind({ sideEffectingTools: ['send'] });
+    const result = await builder.build('t', 't', {}, spec).execute({ text: 'hi' }, ctx);
+    expect(result.success).toBe(false);
+    expect(sent).not.toHaveBeenCalled();
+  });
+
   it('re-checks every step at every run, so a replaced step tool is caught', async () => {
     const tools = new Map<string, ITool>([
       ['send', tool('send', true)],

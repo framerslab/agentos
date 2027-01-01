@@ -10,6 +10,7 @@
  */
 import type { Agent } from '../../types.js';
 import type { CallMask, ChunkRedactor } from './redact.js';
+import { ownStreamOf, registerOwnStream, type OwnStream } from '../streamBuffer.js';
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null;
 
@@ -288,20 +289,39 @@ export function maskPartStream(parts: AsyncIterable<unknown>, mask: CallMask): A
  * @returns A result with the same members, masked.
  */
 export function maskStreamMembers<T extends object>(result: T, mask: CallMask): T {
-  const out: Record<string, unknown> = { ...(result as Record<string, unknown>) };
-  for (const [key, value] of Object.entries(result)) {
+  const out = {};
+  const masked = (promise: PromiseLike<unknown>, toolOutput = false): Promise<unknown> => {
+    const settled = Promise.resolve(promise).then(
+      (value) => (toolOutput ? mask.strings(value, true) : mask.strings(value)),
+      (error: unknown) => {
+        throw mask(error);
+      },
+    );
+    settled.catch(() => undefined);
+    return settled;
+  };
+  const read = (key: string): unknown => {
+    const value: unknown = Reflect.get(result, key);
     if (isAsyncIterable(value)) {
-      out[key] = key === 'textStream' || key === 'finalTextStream' ? maskTextStream(value, mask) : maskPartStream(value, mask);
-    } else if (isThenable(value)) {
-      const masked = Promise.resolve(value).then(
-        (settled) => (key === 'toolCalls' ? mask.strings(settled, true) : mask.strings(settled)),
-        (error: unknown) => {
-          throw mask(error);
-        },
-      );
-      masked.catch(() => undefined);
-      out[key] = masked;
+      if (key !== 'textStream' && key !== 'finalTextStream') return maskPartStream(value, mask);
+      const text = maskTextStream(value, mask);
+      const own = ownStreamOf(value);
+      if (own) {
+        registerOwnStream(text, {
+          parts: maskPartStream(own.parts, mask) as OwnStream['parts'],
+          answer: masked(own.answer) as Promise<string>,
+        });
+      }
+      return text;
     }
+    return isThenable(value) ? masked(value, key === 'toolCalls') : value;
+  };
+  for (const key of Object.keys(result)) {
+    // A custom getter can create a fresh promise. Leave it to the reader to ask for it.
+    const lazy = key === 'text' && Object.getOwnPropertyDescriptor(result, key)?.get;
+    Object.defineProperty(out, key, {
+      ...(lazy ? { get: () => read(key) } : { value: read(key), writable: true }), enumerable: true, configurable: true,
+    });
   }
   return out as T;
 }

@@ -241,7 +241,7 @@ const image = await generateImage({
 ### BFL, fal and MiniMax
 
 - **Black Forest Labs** (`bfl`, `BFL_API_KEY`): FLUX models such as `flux-pro-1.1` (default), `flux-pro-1.1-ultra` and `flux-dev`.
-- **fal** (`fal`, `FAL_API_KEY`): default `fal-ai/flux/dev`.
+- **fal** (`fal`, `FAL_API_KEY`): default `fal-ai/flux/dev`. Status polls and the result fetch stay on a custom `baseUrl`. A poll waits 60 seconds for its answer and is then made again while the job's time lasts; one that is under way when the time ends still counts. The submission and the result each wait up to 300 seconds.
 - **MiniMax** (`minimax`, `MINIMAX_API_KEY`): default `image-01`; options `promptOptimizer`, `width`, `height`. See [MiniMax images](https://github.com/framerslab/agentos/blob/master/docs/providers/minimax-images.md).
 
 ---
@@ -368,7 +368,7 @@ const image = await generateImage({
 
 ## Usage Tracking
 
-`usageLedger` records each call's tokens and cost to the usage ledger; `getRecordedAgentOSUsage()` reads them back as totals:
+`usageLedger` records the number of images returned and any tokens and cost the provider reports. With a new session id, this example records one call and one image.
 
 ```typescript
 import { generateImage, getRecordedAgentOSUsage } from '@framers/agentos';
@@ -388,10 +388,11 @@ const usage = await getRecordedAgentOSUsage({
 });
 
 console.log(usage.calls);      // 1
+console.log(usage.media?.images); // 1
 console.log(usage.costUSD);    // the cost the provider reported, 0 when it reports none
 ```
 
-The ledger records `promptTokens`, `completionTokens`, `totalTokens` and `costUSD`; the image count is on the result's `usage.totalImages`.
+The ledger sums image counts in `media.images` even when `promptTokens`, `completionTokens`, `totalTokens` and `costUSD` are all zero. The result of a single call gives its image count in `usage.totalImages`.
 
 ---
 

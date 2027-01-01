@@ -70,6 +70,14 @@
 
 import type { IAudioGenerator } from '../IAudioGenerator.js';
 import { ApiKeyPool } from '../../../../core/providers/ApiKeyPool.js';
+import {
+  REPLICATE_API_URL,
+  REPLICATE_VERSION_ID,
+  replicateRoute,
+  runReplicatePrediction,
+  type ReplicatePrediction,
+  type ReplicateRoute,
+} from '../../replicatePredictions.js';
 import type { MusicGenerateRequest, SFXGenerateRequest, AudioResult } from '../types.js';
 
 // ---------------------------------------------------------------------------
@@ -134,45 +142,8 @@ export interface ReplicateAudioProviderConfig {
 }
 
 // ---------------------------------------------------------------------------
-// Replicate API response types
-// ---------------------------------------------------------------------------
-
-/**
- * Shape of a Replicate prediction object returned by the API.
- * @internal
- */
-interface ReplicatePrediction {
-  /** Prediction identifier. */
-  id?: string;
-
-  /** Current status: 'starting', 'processing', 'succeeded', 'failed', 'canceled'. */
-  status?: string;
-
-  /** Generation output — typically a URL string or array of URLs. */
-  output?: unknown;
-
-  /** Error message on failure. */
-  error?: string;
-
-  /** Polling URLs. */
-  urls?: {
-    /** GET URL for polling this prediction's status. */
-    get?: string;
-  };
-}
-
-// ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-/**
- * Sleep for the specified number of milliseconds.
- * @param ms - Duration in milliseconds.
- * @internal
- */
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
 
 /**
  * Extract an audio URL from the Replicate prediction output.
@@ -186,7 +157,7 @@ function sleep(ms: number): Promise<void> {
  * @returns The audio URL string, or `undefined` if not found.
  * @internal
  */
-function extractAudioUrl(output: unknown): string | undefined {
+export function extractAudioUrl(output: unknown): string | undefined {
   if (typeof output === 'string') return output;
 
   if (Array.isArray(output)) {
@@ -259,38 +230,9 @@ const KNOWN_MODEL_INPUTS: Readonly<Record<string, ModelInputs>> = Object.freeze(
   },
 });
 
-/** A bare 64-character Replicate version id. */
-const VERSION_ID = /^[0-9a-f]{64}$/;
-
-/**
- * How a model id is sent to Replicate.
- * @internal
- */
-interface ReplicateRoute {
-  /** Path below the base URL. */
-  path: string;
-  /** `version` field of the body, when the route takes one. */
-  version?: string;
-  /** Model id reported in the result. */
-  reportedModel: string;
-}
-
-/**
- * Resolve a model id to its Replicate route (see the module's Model routing).
- * @param model - `owner/name`, `owner/name:version`, or a bare version id.
- * @internal
- */
-function resolveRoute(model: string): ReplicateRoute {
-  if (VERSION_ID.test(model) || model.includes(':')) {
-    // The caller chose this version, so the result names it.
-    return { path: '/predictions', version: model, reportedModel: model };
-  }
-  const name = MODEL_ALIASES[model] ?? model;
-  const pinned = REPLICATE_AUDIO_MODEL_VERSIONS[name];
-  if (pinned) {
-    return { path: '/predictions', version: `${name}:${pinned}`, reportedModel: name };
-  }
-  return { path: `/models/${name}/predictions`, reportedModel: name };
+/** Resolve an audio model with the provider's aliases and pinned versions. @internal */
+export function resolveRoute(model: string): ReplicateRoute {
+  return replicateRoute(model, { versions: REPLICATE_AUDIO_MODEL_VERSIONS, aliases: MODEL_ALIASES });
 }
 
 /**
@@ -387,7 +329,7 @@ export class ReplicateAudioProvider implements IAudioGenerator {
       baseURL:
         typeof config.baseURL === 'string' && config.baseURL.trim()
           ? config.baseURL.trim()
-          : 'https://api.replicate.com/v1',
+          : REPLICATE_API_URL,
       defaultMusicModel:
         single
         ?? (typeof config.defaultMusicModel === 'string' && config.defaultMusicModel.trim()
@@ -494,7 +436,7 @@ export class ReplicateAudioProvider implements IAudioGenerator {
     };
 
     // A format or seed the model has no input for is left to the model's default.
-    const name = VERSION_ID.test(model) ? '' : (MODEL_ALIASES[model] ?? model).split(':')[0];
+    const name = REPLICATE_VERSION_ID.test(model) ? '' : (MODEL_ALIASES[model] ?? model).split(':')[0];
     const known = KNOWN_MODEL_INPUTS[name] ?? GENERIC_INPUTS;
     if (request.durationSec !== undefined) {
       if (known.length === 'music_length_ms') {
@@ -537,16 +479,21 @@ export class ReplicateAudioProvider implements IAudioGenerator {
     route: ReplicateRoute,
     input: Record<string, unknown>,
   ): Promise<ReplicatePrediction> {
-    let prediction = await this._createPrediction(route, input);
-
-    // If the prediction hasn't reached a terminal state, poll for it.
-    if (
-      prediction.status
-      && !['succeeded', 'failed', 'canceled'].includes(prediction.status)
-      && prediction.urls?.get
-    ) {
-      prediction = await this._pollPrediction(prediction.urls.get);
-    }
+    const prediction = await runReplicatePrediction({
+      baseURL: this._config.baseURL,
+      path: route.path,
+      body: route.version ? { version: route.version, input } : { input },
+      scheme: 'Bearer',
+      apiKey: this.keyPool.next(),
+      waitSeconds: 60,
+      pollIntervalMs: this._config.pollIntervalMs,
+      timeoutMs: this._config.timeoutMs,
+      errors: {
+        create: (status, text) => new Error(`Replicate audio prediction submission failed (${status}): ${text}`),
+        poll: (status, text) => new Error(`Replicate audio prediction polling failed (${status}): ${text}`),
+        timeout: (ms) => new Error(`Replicate audio generation timed out after ${ms}ms.`),
+      },
+    });
 
     if (prediction.status === 'failed') {
       throw new Error(`Replicate audio generation failed: ${prediction.error ?? 'unknown error'}`);
@@ -556,83 +503,6 @@ export class ReplicateAudioProvider implements IAudioGenerator {
     }
 
     return prediction;
-  }
-
-  /**
-   * Create a new prediction on the route the model resolved to.
-   *
-   * @param route - Resolved Replicate route for the model.
-   * @param input - Model input parameters.
-   * @returns The prediction response (may or may not be completed).
-   *
-   * @throws {Error} If the HTTP request fails.
-   * @internal
-   */
-  private async _createPrediction(
-    route: ReplicateRoute,
-    input: Record<string, unknown>,
-  ): Promise<ReplicatePrediction> {
-    const body: Record<string, unknown> = route.version
-      ? { version: route.version, input }
-      : { input };
-
-    const response = await fetch(`${this._config.baseURL}${route.path}`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${this.keyPool.next()}`,
-        'Content-Type': 'application/json',
-        Prefer: 'wait=60',
-      },
-      body: JSON.stringify(body),
-    });
-
-    if (!response.ok) {
-      const errorText = await response.text();
-      throw new Error(`Replicate audio prediction submission failed (${response.status}): ${errorText}`);
-    }
-
-    return (await response.json()) as ReplicatePrediction;
-  }
-
-  /**
-   * Poll a prediction URL until it reaches a terminal state.
-   *
-   * @param url - The `prediction.urls.get` URL to poll.
-   * @returns The completed prediction object.
-   *
-   * @throws {Error} If polling fails or times out.
-   * @internal
-   */
-  private async _pollPrediction(url: string): Promise<ReplicatePrediction> {
-    const startedAt = Date.now();
-
-    while (Date.now() - startedAt < this._config.timeoutMs) {
-      const response = await fetch(url, {
-        headers: {
-          Authorization: `Bearer ${this.keyPool.next()}`,
-        },
-      });
-
-      if (!response.ok) {
-        const errorText = await response.text();
-        throw new Error(`Replicate audio prediction polling failed (${response.status}): ${errorText}`);
-      }
-
-      const prediction = (await response.json()) as ReplicatePrediction;
-
-      if (
-        !prediction.status
-        || ['succeeded', 'failed', 'canceled'].includes(prediction.status)
-      ) {
-        return prediction;
-      }
-
-      await sleep(this._config.pollIntervalMs);
-    }
-
-    throw new Error(
-      `Replicate audio generation timed out after ${this._config.timeoutMs}ms.`,
-    );
   }
 
   /**

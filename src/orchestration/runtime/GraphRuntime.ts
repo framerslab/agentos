@@ -26,6 +26,8 @@ import type {
   MissionGraphPatch,
 } from '../events/GraphEvent.js';
 import type { ICheckpointStore, Checkpoint } from '../checkpoint/ICheckpointStore.js';
+import { agencyRunOf } from '../checkpoint/agencyRun.js';
+import { patchCheckpointState } from '../checkpoint/patchState.js';
 import { StateManager, type ParallelBranchWrites } from './StateManager.js';
 import { NodeScheduler } from './NodeScheduler.js';
 import { NodeExecutor, type NodeExecutionResult } from './NodeExecutor.js';
@@ -968,14 +970,15 @@ export class GraphRuntime {
    *
    * @param graph - The same compiled graph that was originally invoked.
    * @param runOrCheckpointId - Either the original run id or an exact checkpoint id.
+   * @param patch - Fields to merge into a copy of the saved input, scratch, artifacts and diagnostics.
    * @returns The final `GraphState.artifacts` value after resumption completes.
    * @throws {Error} When no checkpoint exists for the given identifier.
    * @throws The error of a checkpoint save the store refuses, or of a conditional
    *   edge's function that throws, as {@link stream()} throws it.
    */
-  async resume(graph: CompiledExecutionGraph, runOrCheckpointId: string): Promise<unknown> {
+  async resume(graph: CompiledExecutionGraph, runOrCheckpointId: string, patch?: Partial<GraphState>): Promise<unknown> {
     let finalOutput: unknown;
-    for await (const event of this.streamResume(graph, runOrCheckpointId)) {
+    for await (const event of this.streamResume(graph, runOrCheckpointId, patch)) {
       if (event.type === 'run_end') finalOutput = event.finalOutput;
     }
     return finalOutput;
@@ -990,6 +993,7 @@ export class GraphRuntime {
    *
    * @param graph - Compiled execution graph to resume.
    * @param runOrCheckpointId - Either the original run id or an exact checkpoint id.
+   * @param patch - Fields to merge before routing. The next checkpoint saves them under the same run id.
    * @yields {GraphEvent} Runtime events in causal order from the checkpoint onward.
    * @throws {Error} When no checkpoint exists for the given identifier.
    * @throws The error of a checkpoint save the store refuses, or of a conditional
@@ -998,19 +1002,26 @@ export class GraphRuntime {
   async *streamResume(
     graph: CompiledExecutionGraph,
     runOrCheckpointId: string,
+    patch?: Partial<GraphState>,
   ): AsyncGenerator<GraphEvent> {
     const checkpoint =
       await this.config.checkpointStore.latest(runOrCheckpointId)
       ?? await this.config.checkpointStore.get(runOrCheckpointId);
     if (!checkpoint) throw new Error(`No checkpoint found for identifier ${runOrCheckpointId}`);
+    if (agencyRunOf(checkpoint) !== undefined) {
+      throw new Error(`Checkpoint "${checkpoint.id}" of run "${checkpoint.runId}" was saved by agency(); resume it with that agency's resume()`);
+    }
 
-    // Reconstruct graph state from the persisted snapshot.
+    // A store may return the snapshot it holds, with live values a node left in scratch (a voice transport): only the
+    // partitions a patch names are copied.
+    const saved = { ...checkpoint.state };
+    if (patch) patchCheckpointState(saved, patch);
     const stateManager = new StateManager(graph.reducers);
-    let state = stateManager.initialize(checkpoint.state.input);
-    state = {
-      ...state,
-      scratch: checkpoint.state.scratch as GraphState['scratch'],
-      artifacts: checkpoint.state.artifacts as GraphState['artifacts'],
+    const state: GraphState = {
+      ...stateManager.initialize(saved.input),
+      scratch: saved.scratch,
+      artifacts: saved.artifacts,
+      ...(patch ? { diagnostics: saved.diagnostics } : {}),
       visitedNodes: [...checkpoint.visitedNodes],
       iteration: checkpoint.visitedNodes.length,
     };

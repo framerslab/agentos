@@ -72,7 +72,7 @@ export function lexicalBackendOf(store: MemoryStore, lexical: ScopedLexicalIndex
  * (`MemoryStore.rowsCondition`): a store of a souled agent's mind reads the rows the mind filed alone.
  */
 export function scopeAndFilterSql(
-  q: Pick<LegQuery, 'scopes' | 'types' | 'after'>,
+  q: Pick<LegQuery, 'scopes' | 'types' | 'after' | 'before'>,
   store?: Pick<MemoryStore, 'rowsCondition'>,
 ): { sql: string; params: unknown[] } {
   const clauses = [`(${q.scopes.map(() => '(mt.scope = ? AND mt.scope_id = ?)').join(' OR ')})`];
@@ -89,6 +89,10 @@ export function scopeAndFilterSql(
   if (q.after != null) {
     clauses.push('mt.created_at >= ?');
     params.push(q.after);
+  }
+  if (q.before != null) {
+    clauses.push('mt.created_at <= ?');
+    params.push(q.before);
   }
   return { sql: clauses.join(' AND '), params };
 }

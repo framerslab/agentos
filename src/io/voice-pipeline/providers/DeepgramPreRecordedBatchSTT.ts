@@ -13,21 +13,13 @@
  */
 
 import type { ApiKeyPool, ApiKeyPoolConfig } from '../../../core/providers/ApiKeyPool.js';
-import { createDeepgramKeyPool, fetchWithDeepgramKey } from './deepgramKeyPool.js';
+import { DeepgramBatchSTTProvider } from '../../hearing/providers/DeepgramBatchSTTProvider.js';
 import type { IBatchSTT, BatchSTTConfig, BatchSTTResult } from '../types.js';
+import { timeLimitMs } from '../../../core/utils/timeLimit.js';
 import { EmptyTranscriptError } from './BatchSTTFallback.js';
 
 /** Injectable fetch for tests; defaults to the global. */
 type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
-
-interface DeepgramListenResponse {
-  metadata?: { duration?: number };
-  results?: {
-    channels?: Array<{
-      alternatives?: Array<{ transcript?: string }>;
-    }>;
-  };
-}
 
 /** Configuration for the Deepgram pre-recorded batch STT provider. */
 export interface DeepgramPreRecordedBatchSTTConfig {
@@ -58,56 +50,44 @@ export interface DeepgramPreRecordedBatchSTTConfig {
   fetchImpl?: FetchLike;
 }
 
-const DEFAULT_BASE_URL = 'https://api.deepgram.com/v1/listen';
 const DEFAULT_TIMEOUT_MS = 30_000;
 
+/** Transcribes a recorded clip and reports silence to the fallback chain. */
 export class DeepgramPreRecordedBatchSTT implements IBatchSTT {
   readonly providerId = 'deepgram-prerecorded';
-  private readonly keyPool: ApiKeyPool;
+  private readonly hearing: DeepgramBatchSTTProvider;
   private readonly model: string;
   private readonly language: string;
   private readonly smartFormat: boolean;
   private readonly mipOptOut: boolean;
-  private readonly baseUrl: string;
-  private readonly timeoutMs: number;
-  private readonly fetchImpl: FetchLike;
 
   constructor(config: DeepgramPreRecordedBatchSTTConfig) {
-    this.keyPool = createDeepgramKeyPool(config.apiKey, config.keyPool, { baseUrl: config.baseUrl, endpoint: 'listen', fetchImpl: config.fetchImpl });
+    this.hearing = new DeepgramBatchSTTProvider({
+      apiKey: config.apiKey,
+      keyPool: config.keyPool,
+      endpoint: config.baseUrl,
+      timeoutMs: timeLimitMs(config.timeoutMs, DEFAULT_TIMEOUT_MS),
+      fetchImpl: config.fetchImpl as typeof fetch,
+    });
     this.model = config.model ?? 'nova-3';
     this.language = config.language ?? 'en';
     this.smartFormat = config.smartFormat ?? true;
     this.mipOptOut = config.mipOptOut === true;
-    this.baseUrl = config.baseUrl ?? DEFAULT_BASE_URL;
-    this.timeoutMs = config.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-    this.fetchImpl = config.fetchImpl ?? ((input, init) => fetch(input, init));
   }
 
   async transcribe(audio: Buffer, config?: BatchSTTConfig): Promise<BatchSTTResult> {
     const mimeType = config?.mimeType ?? 'audio/webm';
-    const params = new URLSearchParams({
+    const query: Record<string, string> = {
       model: config?.model ?? this.model,
       language: config?.language ?? this.language,
+    };
+    if (this.smartFormat) query.smart_format = 'true';
+    if (this.mipOptOut) query.mip_opt_out = 'true';
+    const data = await this.hearing.listen(audio, {
+      query,
+      mimeType,
+      formatError: (status, body) => `deepgram_http_${status}${body ? `: ${body.slice(0, 240)}` : ''}`,
     });
-    if (this.smartFormat) params.set('smart_format', 'true');
-    if (this.mipOptOut) params.set('mip_opt_out', 'true');
-    const url = `${this.baseUrl}?${params.toString()}`;
-
-    const res = await fetchWithDeepgramKey(
-      this.keyPool,
-      (key) => this.fetchImpl(url, {
-        method: 'POST',
-        headers: {
-          Authorization: `Token ${key}`,
-          'Content-Type': mimeType,
-        },
-        body: audio as unknown as BodyInit,
-        signal: AbortSignal.timeout(this.timeoutMs),
-      }),
-      (status, body) => `deepgram_http_${status}${body ? `: ${body.slice(0, 240)}` : ''}`,
-    );
-
-    const data = (await res.json()) as DeepgramListenResponse;
     const transcript = (data.results?.channels?.[0]?.alternatives?.[0]?.transcript ?? '').trim();
     if (!transcript) {
       throw new EmptyTranscriptError(this.providerId);

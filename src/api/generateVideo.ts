@@ -425,6 +425,7 @@ export async function generateVideo(opts: GenerateVideoOptions): Promise<Generat
   const startedAt = Date.now();
   let metricStatus: 'ok' | 'error' = 'ok';
   let metricUsage: VideoResult['usage'];
+  let videoCount = 0;
   let metricProviderId: string | undefined;
   let metricModelId: string | undefined;
 
@@ -536,6 +537,9 @@ export async function generateVideo(opts: GenerateVideoOptions): Promise<Generat
       }
 
       metricUsage = result.usage;
+      videoCount = result.videos.length;
+      // The provider that answered, which a fallback can make another than the first asked.
+      metricProviderId = result.providerId ?? metricProviderId;
       metricModelId = result.modelId;
       span?.setAttribute('agentos.api.videos_count', result.videos.length);
 
@@ -566,10 +570,10 @@ export async function generateVideo(opts: GenerateVideoOptions): Promise<Generat
       await recordAgentOSUsage({
         providerId: metricProviderId,
         modelId: metricModelId,
-        usage: metricUsage
+        usage: metricStatus === 'ok'
           ? {
-              totalTokens: metricUsage.totalVideos,
-              costUSD: metricUsage.totalCostUSD,
+              media: { videos: videoCount },
+              costUSD: metricUsage?.totalCostUSD,
             }
           : undefined,
         options: {

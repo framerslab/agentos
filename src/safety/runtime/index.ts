@@ -51,12 +51,14 @@ export {
   InMemorySpendDayStore,
   beginOperationRun,
   endOperationRun,
+  maxCallMicro,
   minutesMicro,
   releaseExpiredSpend,
   releaseSpend,
   renewOperationRun,
   reserveOperationSpend,
   reserveSpend,
+  settledCallMicro,
   settledTokensMicro,
   toMicro,
   tokensMicro,
@@ -96,12 +98,13 @@ export type { AnthropicModelPrice } from '../../core/llm/providers/implementatio
 export {
   MAX_COST_TOKENS_PER_MESSAGE,
   MAX_COST_TOOL_USE_TOKENS,
+  costOfUsageUSD,
   estimateMaxCallCostUSD,
   maxInputTokens,
   modelPricing,
   registerModelPricing,
 } from '../../api/runtime/modelPricing.js';
-export type { MaxCostRequest, ModelPrice, ModelPriceTable, ModelPriceTier } from '../../api/runtime/modelPricing.js';
+export type { MaxCostRequest, ModelPrice, ModelPriceTable, ModelPriceTier, UsageForCost } from '../../api/runtime/modelPricing.js';
 export {
   DEEPGRAM_PRE_RECORDED_PRICING,
   DEEPGRAM_STREAMING_PRICING,

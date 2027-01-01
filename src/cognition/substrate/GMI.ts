@@ -47,6 +47,7 @@ import {
   IPersonaDefinition,
   PersonaRagConfigIngestionTrigger, // Ensure this type definition exists and is correctly imported
 } from './personas/IPersonaDefinition';
+import { copyPersonaToolIds } from './personas/personaNormalization';
 import { hardLimitsBlock, HARD_LIMITS_PRIORITY } from './personas/hardLimits';
 import { applyTraitOverlay, droppedTraitPatchWarning, PERSONALITY_PROMPT_PRIORITY, renderPersonalitySection } from './personas/personalityPrompt';
 import type { GuardedMemoryWrite, ILearnerSession, ToolLearningContext, TurnScopes } from '../learning/types.js';
@@ -62,6 +63,8 @@ import { customModelParamsAsSent } from '../../core/llm/providers/openrouter-onl
 import { cliConversationOverheadTokensOf, cliToolPromptOf, cliUserMessageTextOf, escapeCliText, isCliTextProvider } from '../../core/llm/providers/cliRequestText';
 import type { ZodType } from 'zod';
 import type { CompletionAttempt, CompletionOutcome, CompletionResolution, CompletionRoute } from '../../api/runtime/completionGateway.js';
+import { stepGap } from '../../api/runtime/stepText.js';
+import { gmiTurnFinishReason } from '../../api/runtime/gmiFinishReason.js';
 import { checkStructuredReply, resolveStructuredReply, STRUCTURED_REPLY_REFUSED_ISSUE, structuredRepairMessage, StructuredReplyConfigError, type StructuredReplyOutput } from '../../api/runtime/structuredReply.js';
 import type { AgencyLaunchFrame } from '../../api/runtime/agencyLaunch/types';
 import { hostApplicationNote } from '../../api/runtime/applicationNote.js';
@@ -93,6 +96,8 @@ import { MetapromptExecutor } from './MetapromptExecutor';
 import { feedbackTraceMessage, type NormalizedUserFeedback } from './userFeedback';
 import { resolveReasoningTraceLimits, type ReasoningTraceLimits } from './reasoningTraceLimits';
 import { settlesWithin, shutdownTimeoutOrDefault } from './shutdownBound';
+import { turnStepLimit } from './stepLimit';
+import { asAbortSignal, untilAborted } from '../../core/utils/untilAborted.js';
 import { FORGE_TRACE_HOOK_BOUND_MS } from '../emergent/ForgeTrace.js';
 import { turnContentText } from './turnContent';
 import { matchingUtterances } from '../memory/retrieval/recall/lexical.js';
@@ -186,7 +191,6 @@ const FORWARDED_COMPLETION_OPTION_KEYS = [
   'stopSequences', 'responseFormat', 'toolChoice',
 ] as const;
 
-/** The forwarded completion options `source` sets; unset keys are left out so a later layer can fill them. */
 /**
  * A request option as JSON, for its token count.
  *
@@ -203,6 +207,23 @@ function jsonOrEmpty(value: unknown): string {
   }
 }
 
+/** The name required by a provider's function choice, if it specifies one. */
+function namedToolChoice(choice: unknown): string | undefined {
+  if (typeof choice === 'string') return ['auto', 'none', 'required', 'any'].includes(choice) ? undefined : choice;
+  const tool = choice as { function?: { name?: unknown }; name?: unknown } | undefined;
+  const name = tool?.function?.name ?? tool?.name;
+  return typeof name === 'string' ? name : undefined;
+}
+
+/** An allowed_tools choice can carry the function list directly or under allowed_tools. */
+function toolChoiceNames(choice: unknown): string[] {
+  const value = choice as { type?: string; allowed_tools?: { tools?: unknown }; tools?: unknown } | undefined;
+  const tools = value?.type === 'allowed_tools' ? value.allowed_tools?.tools ?? value.tools : undefined;
+  return (Array.isArray(tools) ? tools : [choice]).map(namedToolChoice)
+    .filter((name): name is string => name !== undefined);
+}
+
+/** Pick only the options this source sets so the provider can supply its defaults. */
 function pickCompletionOptions(source: Record<string, unknown> | undefined): Partial<ModelCompletionOptions> {
   const picked: Record<string, unknown> = {};
   if (!source) return picked;
@@ -350,13 +371,6 @@ function breaksLifetimeOrder(
     }
   }
   return false;
-}
-
-/** `value` when it is an abort signal: an object that takes abort listeners. */
-function asAbortSignal(value: unknown): AbortSignal | undefined {
-  return value && typeof value === 'object' && typeof (value as AbortSignal).addEventListener === 'function'
-    ? (value as AbortSignal)
-    : undefined;
 }
 
 /** `value` when it is a usage report as a provider gives one: an object with a numeric token count. */
@@ -683,6 +697,9 @@ export class GMI implements IGMI {
    */
   private lastTurnInput: ChatMessage | undefined;
 
+  /** @inheritdoc */
+  public lastTurnEndedAt: number | undefined;
+
   /** The learner session the host passed (`GMIBaseConfig.learning`), when its learning option is on. */
   private learnerSession: ILearnerSession | undefined;
 
@@ -966,7 +983,7 @@ export class GMI implements IGMI {
     if (!this.isInitialized || !this.activePersona) {
       throw new GMIError("GMI is not properly initialized or has no active persona.", GMIErrorCode.NOT_INITIALIZED);
     }
-    return this.activePersona;
+    return copyPersonaToolIds(this.activePersona);
   }
 
   /** @inheritdoc */
@@ -2618,7 +2635,9 @@ export class GMI implements IGMI {
       // break in sync with LoopController's maxIterations concept.
       // -------------------------------------------------------------------
       let safetyBreak = 0;
-      const maxToolLoopIterations = this.config.maxToolLoopIterations ?? 5;
+      const maxToolLoopIterations = turnStepLimit(this.config.maxToolLoopIterations, turnInput.metadata?.options?.maxToolCallIterations);
+      let lastStep: StepFinishedChunkPayload | undefined;
+      let lastStepCalledTools = false;
       const checkTurnReply = turnInput.metadata?.onTurnReply;
       let replyCheck: Awaited<ReturnType<NonNullable<typeof checkTurnReply>>> | undefined;
       let schemaRepairPrompt: string | undefined;
@@ -2651,6 +2670,7 @@ export class GMI implements IGMI {
       const pinnedStaticPrefixMaxTokens = strictPrefix ? this.memoryBridge?.staticPrefixMaxTokens() : undefined;
       let turnRetrievedContext = continuedTurnContext ?? "";
       main_processing_loop: while (safetyBreak < maxToolLoopIterations || schemaRepairPrompt !== undefined) {
+        if (stop.signal.aborted) break;
         safetyBreak++;
         let augmentedContextFromRAG = turnRetrievedContext;
         const injectedLongTermMemoryContext =
@@ -2680,7 +2700,12 @@ export class GMI implements IGMI {
                   strategy: strategyMap[ragCfg.defaultRetrievalStrategy] ?? 'similarity',
                 }),
             };
-            const ragResult = await this.retrievalAugmentor.retrieveContext(currentQueryForRag, retrievalOptions);
+            // A stop ends the wait, not the retrieval, which takes no signal.
+            const ragResult = await untilAborted(
+              this.retrievalAugmentor.retrieveContext(currentQueryForRag, retrievalOptions), stop.signal,
+            ).catch((error: unknown) => {
+              throw stop.signal.aborted ? new GMIError('Turn aborted before it committed.', GMIErrorCode.LLM_PROVIDER_ERROR, { turnId }) : error;
+            });
             augmentedContextFromRAG = ragResult.augmentedContext;
             turnRetrievedContext = augmentedContextFromRAG ?? "";
             lastRagSources = ragResult.retrievedChunks;
@@ -2882,6 +2907,14 @@ export class GMI implements IGMI {
             throw new GMIError("Could not determine modelId for LLM call.", GMIErrorCode.CONFIGURATION_ERROR, { turnId });
         }
 
+        // Turn options take precedence over persona defaults.
+        const turnOptions = (turnInput.metadata?.options ?? {}) as Record<string, unknown>;
+        const personaOptions = (this.activePersona.defaultModelCompletionOptions ?? {}) as Record<string, unknown>;
+        const completion = { ...pickCompletionOptions(personaOptions), ...pickCompletionOptions(turnOptions) };
+        const choice = (turnOptions.toolChoice as ModelCompletionOptions['toolChoice'])
+          ?? (personaOptions.toolChoice as ModelCompletionOptions['toolChoice']) ?? 'auto';
+        const restricted = this.toolOrchestrator.hasPersonaToolList?.(this.activePersona.id);
+        const forced = restricted ? [choice, completion.customModelParams?.tool_choice].flatMap(toolChoiceNames) : [];
         const plannedToolFailureMode =
           turnInput.metadata?.executionPolicy?.toolFailureMode === 'fail_closed'
             ? 'fail_closed'
@@ -2892,35 +2925,43 @@ export class GMI implements IGMI {
             : 'all';
         const capabilityDiscoveryResult = turnInput.metadata?.capabilityDiscovery?.result;
 
-        let toolsForLLM = schemaRepairPrompt !== undefined ? [] : await this.toolOrchestrator.listAvailableTools({
+        const caller = {
           personaId: this.activePersona.id,
           personaCapabilities: this.activePersona.allowedCapabilities || [],
           userContext: this.currentUserContext,
-        });
+        };
+        let toolsForLLM = schemaRepairPrompt !== undefined ? [] : await this.toolOrchestrator.listAvailableTools(caller);
         if (
           schemaRepairPrompt === undefined &&
+          forced.length === 0 &&
           plannedToolSelectionMode === 'discovered' &&
           capabilityDiscoveryResult &&
           typeof this.toolOrchestrator.listDiscoveredTools === 'function'
         ) {
           const discoveredTools = await this.toolOrchestrator.listDiscoveredTools(
             capabilityDiscoveryResult,
-            {
-              personaId: this.activePersona.id,
-              personaCapabilities: this.activePersona.allowedCapabilities || [],
-              userContext: this.currentUserContext,
-            },
+            caller,
           );
           if (discoveredTools.length > 0) {
             toolsForLLM = discoveredTools;
           }
         }
 
-        // Every completion option the persona and the turn set, the turn's
-        // over the persona's; one neither sets is not sent, so the provider's
-        // default applies. Tools, user and streaming are the GMI's.
-        const turnOptions = (turnInput.metadata?.options ?? {}) as Record<string, unknown>;
-        const personaOptions = (this.activePersona.defaultModelCompletionOptions ?? {}) as Record<string, unknown>;
+        if (schemaRepairPrompt === undefined) {
+          let catalog: Set<string> | undefined;
+          for (const name of forced) {
+            if (toolsForLLM.some((tool) => tool.name === name)) continue;
+            // A seat can inherit a choice for a tool in the shared registry but outside its own catalog.
+            catalog ??= new Set((await this.toolOrchestrator.listAvailableTools()).map((tool) => tool.name));
+            if (!catalog.has(name)) continue;
+            const tool = await this.toolOrchestrator.getTool(name);
+            if (!tool) continue;
+            const permission = await this.toolOrchestrator.checkToolPermission?.({ ...caller, tool });
+            if (permission?.isAllowed === false && permission.details?.checkType === 'personaToolIds') {
+              throw new GMIError(`Tool choice '${name}' is unavailable to persona '${this.activePersona.id}'.`, GMIErrorCode.PERMISSION_DENIED);
+            }
+          }
+        }
         // The provider's end-user field: the host's choice when the turn names one
         // (null sends none), else the turn's user.
         const providerUserId = withholdsUserId
@@ -2931,8 +2972,7 @@ export class GMI implements IGMI {
         // The tool catalog precedes the system prefix on the wire. Never sort the host's array in place.
         toolsForLLM = [...toolsForLLM].sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
         const llmOptions: ModelCompletionOptions = {
-          ...pickCompletionOptions(personaOptions),
-          ...pickCompletionOptions(turnOptions),
+          ...completion,
           promptCacheSessionId: (turnOptions.promptCacheSessionId as string | undefined)
             ?? (personaOptions.promptCacheSessionId as string | undefined)
             ?? turnInput.sessionId ?? this.reasoningTrace?.sessionId,
@@ -2944,12 +2984,20 @@ export class GMI implements IGMI {
           tools: toolsForLLM.length > 0 ? toolsForLLM.map(t => ({ type: "function", function: { name: t.name, description: t.description, parameters: t.inputSchema }})) : undefined,
           // Only with tools: OpenAI rejects a tool_choice on a request that offers none
           // (HTTP 400, "'tool_choice' is only allowed when 'tools' are specified").
-          toolChoice: toolsForLLM.length > 0
-            ? ((turnOptions.toolChoice as ModelCompletionOptions['toolChoice']) ?? (personaOptions.toolChoice as ModelCompletionOptions['toolChoice']) ?? "auto")
-            : undefined,
+          toolChoice: toolsForLLM.length > 0 ? choice : undefined,
           ...(providerUserId ? { userId: providerUserId } : {}),
           stream: true,
         };
+        // Only a restricted persona needs the runtime catalog to take precedence over the host's.
+        const custom = completion.customModelParams;
+        if (restricted && custom && typeof custom === 'object' && ('tools' in custom || 'tool_choice' in custom)) {
+          const { tools: _tools, ...params } = custom;
+          const missingChoice = 'tools' in custom && toolChoiceNames(params.tool_choice).some(
+            (name) => !toolsForLLM.some((tool) => tool.name === name),
+          );
+          if (!toolsForLLM.length || missingChoice) delete params.tool_choice;
+          llmOptions.customModelParams = params;
+        }
         // A schema travels to the gateway, which lowers it per hop; it is not a provider option.
         const responseSchema = (turnOptions.responseSchema as ZodType | undefined) ?? structuredReply?.zod;
         const schemaName = (turnOptions.schemaName as string | undefined) ?? (structuredReply && responseSchema === structuredReply.zod ? structuredReply.name : undefined);
@@ -3197,7 +3245,7 @@ export class GMI implements IGMI {
           stepMemoryContextText = hopMemoryText || undefined;
           // Asked per hop: a fallback hop to another provider or model rebuilds the prompt for its own target, and
           // with the options the gateway sends that hop (a fallback entry's own `cache` replaces the turn's there).
-          const systemCacheMarker = systemCacheMarkerFor(modelTargetInfo, hopOptions);
+          const systemCacheMarker = systemCacheMarkerFor(modelTargetInfo, restricted && !gateway ? completion : hopOptions);
           const hopComponents: PromptComponents = {
             ...hopBase,
             ...(systemCacheMarker ? { systemCacheMarker } : {}),
@@ -3398,6 +3446,8 @@ export class GMI implements IGMI {
             if (!provider) {
                 throw new GMIError(`LLM Provider '${modelTargetInfo.providerId}' not found or not initialized.`, GMIErrorCode.LLM_PROVIDER_UNAVAILABLE);
             }
+            // Preparation can outlast the turn. A direct provider may send even with an aborted signal.
+            if (stop.signal.aborted) break main_processing_loop;
             attempt = provider.generateCompletionStream(modelTargetInfo.modelId, sendMessages, sendOptions);
           }
           this.addTraceEntry(ReasoningEntryType.LLM_CALL_START, `Streaming from ${modelTargetInfo.modelId}${resolution ? ` (hop ${resolution.hop})` : ''}. Tools: ${toolsForLLM.length}.`);
@@ -3463,7 +3513,6 @@ export class GMI implements IGMI {
 
               if (chunk.responseTextDelta) {
                 currentIterationTextResponse += chunk.responseTextDelta;
-                aggregatedResponseText += chunk.responseTextDelta; // Aggregate for final output
                 if (!structuredReply || structuredReply.streamDeltas) {
                   yield this.createOutputChunk(turnInput.interactionId, GMIOutputChunkType.TEXT_DELTA, chunk.responseTextDelta, { usage: chunk.usage });
                 }
@@ -3512,7 +3561,6 @@ export class GMI implements IGMI {
               // A provider that sends no deltas: its final content is the step's text, emitted once.
               if (chunk.isFinal && !textDeltaEmitted && typeof choice?.message?.content === 'string' && choice.message.content.length > 0) {
                 currentIterationTextResponse = choice.message.content;
-                aggregatedResponseText += choice.message.content;
                 if (!structuredReply || structuredReply.streamDeltas) {
                   yield this.createOutputChunk(turnInput.interactionId, GMIOutputChunkType.TEXT_DELTA, choice.message.content, { usage: chunk.usage });
                 }
@@ -3617,6 +3665,11 @@ export class GMI implements IGMI {
           stepCacheDiagnostics = { previousMessageId: typeof responseId === 'string' && responseId.length > 0 ? responseId : null };
         }
 
+        if (currentIterationTextResponse) {
+          if (!structuredReply) aggregatedResponseText += stepGap(aggregatedResponseText, currentIterationTextResponse);
+          aggregatedResponseText += currentIterationTextResponse;
+        }
+
         // The step boundary: the step's own text, finish reason, hop and usage.
         const stepPayload: StepFinishedChunkPayload = {
           stepIndex: safetyBreak - 1,
@@ -3639,6 +3692,8 @@ export class GMI implements IGMI {
           ...(stepMemoryContextText ? { memoryContext: stepMemoryContextText } : {}),
           ...(stepHasConfiguredFormat ? { responseFormat: stepResponseFormat } : {}),
         };
+        lastStep = stepPayload;
+        lastStepCalledTools = currentIterationToolCallRequests.length > 0;
         yield this.createOutputChunk(turnInput.interactionId, GMIOutputChunkType.STEP_FINISHED, stepPayload, {
           ...(stepFinishReason ? { finishReason: stepFinishReason } : {}),
           ...(stepUsage ? { usage: stepUsage } : {}),
@@ -3848,6 +3903,8 @@ export class GMI implements IGMI {
           aggregatedResponseText = replyCheck.text;
           if (currentIterationToolCallRequests.length === 0) assistantMessage.content = replyCheck.text || null;
         }
+        // A stopped turn leaves no reply for the next turn to read.
+        if (stop.signal.aborted) break main_processing_loop;
         if (currentIterationToolCallRequests.length === 0) {
           this.conversationHistoryManager.push(assistantMessage);
           turnMessages.push(assistantMessage);
@@ -3967,6 +4024,7 @@ export class GMI implements IGMI {
       const finalTurnOutput: GMIOutput = {
         isFinal: true,
         responseText: aggregatedResponseText || null,
+        finishReason: gmiTurnFinishReason(lastStep, lastStepCalledTools),
         toolCalls: aggregatedToolCalls.length > 0 ? aggregatedToolCalls : undefined,
         uiCommands: aggregatedUiCommands.length > 0 ? aggregatedUiCommands : undefined, // Assuming GMI can populate these
         usage: aggregatedUsage,
@@ -3984,14 +4042,15 @@ export class GMI implements IGMI {
       return finalTurnOutput; // Return the aggregated output
 
     } catch (error: any) {
-      // A GMIError keeps its code (an in-band provider error stays
-      // LLM_PROVIDER_ERROR); anything else is a processing error.
-      const gmiError = createGMIErrorFromError(
-        error,
-        error instanceof GMIError ? error.code : GMIErrorCode.GMI_PROCESSING_ERROR,
-        { turnId },
-        `Error in GMI turn '${turnId}'.`,
-      );
+      const reason = !committed && callerSignal?.aborted ? callerSignal.reason : undefined;
+      const gmiError = reason instanceof GMIError && reason.code === GMIErrorCode.TIMEOUT
+        ? reason
+        : createGMIErrorFromError(
+            error,
+            error instanceof GMIError ? error.code : GMIErrorCode.GMI_PROCESSING_ERROR,
+            { turnId },
+            `Error in GMI turn '${turnId}'.`,
+          );
       // A failed turn takes no sentiment result: the host may start its next turn while this stream waits at the
       // error chunk below, before the finally runs.
       if (!sentimentSettled) sentimentAbandoned = true;
@@ -4014,6 +4073,7 @@ export class GMI implements IGMI {
         ...(turnHistoryOmitted ? { historyOmitted: turnHistoryOmitted } : {}),
       };
     } finally {
+      this.lastTurnEndedAt = Date.now();
       // An analysis the turn did not wait for applies nothing once the turn ends.
       if (!sentimentSettled) sentimentAbandoned = true;
       // The turn's work is done: shutdown() stops waiting for it, and the

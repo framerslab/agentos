@@ -154,6 +154,7 @@ own orchestrator and reach into agentos for the lower-level primitives
 5. [Models, Providers and Keys per Agent](#models-providers-and-keys-per-agent)
 6. [Model Pools, Seating and the Panel Strategy](#model-pools-seating-and-the-panel-strategy)
 7. [Orchestration Strategies](#orchestration-strategies)
+   - [Saved Runs and Resume](#saved-runs-and-resume)
 8. [Adaptive Mode](#adaptive-mode)
 9. [Emergent Agent Creation](#emergent-agent-creation)
 10. [Human-in-the-Loop (HITL)](#human-in-the-loop-hitl)
@@ -229,8 +230,9 @@ with the agency's `tools`. Nothing else is inherited: `effort`, `thinking`,
 agency-level `effort`, `thinking` and `maxTokens` reach neither the seats nor
 the chair. Agency-level `instructions`
 go to the chair (parallel), the judge (debate) and the coordinator
-(hierarchical). `output` is read at the agency level only: its schema is
-applied to the final text, and a seat's own `output` has no effect. A
+(hierarchical). The agency applies its [output schema](#structured-output-with-zod)
+to the final text or, in a sequential or graph stream, to the last seat's
+answer. A seat's own `output` has no effect. A
 pre-built `agent()` in the roster runs as it is and inherits nothing. The
 agency's `hitl.approvals.beforeTool` list is not copied into any seat: it is
 enforced per call, on config seats and pre-built seats alike (see
@@ -594,6 +596,8 @@ progressive refinement chain. An agent its approver rejects is skipped, as is
 a nested agency that no seat of its own answered: neither adds a call record,
 and the next agent's input and the run's text stay as they were.
 
+To [save and resume a sequential run](#saved-runs-and-resume), pass a `checkpointStore` to `agency()`.
+
 ```typescript
 const pipeline = agency({
   provider: 'openai', model: 'gpt-6.2-sol',
@@ -861,9 +865,183 @@ available via:
 - `stream.finalTextStream`
 - `final-output` events on `stream.fullStream`
 
-Use `textStream` for low-latency token UX and `finalTextStream` when the client
-must only ever see the approved answer. See
-[Streaming Semantics](../architecture/STREAMING_SEMANTICS.md) for the exact contract.
+Use `textStream` to display tokens as they arrive and `finalTextStream` to
+show only the approved answer. In a [graph stream](../architecture/STREAMING_SEMANTICS.md#guarantees),
+a failed provider call from a built-in seat emits an `error` naming the seat
+and then its `agent-end` in `fullStream`. The graph keeps the record and
+continues with the text so far. If a seat throws or cannot be built, the
+stream ends after those parts. The outer stream does not repeat error
+parts from calls inside a nested team.
+
+---
+
+## Saved Runs and Resume
+
+A sequential agency can save the run after each seat answers. If the editor's
+request fails after the researcher and writer finish, another process can pick
+up at the editor. Here `db` is your open database connection, and `jobs` keeps
+the run id for a job your application owns.
+
+```typescript
+import { agency } from '@framers/agentos';
+import { SqlCheckpointStore } from '@framers/agentos/orchestration/checkpoint';
+
+let runId: string | undefined;
+const store = new SqlCheckpointStore({ db });
+const build = () => agency({
+  name: 'release-notes',
+  provider: 'openai', model: 'gpt-6.2-sol',
+  agents: {
+    researcher: { instructions: 'Gather the facts.' },
+    writer:     { instructions: 'Write the notes.' },
+    editor:     { instructions: 'Edit for clarity.' },
+  },
+  on: { agentStart: event => { runId = event.runId; } },
+  checkpointStore: store,
+});
+
+try {
+  await build().generate('Write the notes for v2.', { store: false });
+} catch (error) {
+  const latest = runId && await store.latest(runId);
+  if (!latest || latest.nodeId === '__END__') throw error;
+  await jobs.set(jobId, latest.runId);
+}
+```
+
+When the provider is available again, the recovery worker opens the same
+database and rebuilds the team. It passes the retention setting again.
+
+```typescript
+const id = await jobs.get(jobId);
+const result = await build().resume(id, { store: false });
+result.agentCalls.map(call => call.agent); // researcher, writer, editor
+```
+
+The result carries `runId`. For a call that might reject, capture it in
+`agentStart` before any seat runs. With `stream()`, read `stream.runId` as soon
+as the call returns. Check that the run belongs to the caller before resuming
+it. Knowing an id grants no permission.
+
+Pass the run id or its newest checkpoint id to `resume()`. It returns a result
+even for a run started with `stream()`. In that case the remaining seats stream
+and the result joins all the seats' text in order. For `generate()` it uses the
+last answer. A saved stream keeps the last seat's answer separately when it
+differs from the recorded output. Older checkpoints use the recorded output.
+A resume applies the [current schema](#structured-output-with-zod) once.
+Only an initial call can retry the whole roster with a revised prompt.
+Before any callback runs, `resume()` rejects a record that lists a completed
+seat twice or has missing or nonnumeric usage counts.
+
+### What a crash or a stop can repeat
+
+| When the call stopped | What a resume does |
+|---|---|
+| Before the first save | Refuses the id. Start a new call. A run with no completed seats has no record. |
+| While a seat awaited approval, ran, failed or awaited its save | Asks again and repeats the unsaved work, including model and tool calls. |
+| When the store refused a seat's save | Runs the seat again. You pay for it again. |
+| After the last seat's save and before the end was saved | Calls no seat. Applies the final checks and asks for final approval again. |
+| During a validation retry, before its first save | Finishes the previous pass. |
+| After the end was saved, even if the caller missed the result | Refuses the id. Fork the checkpoint before the end to submit the text for approval again. |
+
+Run only one call of a run at a time, including the initial call. Wait for
+it to settle before resuming. There is no lock, so two concurrent calls can
+both pay for the remaining seats. Leaving a stream's loop lets the run
+continue. Use `abortSignal` to stop it. The agency checks the signal before
+each seat and before asking for final approval. If the signal fires while
+the approver is deciding, the agency still acts on the answer and saves the
+end of the run.
+
+With a store, a failed seat ends the call even under `stream()`. A custom
+seat can report a failed stream by throwing, rejecting its `text`, `usage`,
+`toolCalls`, `provider`, `model`, `finishReason` or `fallback` promise, or
+returning the finish reason `error`. A model refusal
+or an answer cut short with `length`, `content_filter` or `tool-calls` counts
+as an answer. The next seat receives it, and its record keeps the finish
+reason. To repeat that seat, fork the preceding checkpoint if one exists.
+Make tools safe to repeat, just as you would a graph's `write` node.
+
+### Which settings apply
+
+A resume uses the agency you resume with and the options you pass to it.
+The store saves none of the first call's options, guards, approvals, keys
+or budget. Nothing compares them. Pass again what should still apply.
+Only sequential agencies accept a store. An implicit graph from `dependsOn`
+or a manager selected by `adaptive` also rules out a store.
+
+The record names the next seat. It must be in the new roster. A seat you
+insert before it is skipped. New seats after it run, and completed seats
+stay skipped even if you move them later. A seat refused by `beforeAgent`
+adds no record. If the call stops before the next save, its approval can
+be asked again. A pool seats the whole roster anew, including saved seats.
+
+Per-call `guards` judge the inputs and answers of seats the resume runs.
+A saved answer reaches the next seat as input and gets no second judgment
+as an answer. A session seat ignores per-call `guards` on every call.
+The agency still processes the final text under its own output guardrail
+settings, limits, `beforeReturn` and post-approval check. As on a fresh call,
+[guardrail ids report events](#guardrails-and-security). An approver such
+as `hitl.llmJudge()` can make a paid call each time.
+
+With a store, `stream()` calls a nested agency as a whole. Its final text
+arrives in one part when it settles. That is the text saved and passed on.
+An interrupted nested team repeats as one seat. If it has its own store,
+resuming its own run directly uses its approvals alone. A parent without a
+store can pass through the last nested seat's `runId` with its other result
+fields. Resuming a session turn returns the answer without adding it to
+the session. After a restart, `provenanceTrail` begins with the events the
+new instance recorded.
+
+### Usage and limits
+
+`controls` count the current call. A call that ends early counts the seats
+it saved. A fresh instance can finish a run that exceeded a limit at the
+end without calling a seat. The original instance still checks its totals
+before it runs.
+
+The result's `usage` includes saved seats and new seats. It omits spending
+by failed seats and attempts before a repaired reply. Do not rebuild a
+budget from it. For a dollar limit across processes, pass a `SpendBudget`
+with a shared `meter` and `accountId` to the first call and every resume.
+The meter shares the dollar allowance. `maxCostUSD` and `maxTotalTokens`
+start from zero in each process.
+
+### Keeping and reopening records
+
+Protect [checkpoints](./CHECKPOINTING.md#runs-agency-saved) as you protect
+results. They contain the prepared prompt, each completed seat's input and
+answer, and tool calls with arguments and results, including anything a hook
+or tool wrote there. A rejected final text remains in its seat's answer.
+A pool masks keys the agency knows in the prompt and records, leaving seat
+names intact. Keys known only to a session you supply can still appear.
+Tool values return in JSON form, so a `Date` becomes a string. A value JSON
+cannot write becomes `[not saved: JSON cannot write this value]`. A restored
+seat brings back its call record. Other result fields such as its own
+`parsed` value are unavailable.
+
+Returning or refusing the final text saves an end without an answer or
+decision. The default approval timeout counts as refusal. For a slow
+approver, increase `timeoutMs` or set `onTimeout: 'error'` to leave the run
+open. A handler that throws also leaves it open. If the handler's `approved`
+field is missing or contains anything other than the boolean `true` or
+`false`, the call fails and a resume asks again.
+
+Forking the end gives another ended run. To ask again without repeating a
+seat, fork the checkpoint immediately before it. The store lists the newest
+checkpoint first under the original agency name, even after a rename.
+
+```typescript
+const [end, previous] = await store.list('release-notes', { runId: id });
+if (end?.nodeId === '__END__' && previous) {
+  const forkId = await store.fork(previous.id);
+  const reviewed = await build().resume(forkId, { store: false });
+}
+```
+
+Use `store.load(id, 'writer')` to find the checkpoint after a particular
+seat. Forking an earlier checkpoint repeats later work under a new run id.
+`agency()` deletes nothing. Delete a run's oldest checkpoint first so the
+end remains visible until the last deletion.
 
 ---
 
@@ -961,6 +1139,8 @@ Tested rejection paths (each surfaces a structured tool-result error the manager
 
 Gate any lifecycle point behind an async approval handler.
 
+A [resumed run](#saved-runs-and-resume) asks for final approval even when every seat has already answered.
+
 ### Built-in handlers
 
 ```typescript
@@ -1045,8 +1225,9 @@ hierarchical manager and the specialists it spawns, and nested agencies.
   end by throwing it. A strategy that fails after that error (a later seat's
   own failure, a `beforeAgent` handler that throws) does not replace it: the
   call still rejects with the approval error, and the strategy's error goes to
-  `on.error`. A strategy that fails returns no result, so that run adds no
-  usage to the totals.
+  `on.error`. If the strategy fails, the agency adds the usage of the seats
+  it saved during this call to the totals. Without a checkpoint store, a
+  failed strategy adds no usage.
 - After the handler approves, the post-approval guardrails
   (`hitl.postApprovalGuardrails`, default `pii-redaction` and `code-safety`)
   run over the arguments unless `hitl.guardrailOverride` is `false`; a block
@@ -1239,6 +1420,8 @@ try {
 
 ## Guardrails and Security
 
+At construction, `agency()` warns when you set `guardrails` or `security` and names the options it ignores.
+
 `agency()` accepts guardrail ids, as a list or as `{ input, output }`, and
 evaluates none of them. For each id it calls `on.guardrailResult` with
 `passed: true`, `enforced: false` and `action: 'allow'`, and the text passes
@@ -1259,15 +1442,15 @@ Guardrail packs run on the full runtime ([Guardrails](/features/guardrails)). Th
 checks `agency()` does run are the post-approval patterns of the HITL gate:
 after an approval, `hitl.postApprovalGuardrails` (default `pii-redaction` and
 `code-safety`) are matched against the approved tool arguments, agent input or
-final text, and a match overrides the approval. `security` (`{ tier }`) is
-accepted and not read.
+final text, and a match overrides the approval. The `security` tier has no effect.
 
 ---
 
 ## Permissions
 
 `agency()` accepts `permissions` (`tools`, `network`, `filesystem`, `spawn`,
-`requireApproval`) and enforces none of it. To gate tools, list them in
+`requireApproval`) and enforces none of it. A warning at construction names
+`permissions` when you set one of its fields. To gate tools, list them in
 `hitl.approvals.beforeTool`; to limit what a member can call, give it only the
 tools it needs.
 
@@ -1276,6 +1459,8 @@ tools it needs.
 ## Resource Controls
 
 Limits on token spend, cost, duration and agent calls.
+
+On [resume](#saved-runs-and-resume), limits count new work and the result includes usage from completed seats.
 
 ```typescript
 const budgeted = agency({
@@ -1317,6 +1502,8 @@ member's tool loop with its `maxSteps`, and spawned specialists with
 
 ### Lifecycle callbacks
 
+For [saved runs](#saved-runs-and-resume), `agentStart` carries `runId` before `generate()` returns its promise.
+
 ```typescript
 const observed = agency({
   provider: 'openai', model: 'gpt-6.2-sol',
@@ -1343,10 +1530,18 @@ for (const call of result.agentCalls) {
 }
 ```
 
-`agentStart` and `agentEnd` fire once per run for the agency itself, with
-`agent` set to the agency's `name` (`'__agency__'` when it has none); the
-per-member record is `result.agentCalls`, and on the sequential and graph
-strategies `stream()` emits `agent-start` and `agent-end` parts per member on
+The agency fires `agentStart` when the run starts and `agentEnd` each time
+it finalizes a result, including an attempt it retries. Both use the
+agency's `name` (`'__agency__'` when it has none).
+A panel also fires `agentStart` before calling each seat and the chair,
+and `agentEnd` when each succeeds.
+A seat that returns too little text to count still fires `agentEnd`.
+A failed call, a timeout or a tool approval error fires `on.error` and
+skips `agentEnd`. A chair that returns only whitespace or no text also
+skips `agentEnd`.
+
+The per-member record is `result.agentCalls`, and on the sequential and graph
+strategies `stream()` emits `agent-start` and `agent-end` parts per approved seat on
 `fullStream`. `handoff` and `toolCall` are declared on the callback type and
 never fired. A callback that throws, or an async one whose promise rejects,
 is written through the host's logger as `agency.callback_failed`, with its
@@ -1388,8 +1583,10 @@ events and anchoring are on the full runtime's provenance pack
 
 ## Structured Output with Zod
 
-Pass a Zod schema to `output` and the agency's final text is parsed and
-validated against it. The result's `parsed` field carries the typed value.
+Pass a Zod schema to `output` to validate the answer. The result's `parsed`
+field carries the typed value.
+
+A [resume](#saved-runs-and-resume) parses once and leaves `parsed` undefined on a mismatch.
 
 ```typescript
 import { z } from 'zod';
@@ -1427,13 +1624,17 @@ a session's `stream()` finalize the one run they streamed and repeat nothing:
 a reply that does not match leaves `parsed` `undefined`. A member's own
 `output` is not read.
 
-The text parsed is the one the caller receives: the final text after the
-output guardrails and a `beforeReturn` approval. When the approval's
-`modifications.output` replaces the final text, `parsed` is read from the
-replacement. A replacement that does not match the schema is returned as it
-is, with `parsed` `undefined`, and `generate()` does not repeat the run: a
-retry would throw the approver's text away and ask for the approval again. A
-replacement equal to the strategy's text, an approver handing the text back
+The agency normally parses the final text. A `sequential` or `graph` stream
+joins every seat's text but parses the last seat's answer, including the
+final answer of a nested team. With output guardrails or `beforeReturn`
+approval, it parses the checked text instead if that text does not contain
+the whole answer. In every strategy, a change to the text in
+`modifications.output` takes precedence. If the replacement fails the
+schema, the agency returns it with `parsed` set to
+`undefined`. `generate()` skips the retry because it would discard the
+approver's text and ask for approval again.
+
+A replacement equal to the strategy's text, an approver handing the text back
 unedited, replaces nothing and counts as an approval without modifications:
 under `generate()` a text that does not match is retried, and the approval is
 asked for the new attempt; under `stream()` it is returned with `parsed`
@@ -1453,6 +1654,8 @@ replacement.
 An `agency()` instance satisfies the `Agent` interface and can be placed
 directly in another agency's `agents` roster.  The outer strategy treats it
 as a single opaque agent call.
+
+With [saved runs](#saved-runs-and-resume), even a streaming parent waits for the nested agency's final answer.
 
 ```typescript
 import { agency } from '@framers/agentos';
@@ -1483,14 +1686,16 @@ const { text, agentCalls } = await publishingTeam.generate('Write about quantum 
 ```
 
 Nesting can go arbitrarily deep. The nested agency's usage is added to the
-outer totals; its `agentCalls` are not flattened, so it appears as one record
-whose `output` is its final text. `close()` propagates inward: the outer agency
-calls `close()` on every pre-built member of its roster, nested agencies
-included.
+outer totals. The team appears as one record in `agentCalls`. Its `output`
+holds the text the outer seat received, which can include several drafts
+when the inner team streams. Closing the outer agency calls `close()` on
+every pre-built member of its roster, including nested agencies.
 
 ---
 
 ## GMI Seats
+
+A [resume](#saved-runs-and-resume) skips a saved session seat even if its original session has closed.
 
 `runtime: 'gmi'` on the agency serves every config seat with a GMI; a seat's own
 `runtime` wins:

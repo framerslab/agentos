@@ -28,6 +28,10 @@ export type {
   MemoryTrace,
   TraceSupersessionRecord,
   TraceFactSlot,
+  MemoryExchangeMetadata,
+  NeighborExpansionConfig,
+  RecallOutputOrdering,
+  RelativeDateAnnotation,
   WorkingMemorySlot,
   EncodingWeights,
   EncodingResult,
@@ -243,6 +247,15 @@ export type {
   ChunkConversationExchangesOptions,
   ConversationExchangeChunk,
 } from './ingest/chunkConversationExchanges.js';
+export {
+  resolveRelativeDates,
+  parseAnchorCalendarDate,
+  formatAnchorCalendarDate,
+} from './ingest/resolveRelativeDates.js';
+export type {
+  ResolveRelativeDatesOptions,
+  ResolveRelativeDatesResult,
+} from './ingest/resolveRelativeDates.js';
 
 // --- Session-Level Hierarchical Retrieval (Step 2) ---
 // Two-stage retriever (xMemory / TACITREE pattern, session-granularity
@@ -269,12 +282,32 @@ export type {
 // specific-value questions) that pure semantic embedding misses.
 export {
   HybridRetriever,
+  DEFAULT_LOCAL_RERANK_SETTING,
   isHistoricalPriorQuery,
 } from './retrieval/hybrid/HybridRetriever.js';
 export type {
   HybridRetrieverOptions,
   HybridRetrieveOptions,
+  HybridCreateTieredOptions,
+  HybridEscalationConfig,
+  HybridLocalRerankMode,
+  HybridLocalRerankStatus,
+  HybridSelectiveRerankConfig,
+  HybridEscalationDiagnostics,
+  HybridLocalRerankDiagnostics,
+  HybridRetrievalDiagnostics,
+  HybridRetrievalResult,
 } from './retrieval/hybrid/HybridRetriever.js';
+export {
+  expandExchangeNeighbors,
+  applyRecallOutputOrdering,
+  readTraceExchangeMetadata,
+} from './retrieval/expandNeighborTraces.js';
+export type {
+  NeighborExpansionDiagnostics,
+  ExpandNeighborEligibility,
+  ExpandNeighborResult,
+} from './retrieval/expandNeighborTraces.js';
 export { reciprocalRankFusion, fuseRankedLists } from './retrieval/hybrid/reciprocalRankFusion.js';
 export type {
   FusedDoc,

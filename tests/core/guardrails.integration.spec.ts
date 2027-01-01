@@ -93,6 +93,8 @@ class StubOrchestrator {
     return this.streamId;
   }
 
+  public async waitForTurnCompletion(): Promise<void> {}
+
   /** The continuation after an external tool: the test prepares the stream's chunks itself, as the fake sends them at registration. */
   public async orchestrateToolResults(): Promise<void> {
     this.callCount += 1;

@@ -32,7 +32,7 @@ for await (const chunk of agentos.processRequest({
 | `schemaRef` | | A key in `AgentOSConfig.structuredSchemas` (a `Map` or anything with `get(ref)`), resolved before the turn. One of `schema` and `schemaRef` is required; a request that names neither, or a ref the registry lacks, is refused with `SYS_VALIDATION_ERROR` and no model call. |
 | `name` | `reply` | Named in the instruction and in `structured.meta.schemaName`. |
 | `description` | | Added to the instruction. |
-| `maxRetries` | `2` | Repair rounds after a reply that does not match, clamped to 0 to 5. |
+| `maxRetries` | `2` | Repair rounds after a reply that does not match, clamped to 0 to 5. Each is a model step and counts toward `maxToolCallIterations`. |
 | `onExhausted` | `error` | `error`: the turn ends with `GMI_STRUCTURED_OUTPUT_INVALID` (422). `return_invalid`: the last reply is returned with `meta.valid: false` and its issues. |
 | `streamDeltas` | `false` | Stream the model's text while it writes. Off, nothing reaches the caller before the check. |
 

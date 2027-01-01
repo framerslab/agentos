@@ -6,7 +6,7 @@
  */
 
 import type { ITool, ToolExecutionContext, ToolExecutionResult } from '../../core/tools/ITool.js';
-import type { IToolPermissionManager } from '../../core/tools/permissions/IToolPermissionManager.js';
+import type { IToolPermissionManager, PermissionCheckContext, PermissionCheckResult } from '../../core/tools/permissions/IToolPermissionManager.js';
 import type {
   ActionSeverity,
   IHumanInteractionManager,
@@ -19,6 +19,8 @@ import type {
 export interface StepGate {
   /** The tool a step names, as registered right now, or `undefined`. */
   resolve(name: string): ITool | undefined;
+  /** Check the whole composition for the caller before forging or running it. */
+  checkPermissions?(names: readonly string[], context: ToolExecutionContext): Promise<PermissionCheckResult>;
   /**
    * Run one step as the caller in `context`. The step's tool is the instance
    * the pipeline resolved and checked, so a registration that replaces the
@@ -131,7 +133,7 @@ export interface StepGateOptions {
   /** Tools the host has switched off; a step naming one is refused. */
   isDisabled?: (tool: ITool) => boolean;
   /** When given, every step is checked with the caller's capabilities. */
-  permissionManager?: Pick<IToolPermissionManager, 'isExecutionAllowed'>;
+  permissionManager?: Pick<IToolPermissionManager, 'isExecutionAllowed' | 'hasPersonaToolList'>;
   /**
    * When given with `hitl.enabled`, a side-effecting step asks approval; a
    * step that is itself a composition does not, its own steps do.
@@ -145,6 +147,35 @@ export interface StepGateOptions {
     defaultSideEffectsSeverity?: ActionSeverity;
     approvalTimeoutMs?: number;
   };
+}
+
+/** Check each distinct step for a persona with a tool list, including steps of nested compositions. */
+export async function checkStepPermissions(
+  options: StepGateOptions,
+  names: readonly string[],
+  caller: Omit<PermissionCheckContext, 'tool'>,
+): Promise<PermissionCheckResult> {
+  const manager = options.permissionManager;
+  if (!manager?.hasPersonaToolList?.(caller.personaId)) return { isAllowed: true };
+  const pending = new Set(names);
+  for (const name of pending) {
+    const tool = options.resolve(name);
+    if (tool && options.isDisabled?.(tool)) {
+      return { isAllowed: false, reason: `Step tool '${name}' is disabled.` };
+    }
+    // A host's own gate can resolve a step that this registry knows only by name.
+    const result = await manager.isExecutionAllowed({
+      ...caller,
+      tool: tool ?? {
+        id: name, name, displayName: name, description: name, inputSchema: { type: 'object' },
+        execute: async () => ({ success: false, error: 'Only the host can run this step.' }),
+      },
+    });
+    if (!result.isAllowed) return result;
+    const nested = (tool as { stepTools?: readonly string[] } | undefined)?.stepTools;
+    for (const step of nested ?? []) pending.add(step);
+  }
+  return { isAllowed: true };
 }
 
 /** The refusal of a step whose `signal` aborted before its tool ran: nothing ran. */
@@ -170,6 +201,12 @@ function stepStopped(): ToolExecutionResult {
 export function createStepGate(options: StepGateOptions): StepGate {
   return {
     resolve: options.resolve,
+    checkPermissions: !options.permissionManager ? undefined : (names, context) => checkStepPermissions(options, names, {
+      personaId: context.personaId,
+      personaCapabilities: context.personaCapabilities ?? [],
+      gmiId: context.gmiId,
+      userContext: context.userContext,
+    }),
     async run(tool, args, context, signal) {
       const step = tool.name;
       if (options.isDisabled?.(tool)) {

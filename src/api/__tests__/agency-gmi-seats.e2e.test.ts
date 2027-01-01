@@ -21,6 +21,7 @@ import { seatMetadataOf } from '../runtime/strategies/shared';
 import { reply, script } from './helpers/stubProviders';
 import { globalLLMProviderHealth } from '../../core/safety/LLMProviderHealthRegistry';
 import { APPLICATION_NOTE_FRAME } from '../../core/llm/PromptEngine';
+import { InMemoryCheckpointStore } from '../../orchestration/checkpoint/InMemoryCheckpointStore';
 
 let n = 0;
 const key = () => `k-seats-${++n}`;
@@ -47,6 +48,60 @@ afterEach(() => {
 });
 
 describe('agency() seats served by GMIs', () => {
+  it.each(['agent', 'sessionSeat'])('reads a %s stream failure after text', async kind => {
+    // Use the real Anthropic transport beside this file's scripted OpenAI provider.
+    const model = 'claude-sonnet-5-5';
+    const config = { provider: 'anthropic', model, apiKey: key(), fallbackProviders: [] };
+    const member = gmi({ ...config, instructions: 'Review.' });
+    const checkpointStore = new InMemoryCheckpointStore();
+    let calls = 0;
+    vi.stubGlobal('fetch', async (url: unknown) => {
+      if (/\/models/.test(String(url))) return Response.json({ data: [{ id: model, type: 'model', display_name: model }] });
+      const partial = ++calls <= 2;
+      const events = [
+        { type: 'message_start', message: { id: 'm', model, role: 'assistant', content: [], usage: { input_tokens: 3, output_tokens: 1 } } },
+        { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+        { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: partial ? 'Half' : 'Done' } },
+        ...(partial ? [{ type: 'error', error: { type: 'api_error', message: 'review connection lost' } }] : [
+          { type: 'content_block_stop', index: 0 },
+          { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 1 } },
+          { type: 'message_stop' },
+        ]),
+      ];
+      return new Response(events.map(e => `data: ${JSON.stringify(e)}\n\n`).join(''), { headers: { 'content-type': 'text/event-stream' } });
+    });
+    const reviewer = kind === 'agent' ? member : sessionSeat(member);
+    const options = { name: 'checks', agents: { reviewer, writer: { ...config, instructions: 'Write.' } } };
+    try {
+      const saved = agency({ ...options, checkpointStore });
+      const stream = saved.stream('Check.');
+      const parts: unknown[] = [];
+      let failure: unknown;
+      try {
+        for await (const part of stream.fullStream) parts.push(part);
+      } catch (error) {
+        failure = error;
+      }
+      expect(failure).toMatchObject({ message: expect.stringContaining('review connection lost') });
+      expect(parts).toContainEqual({ type: 'text', agent: 'reviewer', text: 'Half' });
+      expect(parts.slice(-2)).toMatchObject([{ type: 'error', error: failure }, { type: 'agent-end', agent: 'reviewer' }]);
+      await expect(stream.result).rejects.toBe(failure);
+      expect(calls).toBe(1);
+      expect(await checkpointStore.list('checks')).toEqual([]);
+      const unsaved = agency(options).stream('Check.');
+      const live: unknown[] = [];
+      for await (const part of unsaved.fullStream) live.push(part);
+      expect(live).toContainEqual(expect.objectContaining({ type: 'error', agent: 'reviewer' }));
+      const result = await unsaved.result;
+      expect(result.agentCalls.map(call => call.output)).toEqual(['Half', 'Done']);
+      expect(calls).toBe(3);
+    } finally {
+      vi.unstubAllGlobals();
+      await reviewer.close();
+      if (reviewer !== member) await member.close();
+    }
+  });
+
   it("agency({ runtime: 'gmi' }) serves every config seat with a GMI, and a seat's runtime: 'legacy' wins", async () => {
     const k = key();
     // `whole` lets agent()'s legacy path ask for a whole response; a GMI streams every call.

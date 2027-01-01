@@ -211,6 +211,9 @@ describe("embedText posts a key to its provider's own embeddings endpoint", () =
     await embedText({ ...target, input: 'hello' });
 
     expect(requestsSent()).toEqual([{ url, authorization: `Bearer ${key}` }]);
+    if (target.provider === 'requesty') {
+      expect(bodiesSent()).toEqual([{ model: 'openai/text-embedding-3-small', input: ['hello'] }]);
+    }
   });
 
   it("sends Mistral the output size as output_dimension, the field Mistral's embeddings take", async () => {

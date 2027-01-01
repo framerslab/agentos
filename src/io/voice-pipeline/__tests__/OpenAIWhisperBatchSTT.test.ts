@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { EmptyTranscriptError } from '../providers/BatchSTTFallback.js';
 import { OpenAIWhisperBatchSTT } from '../providers/OpenAIWhisperBatchSTT.js';
 
 function jsonResponse(body: unknown): Response {
@@ -11,6 +12,26 @@ function jsonResponse(body: unknown): Response {
 const AUDIO = Buffer.from('opus-bytes');
 
 describe('OpenAIWhisperBatchSTT', () => {
+  it('reads JSON labeled text/plain, including the duration', async () => {
+    const provider = new OpenAIWhisperBatchSTT({
+      apiKey: 'fixture',
+      fetchImpl: async () => new Response(JSON.stringify({ text: 'hi', duration: 1 })),
+    });
+
+    await expect(provider.transcribe(AUDIO)).resolves.toMatchObject({ transcript: 'hi', durationMs: 1000 });
+  });
+
+  it.each(['temporarily unavailable', ''])('rejects a non-JSON text/plain answer of "%s" as a parsing failure', async (body) => {
+    const provider = new OpenAIWhisperBatchSTT({
+      apiKey: 'fixture',
+      fetchImpl: async () => new Response(body),
+    });
+
+    const call = provider.transcribe(AUDIO);
+    await expect(call).rejects.toMatchObject({ name: 'SyntaxError' });
+    await expect(call).rejects.not.toBeInstanceOf(EmptyTranscriptError);
+  });
+
   it('runs on gpt-transcribe with json and a languages list, reading the duration from usage', async () => {
     const forms: FormData[] = [];
     const provider = new OpenAIWhisperBatchSTT({

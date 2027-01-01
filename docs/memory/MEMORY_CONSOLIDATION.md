@@ -58,11 +58,11 @@ A trace with `S(t)` below `pruneThreshold` (default 0.05) gets `deleted = 1`. Th
 
 ### Step 2: Merge
 
-Duplicates are found one of two ways:
+The loop compares live traces only when their scope, scope id, speaker (`turnUserId`), thread filer (`threadFiler`) and set of contributors (`contributorIds`, ignoring repeats and order) match. It leaves conversation traces to the wiki compile and skips quarantined traces.
 
 | Method | When | Match |
 |--------|------|-------|
-| Cosine similarity of embeddings | The loop has an `embedFn` (it embeds every undeleted trace on each run and compares every pair) | similarity `>= mergeThreshold` (default 0.95) |
+| Cosine similarity of embeddings | The loop has an `embedFn` | similarity `>= mergeThreshold` (default 0.95) |
 | SHA-256 of the content | No `embedFn`, which is always the case through `Memory` | identical content |
 
 For a matched pair, the trace with more retrievals survives (the first one on a tie) and keeps its content. It takes the union of both tag lists, the average of both emotion records, the higher strength, the sum of the retrieval counts, the later access time, the larger stability and reinforcement interval, and a `verificationCount` raised by one plus the other trace's count. The other trace is soft-deleted; no link to the survivor is stored.
@@ -73,7 +73,9 @@ The step reads every `retrieval_feedback` row with `signal = 'used'` and groups 
 
 ### Step 4: Derive (needs an LLM)
 
-With an `llmInvoker`, the step asks the memory graph for clusters (`detectClusters(minClusterSize)`, default 5), takes the largest `maxDerivedPerCycle` (default 5), and sends the undeleted member contents of each cluster with at least two of them to the LLM with the prompt `Given these related memories, derive one concise higher-level insight:`. A non-empty answer is stored as a new trace: `type: 'semantic'`, scope `user`, strength 0.7, tags `derived` and `insight`, and the cluster id in its metadata. The step adds no graph edges. An LLM error skips that cluster. Without an `llmInvoker`, the step returns 0.
+With an `llmInvoker`, the loop splits every cluster returned by `detectClusters(minClusterSize)` (minimum 5 by default) by the owner fields in step 2. It ranks groups of at least two texts by size and calls the model for the largest first, up to `maxDerivedPerCycle` calls (default 5). It reads each group's live texts just before the call.
+
+The loop checks the sources again in the transaction that stores the answer. It drops the answer if a source is gone, ineligible or belongs to a different owner from the others. Otherwise a non-empty answer becomes a semantic trace under the group's current scope and scope id, with the same speaker, thread filer and contributors. It has strength 0.7, tags `derived` and `insight`, and the cluster id in its metadata. The step adds no graph edges. A model error skips that group. Without an invoker, the step returns 0.
 
 ### Step 5: Compact
 

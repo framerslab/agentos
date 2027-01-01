@@ -85,8 +85,7 @@ const providers: ProviderCase[] = [
     rejection: streamCompletions ? ['STREAM_CONNECTION_FAILED', 'STREAM_CONNECTION_FAILED'] as const : streamRejection,
   })),
   { name: 'OpenRouter', make: () => new OpenRouterProvider(), ...chatWire, retries: 'both', rejection: ['API_REQUEST_FAILED', 'API_REQUEST_FAILED'] },
-  // Requesty's loop only moves a request to another key.
-  { name: 'Requesty', make: () => new RequestyProvider(), ...chatWire, retries: 'neither', rejection: ['API_REQUEST_FAILED', 'api_error'] },
+  { name: 'Requesty', make: () => new RequestyProvider(), ...chatWire, retries: 'both', rejection: openAIRejection },
   // Ollama sends one local request and has no key pool.
   { name: 'Ollama', make: () => new OllamaProvider(), path: '/api/chat', whole: ollama, stream: ollama, retries: 'neither', rejection: streamRejection },
 ];
@@ -126,7 +125,7 @@ describe.each(providers)('$name', (row) => {
       const route = 'POST ' + (stream ? row.streamPath ?? row.path : row.path);
       const good = stream ? row.stream : row.whole;
       const resends = row.retries === 'both' || (!stream && row.retries === 'whole');
-      const throughOpenAI = row.name === 'OpenAI' || row.name === 'Mistral';
+      const throughOpenAI = ['OpenAI', 'Mistral', 'Requesty'].includes(row.name);
       const header = row.header;
       const failure = (status: number): StubAnswer => ({
         status, json: row.name === 'Ollama' ? { error: reason } : { error: { message: reason } },
@@ -160,17 +159,11 @@ describe.each(providers)('$name', (row) => {
 
       async function expectOneSend(status: number, options?: ModelCompletionOptions) {
         stub.queue(route, failure(status), good);
-        // Requesty reports the HTTP status on its final error chunk.
-        const result = expect(ask(options)).rejects;
         const code = row.rejection[stream ? 1 : 0];
-        if (stream && row.name === 'Requesty') {
-          await result.toMatchObject({ isFinal: true, error: { type: code, code: status, message: expect.stringContaining(reason) } });
-        } else {
-          await result.toMatchObject({
-            httpStatus: status, message: expect.stringContaining(reason),
-            ...(final.includes(status) ? { code } : {}),
-          });
-        }
+        await expect(ask(options)).rejects.toMatchObject({
+          httpStatus: status, message: expect.stringContaining(reason),
+          ...(final.includes(status) ? { code } : {}),
+        });
         expect(stub.sent(route)).toHaveLength(1);
         expect(backoff.waitForRetry).not.toHaveBeenCalled();
         if (throughOpenAI) {
@@ -295,6 +288,107 @@ describe.each(providers)('$name', (row) => {
         expect(stub.sent(route)).toHaveLength(1);
       });
     });
+  }
+});
+
+it('masks a key split by the Requesty stream error body limit', async () => {
+  const provider = new RequestyProvider();
+  const start = '{"error":{"message":"';
+  const padding = 'x'.repeat(streamBody.MAX_STREAM_ERROR_BODY_BYTES - start.length - 'fixture-'.length);
+  stub.queue('POST /chat/completions', { status: 400, json: { error: { message: padding + 'fixture-a' } } });
+  try {
+    await provider.initialize({ baseURL: stub.origin, apiKey: 'fixture-a' });
+    await expect(provider.generateCompletionStream(model, messages, {}).next()).rejects.toMatchObject({
+      httpStatus: 400, message: start + padding + '[redacted]',
+    });
+  } finally {
+    await provider.shutdown();
+  }
+});
+
+it('keeps the charges of every refused Requesty send on the error a call ends with', async () => {
+  const provider = new RequestyProvider();
+  const route = 'POST /chat/completions';
+  stub.queue(route,
+    { status: 503, json: { error: { message: 'unavailable' }, usage: { cost: 0.01 } } },
+    { status: 503, json: { error: { message: 'unavailable' }, usage: { cost: 0.02 } } },
+  );
+  try {
+    await provider.initialize({ baseURL: stub.origin, apiKey: 'fixture-a' });
+    const error = await provider.generateCompletion(model, messages, { maxAttempts: 2 }).catch((caught: unknown) => caught);
+    expect(error).toMatchObject({ httpStatus: 503 });
+    expect((error as { details?: { usage?: { costUSD?: number } } }).details?.usage?.costUSD).toBeCloseTo(0.03, 8);
+    expect(stub.sent(route)).toHaveLength(2);
+  } finally {
+    await provider.shutdown();
+  }
+});
+
+it.each([false, true])('adds the charges of Requesty sends before success with stream=%s', async stream => {
+  const provider = new RequestyProvider();
+  const route = 'POST /chat/completions';
+  const usage = { prompt_tokens: 3, completion_tokens: 1, total_tokens: 4, cost: 0.02 };
+  stub.queue(route, { status: 429, json: { error: { message: 'busy' }, usage: { cost: 0.01 } } });
+  if (stream) {
+    // The first send hops, the next one retries and the stream corrects its own price.
+    stub.queue(route,
+      { status: 503, json: { error: { message: 'unavailable' }, usage: { cost: 0.03 } } },
+      { sse: [...chatWire.stream.sse.slice(0, -1), { choices: [], usage: { ...usage, cost: 0 } },
+        { error: { message: 'late' }, usage }, '[DONE]'] },
+    );
+  } else {
+    stub.queue(route, { json: { ...chatWire.whole.json, usage } });
+  }
+  try {
+    const apiKey = stream ? 'fixture-a,fixture-b' : 'fixture-a';
+    await provider.initialize({ baseURL: stub.origin, apiKey, keyPool: { strategy: 'ordered' } });
+    const onAttempt = vi.fn();
+    const options = { maxAttempts: 2, onAttempt };
+    if (stream) {
+      const chunks = [];
+      for await (const chunk of provider.generateCompletionStream(model, messages, options)) chunks.push(chunk);
+      expect(chunks.at(-1)?.usage?.costUSD).toBeCloseTo(0.06, 8);
+    } else {
+      const answer = await provider.generateCompletion(model, messages, options);
+      expect(answer.usage?.costUSD).toBeCloseTo(0.03, 8);
+    }
+    expect(onAttempt.mock.calls.map(([outcome]) => outcome.status)).toEqual([stream ? 503 : 429, 200]);
+    expect(onAttempt.mock.calls[0][0].usage).toEqual({ cost: stream ? 0.03 : 0.01 });
+  } finally {
+    await provider.shutdown();
+  }
+});
+
+it('keeps Requesty headers and the operation id across a retry, and sends only standard tool calls', async () => {
+  vi.stubEnv('AGENTOS_OPERATION_ID_HEADER', 'X-Operation-Id');
+  const provider = new RequestyProvider();
+  const route = 'POST /chat/completions';
+  stub.queue(route, { status: 503, json: errorBody }, chatWire.whole);
+  const call = { id: 'c', type: 'function' as const, function: { name: 'read', arguments: '{}' } };
+  try {
+    await provider.initialize({
+      baseURL: stub.origin, apiKey: 'fixture-a', defaultModelId: model, siteUrl: 'https://example.org', appName: 'Reader',
+    });
+    expect((await provider.checkHealth()).isHealthy).toBe(true);
+    expect(stub.sent('GET /models')).toHaveLength(2);
+    await provider.generateCompletion(model, [
+      { role: 'assistant', content: null, tool_calls: [{ ...call, thoughtSignature: 'private' }] },
+      { role: 'tool', tool_call_id: 'c', content: 'ready' },
+    ], { operationId: 'op-42', maxAttempts: 2 });
+    expect(stub.sent(route)).toHaveLength(2);
+    for (const req of stub.sent(route)) {
+      expect(req.headers).toMatchObject({
+        'http-referer': 'https://example.org', 'x-title': 'Reader', 'user-agent': expect.stringContaining('Requesty'),
+        'x-operation-id': 'op-42',
+      });
+      expect(req.json.messages).toEqual([
+        { role: 'assistant', content: null, tool_calls: [call] },
+        { role: 'tool', tool_call_id: 'c', content: 'ready' },
+      ]);
+    }
+  } finally {
+    vi.unstubAllEnvs();
+    await provider.shutdown();
   }
 });
 

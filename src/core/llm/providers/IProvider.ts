@@ -169,7 +169,7 @@ export interface ModelCompletionOptions {
    * The most attempts this call makes, a first and its retries together; the provider's configured count when left
    * out. Within one attempt, a key-scoped failure (a rejected, unpaid or throttled key) on a pool of several keys
    * re-sends the same request with the next usable key, at most once per key, and those sends are not counted.
-   * The OpenAI, Anthropic, Gemini and OpenRouter providers read it, wait no backoff after the last attempt, and
+   * OpenAI, Anthropic, Gemini, OpenRouter and Requesty read it, wait no backoff after the last attempt, and
    * refuse a count that is not a whole number of 1 or more with a `RangeError` before anything is sent, streamed
    * or not; the Anthropic and Gemini streams send one request and retry nothing but key hops. A request sent
    * again on another route after a 404 (a retired Gemini id on its alias, an OpenRouter request without its
@@ -326,7 +326,7 @@ export interface ModelCompletionOptions {
    * when using either API, set store: false."
    * (https://developers.openai.com/api/docs/guides/migrate-to-responses).
    * Other providers ignore it, those built on the OpenAI provider (Groq, xAI,
-   * Together, Mistral, LiteLLM, MiniMax, Opper, Voight) included: they leave it out of the
+   * Together, Mistral, LiteLLM, MiniMax, Opper, Voight, Requesty) included: they leave it out of the
    * request to their own endpoint, which can refuse a field outside its
    * schema (Mistral answers "Extra inputs are not permitted"). A `store` key
    * in `customModelParams` replaces it, as the passthrough does for every
@@ -364,7 +364,7 @@ export interface ModelCompletionOptions {
    *    caller's wait; whether the vendor stops work and billing is
    *    the vendor's (OpenRouter stops both only for a stream: https://openrouter.ai/docs/api-reference/streaming).
    *  - A wait between retries (a 429's Retry-After or a backoff) ends at once and no further request is sent; the
-   *    OpenAI, Anthropic, Gemini and OpenRouter providers end it. A non-streaming call then throws `REQUEST_ABORTED`;
+   *    OpenAI, Anthropic, Gemini, OpenRouter and Requesty providers end it. A non-streaming call then throws `REQUEST_ABORTED`;
    *    a stream (`generateCompletionStream`) ends with the terminal abort chunk above instead of throwing.
    */
   abortSignal?: AbortSignal;
@@ -633,8 +633,8 @@ export interface ProviderEmbeddingOptions {
   abortSignal?: AbortSignal;
   /**
    * The id the call sends in its operation id header (`AGENTOS_OPERATION_ID_HEADER`, or the provider's
-   * `operationIdHeader`) on every request and retry of it. OpenAI and OpenRouter send it in place of the id they make
-   * for each embeddings request; Gemini sends a header only when the call names this id. `embedText()` on a budget
+   * `operationIdHeader`) on every request and retry of it. OpenAI, OpenRouter and Requesty send it in place of the id they make
+   * for each embeddings request. Gemini sends a header only when the call names this id. `embedText()` on a budget
    * with a spend meter passes the id the call's reservation is under. Sends nothing by itself: with no header named,
    * or on a provider that sends none, it is ignored.
    */

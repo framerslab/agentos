@@ -58,13 +58,13 @@ interface LoadCapabilityExtensionOutput {
 export function createLoadCapabilityExtensionTool(
   toolOrchestrator: IToolOrchestrator,
 ): ITool<LoadCapabilityExtensionInput, LoadCapabilityExtensionOutput> {
-  return {
+  const description = 'Load a curated extension pack into the current runtime when you have identified an extension ID that is not yet active. ';
+  const tool = {
     id: 'agentos-load-capability-extension',
     name: 'load_capability_extension',
     displayName: 'Load Capability Extension',
-    description:
-      'Load a curated extension pack into the current runtime when you have identified an extension ID that is not yet active. ' +
-      'Use after discover_capabilities returns a loadable extension or when you already know the registry extension name.',
+    description: description + 'Use after discover_capabilities returns a loadable extension or when you already know the registry extension name.',
+    restrictedDescription: description + 'Use the registry extension name or the extension ID from a loadable result.',
     inputSchema: INPUT_SCHEMA,
     outputSchema: OUTPUT_SCHEMA,
     category: 'meta',
@@ -72,7 +72,7 @@ export function createLoadCapabilityExtensionTool(
 
     async execute(
       args: LoadCapabilityExtensionInput,
-      _context: ToolExecutionContext,
+      context: ToolExecutionContext,
     ): Promise<ToolExecutionResult<LoadCapabilityExtensionOutput>> {
       const extensionId = args.extensionId.trim();
       if (!extensionId) {
@@ -89,7 +89,7 @@ export function createLoadCapabilityExtensionTool(
         };
       }
 
-      const registeredTools = await toolOrchestrator.loadExtensionAtRuntime(extensionId);
+      let registeredTools = await toolOrchestrator.loadExtensionAtRuntime(extensionId);
       if (registeredTools.length === 0) {
         return {
           success: false,
@@ -98,6 +98,11 @@ export function createLoadCapabilityExtensionTool(
         };
       }
 
+      if (toolOrchestrator.hasPersonaToolList?.(context.personaId)) {
+        const offered = await toolOrchestrator.listAvailableTools(context);
+        const names = new Set(offered.map((item) => item.name));
+        registeredTools = registeredTools.filter((name) => names.has(name));
+      }
       return {
         success: true,
         output: {
@@ -107,4 +112,5 @@ export function createLoadCapabilityExtensionTool(
       };
     },
   };
+  return tool;
 }

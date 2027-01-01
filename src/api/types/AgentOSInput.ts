@@ -47,7 +47,7 @@ export interface UserFeedbackPayload {
 /**
  * Encapsulates all data and options for a single interaction turn with AgentOS.
  * This structure is designed to be comprehensive, supporting multimodal inputs,
- * persona selection, user-specific API keys, explicit feedback, conversation
+ * persona selection, explicit feedback, conversation
  * management, and fine-grained processing controls.
  *
  * @interface AgentOSInput
@@ -106,7 +106,9 @@ export interface AgentOSInput {
   detectedLanguages?: Array<{ code: string; confidence: number }>;
   /** Optional target language override (skips negotiation if supported). */
   targetLanguage?: string;
+  /** @deprecated the host's configured provider key serves the turn. */
   userApiKeys?: Record<string, string>;
+  /** Feedback on an earlier reply. Send it here or through receiveFeedback() once per correction. */
   userFeedback?: UserFeedbackPayload;
   conversationId?: string;
   /**
@@ -115,6 +117,7 @@ export interface AgentOSInput {
    */
   memoryControl?: AgentOSMemoryControl;
   workflowRequest?: WorkflowInvocationRequest;
+  /** @deprecated use agency(), or launch_agency. */
   agencyRequest?: AgencyInvocationRequest;
   options?: ProcessingOptions;
   /**
@@ -123,6 +126,7 @@ export interface AgentOSInput {
    */
   operationId?: string;
   userContextOverride?: Partial<UserContext>;
+  /** The runtime fills this from the skills enabled in the session, in place of a value a host sends. */
   skillPromptContext?: string;
   /**
    * Text from the host for this reply only. It rides the newest user message in the application note
@@ -134,6 +138,7 @@ export interface AgentOSInput {
    * whitespace is trimmed; a blank note sends nothing.
    */
   applicationNote?: string;
+  /** The runtime fills this from the skills disabled in the session, in place of a value a host sends. */
   disabledSessionSkillIds?: string[];
 }
 
@@ -151,7 +156,14 @@ export const APPLICATION_NOTE_INPUT_FIELD = 'applicationNote' as const;
  * @interface ProcessingOptions
  */
 export interface ProcessingOptions {
+  /** @deprecated it has no effect. */
   streamUICommands?: boolean;
+  /**
+   * Stops this turn before it commits. The model call is aborted, no further step starts and the
+   * stream ends with one error chunk. A tool already running may finish.
+   */
+  abortSignal?: AbortSignal;
+  /** A positive whole number can lower the host's step limit for this turn. */
   maxToolCallIterations?: number;
   /** The model for this turn's model calls, over the persona's `defaultModelId` and the config's default model. */
   preferredModelId?: string;
@@ -165,8 +177,11 @@ export interface ProcessingOptions {
   topP?: number;
   maxTokens?: number;
   responseFormat?: { type: 'text' | 'json_object' | string };
+  /** @deprecated it has no effect. */
   disableAdaptation?: boolean;
+  /** @deprecated it has no effect. */
   debugMode?: boolean;
+  /** @deprecated send a new `sessionId`: an agent keeps its session's history. */
   forceNewConversation?: boolean;
   customFlags?: Record<string, any>;
   /**

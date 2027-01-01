@@ -217,6 +217,38 @@ describe('generateImage', () => {
     });
   });
 
+  it.each([
+    { report: 'no tokens', usage: undefined, tokens: {} },
+    {
+      report: 'all token counts',
+      usage: { input_tokens: 10, output_tokens: 25, total_tokens: 35 },
+      tokens: { promptTokens: 10, completionTokens: 25, totalTokens: 35 },
+    },
+    { report: 'one valid count', usage: { input_tokens: '10', output_tokens: 5 }, tokens: { completionTokens: 5 } },
+  ])('records one image when OpenAI reports $report', async ({ usage, tokens }) => {
+    const usageLedger = {
+      enabled: true,
+      path: path.join(os.tmpdir(), `agentos-openai-image-${Date.now()}.jsonl`),
+      sessionId: 'launch-campaign',
+    };
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ created: 1, data: [{ b64_json: 'ZmFrZQ==' }], usage }));
+
+    try {
+      const result = await generateImage({
+        provider: 'openai',
+        prompt: 'A banner image for our launch.',
+        apiKey: 'test-key',
+        usageLedger,
+      });
+      expect(result.usage).toEqual({ totalImages: 1, ...tokens });
+      expect(await getRecordedAgentOSUsage(usageLedger)).toMatchObject({
+        calls: 1, media: { images: 1 }, promptTokens: 0, completionTokens: 0, totalTokens: 0, costUSD: 0, ...tokens,
+      });
+    } finally {
+      await clearRecordedAgentOSUsage(usageLedger);
+    }
+  });
+
   it('persists image usage when a ledger path is configured', async () => {
     const ledgerPath = path.join(os.tmpdir(), `agentos-generate-image-${Date.now()}.jsonl`);
 
@@ -265,6 +297,7 @@ describe('generateImage', () => {
       totalTokens: 20,
       costUSD: 0.05,
       calls: 1,
+      media: { images: 1 },
     });
 
     await clearRecordedAgentOSUsage({ path: ledgerPath });

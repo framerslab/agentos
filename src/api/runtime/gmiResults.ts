@@ -12,7 +12,7 @@
  * text; an ERROR chunk ends it as `'error'` with the GMI's code.
  */
 import { GMIError, GMIErrorCode } from '../../core/utils/errors.js';
-import { normalizeFinishReason, type FinishReason } from '../../core/llm/providers/finish-reason.js';
+import { gmiTurnFinishReason } from './gmiFinishReason.js';
 import {
   GMIOutputChunkType,
   type GMIOutput,
@@ -23,6 +23,7 @@ import {
 } from '../../cognition/substrate/IGMI.js';
 import { addModelUsage, type GenerateTextResult, type TokenUsage, type ToolCallRecord } from '../generateText.js';
 import type { StreamPart, StreamTextResult } from '../streamText.js';
+import { markStream } from './streamBuffer.js';
 import type { SessionTranscriptMessage } from '../sessionTranscript.js';
 import type { MemoryRecallCapture } from '../../cognition/memory/retrieval/recall/capture.js';
 import type { PromptHistoryOmission } from '../../core/llm/IPromptEngine.js';
@@ -43,25 +44,7 @@ export interface GmiFailedAttempt {
   usage: TokenUsage;
 }
 
-/**
- * Why a GMI's step ended. A schema tool supplies the answer itself, and a filter can still cut that answer short.
- *
- * @param calledTools - Whether the step asked for tools. Gemini ends such a step on `STOP`, as it ends an answer.
- */
-export function gmiStepFinishReason(step: StepFinishedChunkPayload | undefined, calledTools = false): FinishReason {
-  const asked = calledTools && step?.structuredOutput === undefined && !step?.refused;
-  const reason = normalizeFinishReason(step?.finishReason, asked);
-  return asked && reason === 'stop' ? 'tool-calls' : reason;
-}
-
-/**
- * Why a GMI's turn ended: out of steps when its last one asked for tools that nobody answers any more, whatever the
- * provider said of it, and otherwise for that step's own reason. A refusal cancels the tools its step had asked for.
- */
-export function gmiTurnFinishReason(last: StepFinishedChunkPayload | undefined, calledTools: boolean): FinishReason {
-  const open = calledTools && last?.structuredOutput === undefined && !last?.refused;
-  return open ? 'tool-calls' : gmiStepFinishReason(last);
-}
+export { gmiStepFinishReason, gmiTurnFinishReason } from './gmiFinishReason.js';
 
 function emptyUsage(): TokenUsage {
   return { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
@@ -661,7 +644,7 @@ export function streamFromGmiTurn(turn: AsyncIterable<GMIOutputChunk>, options: 
     };
   }
 
-  return {
+  const result: StreamTextResult = {
     textStream: replay(texts),
     fullStream: replay(parts),
     text: p.text.promise,
@@ -681,4 +664,5 @@ export function streamFromGmiTurn(turn: AsyncIterable<GMIOutputChunk>, options: 
     ...(options.guarded ? { guardReport: p.guardReport.promise } : {}),
     ...(options.observed ? { memoryWrite: p.memoryWrite.promise } : {}),
   };
+  return markStream(result);
 }

@@ -34,6 +34,7 @@ import { resolveModelOption } from './model.js';
 import { credentialsGoWith, modelNamesAnotherProvider } from './runtime/credentialOwner.js';
 import { lowerZodToJsonSchema } from '../orchestration/compiler/SchemaLowering.js';
 import { streamText, type StreamTextResult } from './streamText.js';
+import { markStream } from './streamBuffer.js';
 import { inputDecisionOf, type TextGuardrailReport } from './runtime/textGuardrails.js';
 import { GuardrailAction } from '../safety/guardrails/IGuardrailService.js';
 import type { PremiseContradictionGuardrailOptions } from '../safety/guardrails/builtin/PremiseContradictionGuardrail.js';
@@ -77,7 +78,6 @@ import type {
 import {
   createEmptyUsageAggregate,
   accumulateUsage,
-  mergeAggregates,
 } from './runtime/usageAccumulator.js';
 import { isMeaningfullyConfigured, warnOnDeferredLightweightAgentCapabilities } from './runtime/lightweightAgentDiagnostics.js';
 import { extensionsRefusedOnLegacy, refusedOnGmi } from './runtime/unsupportedOptions.js';
@@ -935,8 +935,9 @@ function mergeUsageLedgerOptions(
 
 async function loadRecordedAgentOSUsage(
   options?: Pick<AgentOSUsageLedgerOptions, 'enabled' | 'path' | 'sessionId' | 'personaId' | 'ledger'>
-): Promise<AgentOSUsageAggregate> {
-  const { getRecordedAgentOSUsage } = await import('./runtime/usageLedger.js');
+): Promise<AgentOSUsageAggregate | undefined> {
+  const { getRecordedAgentOSUsage, usageLedgerInEffect } = await import('./runtime/usageLedger.js');
+  if (!usageLedgerInEffect(options)) return undefined;
   return getRecordedAgentOSUsage(options);
 }
 
@@ -1052,7 +1053,7 @@ function maskStreamResult(result: StreamTextResult, mask: (error: unknown) => un
   out.fullStream = wrapIterable(result.fullStream, (part) =>
     part.type === 'error' ? { ...part, error: mask(part.error) as Error } : part,
   );
-  return out as unknown as StreamTextResult;
+  return markStream(out as unknown as StreamTextResult);
 }
 
 /**
@@ -1257,8 +1258,7 @@ function observeStreamWhenDone(
       throw error;
     },
   );
-  void text.catch(() => undefined);
-  return { ...result, text, ...(receipt ? { memoryWrite } : {}) };
+  return markStream({ ...result, text, ...(receipt ? { memoryWrite } : {}) });
 }
 
 /** Generate a reply with optional JSON validation and bounded repair turns. */
@@ -1476,8 +1476,7 @@ export function agent(opts: AgentOptions): Agent {
   // In-memory usage tally per session and per agent. Populated synchronously
   // after every generate/send/stream call so `agent.usage()` and
   // `session.usage()` work even when the persisted ledger is disabled (the
-  // common case). The persisted ledger is still merged in at read time so
-  // cross-process / historical totals continue to roll up correctly.
+  // common case).
   const sessionUsageTallies = new Map<string, AgentOSUsageAggregate>();
   const agentUsageTally: AgentOSUsageAggregate = createEmptyUsageAggregate();
   // One budget for every call this agent and its sessions make, and for the
@@ -2195,8 +2194,7 @@ export function agent(opts: AgentOptions): Agent {
               () => rawStreamResult.text,
               () => rawStreamResult.text,
             );
-            void relText.catch(() => undefined);
-            result = { ...rawStreamResult, text: relText };
+            result = markStream({ ...rawStreamResult, text: relText });
           }
           if (opts.verifyCitations) {
             const verification = opts.verifyCitations;
@@ -2250,8 +2248,7 @@ export function agent(opts: AgentOptions): Agent {
               () => result.text,
               () => result.text,
             );
-            void text.catch(() => undefined);
-            return { ...result, text };
+            return markStream({ ...result, text });
           }
           return result;
         },
@@ -2278,13 +2275,7 @@ export function agent(opts: AgentOptions): Agent {
             ledger: baseOpts.usageLedger?.ledger,
             sessionId,
           });
-          // When the persisted ledger is enabled it already records every
-          // send, so it is authoritative; merging the in-memory tally would
-          // double-count. The in-memory tally is only the fallback used when
-          // the ledger is disabled.
-          return (baseOpts.usageLedger?.ledger || baseOpts.usageLedger?.enabled)
-            ? persisted
-            : mergeAggregates(sessionUsageTally, persisted);
+          return persisted ?? { ...sessionUsageTally };
         },
 
         recordExternalCost(costUSD: number, meta?: { kind?: string }): void {
@@ -2327,11 +2318,7 @@ export function agent(opts: AgentOptions): Agent {
       const inMemory = sessionId
         ? sessionUsageTallies.get(sessionId) ?? createEmptyUsageAggregate(sessionId)
         : agentUsageTally;
-      // The enabled persisted ledger is authoritative; merging the in-memory
-      // tally would double-count (the tally is only a disabled-ledger fallback).
-      return (baseOpts.usageLedger?.ledger || baseOpts.usageLedger?.enabled)
-        ? persisted
-        : mergeAggregates(inMemory, persisted);
+      return persisted ?? { ...inMemory };
     },
 
     async close() {
