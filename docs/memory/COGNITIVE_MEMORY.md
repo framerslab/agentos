@@ -27,7 +27,7 @@ On top of the encoding/decay/retrieval substrate, the runtime ships eight option
 
 ## What it actually does, in five lines
 
-- **Encoding** is shaped by the agent's HEXACO personality traits and current emotional state (PAD model: valence, arousal, dominance)
+- **Encoding** is shaped by the agent's HEXACO personality traits ([Ashton & Lee, 2007](https://doi.org/10.1177/1088868306294907)) and current 3-axis affect state (`valence`, `activation`, `assertiveness`; Mehrabian & Russell, 1974; [Russell & Mehrabian, 1977](https://doi.org/10.1016/0092-6566(77)90037-X))
 - **Forgetting** follows the Ebbinghaus exponential decay curve, with retrieval-induced reinforcement via spaced repetition
 - **Retrieval** combines six weighted signals (strength, embedding similarity, recency, emotional congruence, graph activation, importance) into a composite score
 - **Working memory** enforces Baddeley's slot-based capacity limits (7±2), modulated by traits
@@ -48,6 +48,7 @@ Each model below has a one-to-one analogue in the source. The point of the table
 | Arousal curve | [Yerkes & Dodson, 1908](https://onlinelibrary.wiley.com/doi/abs/10.1002/cne.920180503) | Encoding quality peaks at moderate arousal (inverted-U) |
 | Flashbulb memories | [Brown & Kulik, 1977](https://psycnet.apa.org/record/1977-29748-001) | High-emotion events create vivid, persistent traces |
 | Mood-congruent encoding | [Bower, 1981](https://psycnet.apa.org/doi/10.1037/0003-066X.36.2.129) | Content matching current mood valence encodes more strongly |
+| 3-axis affect (`valence`, `activation`, `assertiveness`) | Mehrabian & Russell, 1974; [Russell & Mehrabian, 1977](https://doi.org/10.1016/0092-6566(77)90037-X) | Three-factor affective coordinates stored on each trace and normalized via `AffectState` / `normalizeAffectState` |
 | Spreading activation | [Anderson, 1983](https://psycnet.apa.org/record/1984-00248-001) (ACT-R) | BFS through associative graph with activation decay |
 | Hebbian learning | [Hebb, 1949](https://en.wikipedia.org/wiki/Organization_of_Behavior) | Co-retrieval strengthens graph edges |
 | HEXACO personality | [Ashton & Lee, 2007](https://doi.org/10.1177/1088868306294907) | Trait-driven encoding weights and memory capacity modulation |
@@ -119,7 +120,7 @@ Every memory is wrapped in a [`MemoryTrace`](https://github.com/framerslab/agent
 | **Identity** | `id`, `type`, `scope`, `scopeId` | Classification and routing |
 | **Content** | `content`, `structuredData`, `entities`, `tags` | The actual memory data |
 | **Provenance** | `sourceType`, `sourceId`, `confidence`, `verificationCount`, `contradictedBy` | Source monitoring to prevent confabulation |
-| **Emotional Context** | `valence`, `arousal`, `dominance`, `intensity`, `gmiMood` | PAD snapshot at encoding time |
+| **Emotional Context** | `valence`, `arousal`, `dominance`, `intensity`, `gmiMood` | 3-axis affect (`valence`, `activation`, `assertiveness`) snapshot at encoding time (legacy `arousal`/`dominance` field names accepted alongside `AffectState`) |
 | **Decay Parameters** | `encodingStrength` (S0), `stability` (tau), `importance`, `retrievalCount`, `accessCount`, `lastAccessedAt` | Ebbinghaus curve inputs |
 | **Spaced Repetition** | `reinforcementInterval`, `nextReinforcementAt` | Interval doubling schedule |
 | **Graph** | `associatedTraceIds` | Links to related traces |
@@ -1470,7 +1471,7 @@ interface CognitiveMemoryConfig {
   // --- Agent identity ---
   agentId: string;
   traits: HexacoTraits;              // { honesty, emotionality, extraversion, agreeableness, conscientiousness, openness }
-  moodProvider: () => PADState;      // Callback to get current mood
+  moodProvider: () => PADState;      // Callback returning current 3-axis affect coordinates ({ valence, arousal, dominance }; normalize AffectState via normalizeAffectState)
 
   // --- Feature detection ---
   featureDetectionStrategy: 'keyword' | 'llm' | 'hybrid';
@@ -1635,7 +1636,7 @@ console.log(`Pruned ${consolidation.prunedCount}, created ${consolidation.schema
 
 ## Integration with GMI
 
-A GMI with cognitive memory calls the manager through [`CognitiveMemoryBridge`](https://github.com/framerslab/agentos/blob/master/src/cognition/substrate/CognitiveMemoryBridge.ts) at two points of its turn. The calls below show a standalone GMI. A workspace-backed souled agent instead files accepted session turns under its user's or anonymous session's conversation key and uses a neutral stamp by default. In these examples, `mood` is the GMI's PAD state and `gmiMood` its mood label.
+A GMI with cognitive memory calls the manager through [`CognitiveMemoryBridge`](https://github.com/framerslab/agentos/blob/master/src/cognition/substrate/CognitiveMemoryBridge.ts) at two points of its turn. The calls below show a standalone GMI. A workspace-backed souled agent instead files accepted session turns under its user's or anonymous session's conversation key and uses a neutral stamp by default. In these examples, `mood` is the GMI's 3-axis affect state (`valence`, `activation`, `assertiveness`, normalized to `{ valence, arousal, dominance }` on the low-level manager interface; `AgentMemory` and `MultimodalMemoryBridge` accept canonical `AffectState` directly) and `gmiMood` is its mood label.
 
 ### Before Prompt Construction (Retrieve + Assemble)
 
@@ -1669,7 +1670,7 @@ await cognitiveMemory.observe('assistant', assistantResponse, mood);
 await cognitiveMemory.encode(assistantResponse, mood, gmiMood, {
   type: 'semantic',
   scope: 'user',
-  scopeId: sessionId,
+  scopeId: userId ?? sessionId,
   sourceType: 'agent_inference',
   tags: ['assistant', personaId, userId],
 });
@@ -1689,7 +1690,7 @@ With a learning layer the GMI reads and files under the scope ids its learner se
 | 2 | No forgetting | Ebbinghaus decay with per-trace stability |
 | 3 | No spaced repetition | Retrieval grows stability (desirable difficulty) and doubles the review interval |
 | 4 | No working memory limit | Slot-based working memory, 5 to 9 slots by traits |
-| 5 | No emotional context | PAD snapshot at encoding, mood-congruent retrieval bias |
+| 5 | No emotional context | 3-axis affect (`valence`, `activation`, `assertiveness`) snapshot at encoding, affect-congruent retrieval bias |
 | 6 | One retrieval signal (similarity) | Six-signal score (strength, similarity, recency, emotion, graph, importance) |
 | 7 | No memory graph | `IMemoryGraph` with 8 edge types and spreading activation |
 | 8 | No consolidation | Five steps: decay sweep, replay, schema integration, conflict resolution, reinforcement |
@@ -1865,9 +1866,10 @@ The runtime constants, formulas, weights, and design decisions in this page are 
 - Hebb, D. O. (1949). [*The Organization of Behavior: A Neuropsychological Theory.*](https://en.wikipedia.org/wiki/Organization_of_Behavior) Wiley. — "Cells that fire together, wire together."
 - Johnson, M. K., Hashtroudi, S., & Lindsay, D. S. (1993). [*Source monitoring.*](https://psycnet.apa.org/record/1993-18254-001) *Psychological Bulletin*, 114(1), 3–28. — Source-monitoring framework underpinning the per-source decay multipliers.
 
-### Personality structure
+### Personality and 3-axis affect structure
 
-- Ashton, M. C., & Lee, K. (2007). [*Empirical, theoretical, and practical advantages of the HEXACO model of personality structure.*](https://doi.org/10.1177/1088868306294907) *Personality and Social Psychology Review*, 11(2), 150–166. — HEXACO six-factor model.
+- Ashton, M. C., & Lee, K. (2007). [Empirical, theoretical, and practical advantages of the HEXACO model of personality structure](https://doi.org/10.1177/1088868306294907). *Personality and Social Psychology Review*, 11(2), 150–166. — HEXACO six-factor model.
+- Mehrabian, A., & Russell, J. A. (1974). *An Approach to Environmental Psychology*. Cambridge, MA: MIT Press; Russell, J. A., & Mehrabian, A. (1977). [Evidence for a three-factor theory of emotions](https://doi.org/10.1016/0092-6566(77)90037-X). *Journal of Research in Personality*, 11(3), 273–294. — 3-axis affect model (`valence`, `activation`, `assertiveness`).
 
 ### Retrieval-augmented generation
 

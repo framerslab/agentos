@@ -166,7 +166,7 @@ When `axes.affection.enabled` is `false` (the `'professional'` default), `affect
 ### Lexical scoring, anti-runaway clamps, and HEXACO sensitivity
 
 1. **Zero-LLM lexical scorer (`scoreTurn()`):** Evaluates written user turns without extra LLM calls. Under `lexiconMode: 'technical'` (the `'professional'` default), software/ops terminology (`kill`, `fatal`, `abort`, `crash`, `destroy`, etc. — plus any host `neutralTerms`) is neutralized so debugging sessions do not trigger false tension spikes. Non-Latin text is attenuated automatically, and `lexiconMode: 'off'` disables lexical scoring when you rely solely on explicit API calls or a custom `evaluator`.
-2. **HEXACO trait modulation (`computeHexacoSensitivity()`):** The agent's six HEXACO traits shape sensitivity multipliers (for example, high Agreeableness/Emotionality amplify affection and trust responsiveness while modulating tension recovery). See [HEXACO Personality](./HEXACO_PERSONALITY.md).
+2. **HEXACO trait modulation (`computeHexacoSensitivity()`):** The agent's six HEXACO traits ([Ashton & Lee, 2007](https://doi.org/10.1177/1088868306294907)) shape sensitivity multipliers (for example, high Agreeableness/Emotionality amplify affection and trust responsiveness while modulating tension recovery). See [HEXACO Personality](./HEXACO_PERSONALITY.md).
 3. **Anti-runaway per-turn clamps & realized deltas:** Automatic lexical deltas are strictly clamped per turn, and `applyDelta()` persists **realized post-clamp deltas (`after - before`)** so provenance history, consolidation drift sums, and later event supersessions never exaggerate changes near axis limits. Automatic no-op writes below the minimum delta threshold (`< 0.01` with no structured changes) are skipped cleanly.
 4. **Custom `evaluator` hook:** Supply `evaluator(ctx)` to integrate a domain classifier or LLM grader alongside (or in place of) the lexical scorer.
 
@@ -182,7 +182,7 @@ When `axes.affection.enabled` is `false` (the `'professional'` default), `affect
 Each of the five downstream consumers can be toggled independently under `relationship.consumers`:
 
 1. **Prompt posture (`promptContext`):** Injects a compact `## Relationship Context` section (hard-capped at `<= 120` tokens / `480` chars) before the agent's `hardLimits` tail across both GMI turns and legacy `agent().session().send()` / `.stream()` (including multi-step tool loops and structured `SystemContentBlock[]` system prompts).
-2. **Affective mood coupling (`moodCoupling`):** Maps relational warmth and tension into bounded valence, activation, and assertiveness offsets on the GMI's emotional state (scoped strictly to the active turn's `userId`).
+2. **Affective mood coupling (`moodCoupling`):** Maps relational warmth and tension into bounded 3-axis affect (`valence`, `activation`, `assertiveness`; Mehrabian & Russell, 1974; [Russell & Mehrabian, 1977](https://doi.org/10.1016/0092-6566(77)90037-X)) offsets on the GMI's emotional state (scoped strictly to the active turn's `userId`).
 3. **Memory salience (`memorySalience`):** Feeds both pre-turn relational warmth/tension and a synchronous lexical `turnImpactDelta` preview into `EncodingModel` and `RetrievalPriorityScorer` so emotionally significant exchanges boost memory encoding and recall before filing runs.
 4. **Avatar bindings (`avatarBindings`):** Exposes synchronous `agent.getAvatarBindings(userId?)` / `gmi.getAvatarBindings(userId?)` reading cached live `trust`, `affection`, and `relationshipWarmth` normalized to `[0, 1]`. Unscoped calls without `userId` always return neutral zeros so shared multi-user agents never leak another user's live state.
 5. **Consolidation persona drift (`driftFeed`):** Exposes commit-ordered net deltas via `sumDeltasAfterCursor()` / `consumeConsolidationDriftWindow()` to `ConsolidationPipeline` (wired on both standard and `souledAgent()` GMI cognitive memory) while `filterLearnableDriftProposals()` locks operator-only HEXACO traits against uncontrolled drift.
@@ -263,12 +263,17 @@ When backed by an AgentOS `Brain` (SQLite via `better-sqlite3`/`sql.js` or Postg
 - [`src/cognition/relationship/RelationshipStore.ts`](https://github.com/framerslab/agentos/blob/master/src/cognition/relationship/RelationshipStore.ts) — `BrainRelationshipStore`, `SqlRelationshipStore`, `InMemoryRelationshipStore`, CAS + `FOR UPDATE` locking, and DSAR export helpers
 - [`src/cognition/relationship/profiles.ts`](https://github.com/framerslab/agentos/blob/master/src/cognition/relationship/profiles.ts) — Frozen `RELATIONSHIP_PRESETS` and fail-loud `resolveRelationshipConfig()`
 - [`src/cognition/relationship/scoring.ts`](https://github.com/framerslab/agentos/blob/master/src/cognition/relationship/scoring.ts) — Zero-LLM lexical scorer, technical jargon neutralizer, and non-Latin attenuation
-- [`src/cognition/relationship/transitions.ts`](https://github.com/framerslab/agentos/blob/master/src/cognition/relationship/transitions.ts) — HEXACO sensitivity, asymmetric decay, hysteresis bands, clamped transitions, PAD/salience derivation, and locked-boundary prompt renderer
+- [`src/cognition/relationship/transitions.ts`](https://github.com/framerslab/agentos/blob/master/src/cognition/relationship/transitions.ts) — HEXACO sensitivity, asymmetric decay, hysteresis bands, clamped transitions, 3-axis affect (`valence`, `activation`, `assertiveness`) and salience derivation, and locked-boundary prompt renderer
 - [`src/cognition/relationship/types.ts`](https://github.com/framerslab/agentos/blob/master/src/cognition/relationship/types.ts) — Public TypeScript interfaces and constants
 - [`src/cognition/memory/retrieval/store/migrations/v3-to-v4.ts`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/retrieval/store/migrations/v3-to-v4.ts) — Brain v3-to-v4 migration adding `agentos_relationships` and `agentos_relationship_events`
 - [`tests/relationship/RelationshipEngine.spec.ts`](https://github.com/framerslab/agentos/blob/master/tests/relationship/RelationshipEngine.spec.ts) — Unit & invariant suite
 - [`tests/relationship/RelationshipStore.sql.spec.ts`](https://github.com/framerslab/agentos/blob/master/tests/relationship/RelationshipStore.sql.spec.ts) — SQLite/PostgreSQL durability, migration, concurrency, and merge lineage suite
 - [`tests/relationship/RelationshipRuntime.e2e.spec.ts`](https://github.com/framerslab/agentos/blob/master/tests/relationship/RelationshipRuntime.e2e.spec.ts) — End-to-end `agent()`, `gmi()`, and `souledAgent()` lifecycle suite
+
+## References
+
+- Ashton, M. C., & Lee, K. (2007). [Empirical, theoretical, and practical advantages of the HEXACO model of personality structure](https://doi.org/10.1177/1088868306294907). *Personality and Social Psychology Review*, 11(2), 150–166.
+- Mehrabian, A., & Russell, J. A. (1974). *An Approach to Environmental Psychology*. Cambridge, MA: MIT Press; Russell, J. A., & Mehrabian, A. (1977). [Evidence for a three-factor theory of emotions](https://doi.org/10.1016/0092-6566(77)90037-X). *Journal of Research in Personality*, 11(3), 273–294.
 
 ## See Also
 

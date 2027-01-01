@@ -99,7 +99,7 @@ What Simli documents about face builds ([Generate Trinity Face](https://docs.sim
 
 ## Mood-to-Media Manifest & Catalog
 
-`@framers/agentos/io/avatar/client` provides renderer-agnostic, zero-DOM mood-to-image/video asset mapping, PAD-aware resolution, and static catalog inspection:
+`@framers/agentos/io/avatar/client` provides renderer-agnostic, zero-DOM mood-to-image/video asset mapping, 3-axis affect (`valence`, `activation`, `assertiveness`; Mehrabian & Russell, 1974; [Russell & Mehrabian, 1977](https://doi.org/10.1016/0092-6566(77)90037-X)) resolution (with HEXACO-modulated relationship bindings per [Ashton & Lee, 2007](https://doi.org/10.1177/1088868306294907)), and static catalog inspection:
 
 ```typescript
 import {
@@ -120,7 +120,7 @@ const catalog = inspectMoodMediaCatalog(manifest!);
 - **Resolution order:** `exact_mood` (including aliases) → `nearest_pad` within `padThreshold` (guarded by `minDwellMs` and `hysteresisMargin` anti-flicker hold) → `neutral_fallback`. Every result returns an explicit `matchReason` and `fallbackChain`.
 - **Static & reduced-motion mode:** Pass `{ preferStatic: true }` to resolve still images or `posterUrl` fallbacks instead of looping videos.
 - **Persistence:** `MoodMediaStore` in `@framers/agentos/io/media/avatar` stores character manifests through `@framers/sql-storage-adapter` (`agentos_avatar_mood_media`), persisting immutable asset IDs, content hashes, and identity versions while refusing raw inline `data:` blobs by default.
-- **Live agent bindings:** `getAvatarBindings()` derives live `emotion`, `intensity`, `stress`, and `anger` from PAD values supplied via `setAvatarBindingOverrides({ pad })` (not from static avatar configuration). Automatic `activeMedia` selection also requires usable configured media on the agent (such as `avatar.moodMedia` or `avatar.identityPackage`):
+- **Live agent bindings:** `getAvatarBindings()` derives live `emotion`, `intensity`, `stress`, and `anger` from 3-axis affect (`valence`, `activation`, `assertiveness`) coordinates supplied via `setAvatarBindingOverrides({ pad })` (where the legacy `pad` option carries `{ valence, arousal, dominance }` coordinates; not from static avatar configuration). Automatic `activeMedia` selection also requires usable configured media on the agent (such as `avatar.moodMedia` or `avatar.identityPackage`):
 
 ```typescript
 if (manifest) {
@@ -138,3 +138,8 @@ if (manifest) {
   const bindings = a.getAvatarBindings();
 }
 ```
+
+## References
+
+- Mehrabian, A., & Russell, J. A. (1974). *An Approach to Environmental Psychology*. Cambridge, MA: MIT Press; Russell, J. A., & Mehrabian, A. (1977). [Evidence for a three-factor theory of emotions](https://doi.org/10.1016/0092-6566(77)90037-X). *Journal of Research in Personality*, 11(3), 273–294.
+- Ashton, M. C., & Lee, K. (2007). [Empirical, theoretical, and practical advantages of the HEXACO model of personality structure](https://doi.org/10.1177/1088868306294907). *Personality and Social Psychology Review*, 11(2), 150–166.

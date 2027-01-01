@@ -617,7 +617,7 @@ interface MemoryTrace {
   entities: string[];                  // Extracted entity references
   tags: string[];                      // Classification tags
   provenance: MemoryProvenance;        // Source type, confidence, verification count
-  emotionalContext: EmotionalContext;   // PAD model: valence, arousal, dominance
+  emotionalContext: EmotionalContext;   // 3-axis affect: valence, activation (arousal), assertiveness (dominance)
   encodingStrength: number;            // S0: initial strength at creation
   stability: number;                   // Time constant (ms), grows with retrieval
   retrievalCount: number;              // Successful retrieval count
@@ -645,7 +645,7 @@ Retrieval combines six weighted signals to rank candidate traces ([`RetrievalPri
 
 ### Eight Cognitive Mechanisms
 
-Located in `cognition/memory/mechanisms/`; seven of the eight are scaled by a HEXACO trait, all but temporal gist extraction. They run when `CognitiveMemoryManager` is initialized with a `cognitiveMechanisms` config:
+Located in `cognition/memory/mechanisms/`; seven of the eight are scaled by a HEXACO trait ([Ashton & Lee, 2007](https://doi.org/10.1177/1088868306294907)), alongside 3-axis affect (`valence`, `activation`, `assertiveness`; Mehrabian & Russell, 1974; [Russell & Mehrabian, 1977](https://doi.org/10.1016/0092-6566(77)90037-X)), all but temporal gist extraction. They run when `CognitiveMemoryManager` is initialized with a `cognitiveMechanisms` config:
 
 | Mechanism | HEXACO Modulator | Effect |
 |-----------|-----------------|--------|
@@ -1202,3 +1202,8 @@ When `emergent: true` is set in [`AgentOSConfig`](https://github.com/framerslab/
 - [`SelfEvaluateTool`](https://github.com/framerslab/agentos/blob/master/src/cognition/emergent/SelfEvaluateTool.ts) -- Agent self-assessment using LLM-as-judge
 
 For details, see [Emergent Capabilities](./EMERGENT_CAPABILITIES.md) and [Self-Extension](../SELF_EXTENSION.md).
+
+## References
+
+- Ashton, M. C., & Lee, K. (2007). [Empirical, theoretical, and practical advantages of the HEXACO model of personality structure](https://doi.org/10.1177/1088868306294907). *Personality and Social Psychology Review*, 11(2), 150–166.
+- Mehrabian, A., & Russell, J. A. (1974). *An Approach to Environmental Psychology*. Cambridge, MA: MIT Press; Russell, J. A., & Mehrabian, A. (1977). [Evidence for a three-factor theory of emotions](https://doi.org/10.1016/0092-6566(77)90037-X). *Journal of Research in Personality*, 11(3), 273–294.
