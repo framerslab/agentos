@@ -498,9 +498,14 @@ Implements Anderson's ACT-R spreading activation model. Given seed nodes (top re
 
 ### Hebbian Learning
 
-After retrieval, the top five retrieved memories are recorded via `recordCoActivation()`. This strengthens `CO_ACTIVATED` edges between memories that are frequently retrieved together, implementing the Hebbian rule: "neurons that fire together wire together."
+After retrieval, `recordCoActivation()` strengthens the strongest association between each pair
+of the top five memories. It creates a `CO_ACTIVATED` link when the pair has no link.
 
-The learning rate (default 0.1) controls how quickly edge weights grow.
+`KnowledgeGraphMemoryGraph` keeps one link per pair and type. For `CO_ACTIVATED`, `SHARED_ENTITY`
+and `SAME_TOPIC`, either order of the pair updates the same link. The learning rate (default 0.1)
+sets the increase per recall, up to a weight of 1. The walk counts only the strongest copy of
+each link type and skips `SUPERSEDES` and `CONTRADICTS`. Those two types also prevent the pair
+from learning a stronger association on recall.
 
 ---
 

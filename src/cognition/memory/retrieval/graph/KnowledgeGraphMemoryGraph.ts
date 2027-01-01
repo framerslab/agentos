@@ -4,13 +4,14 @@
  * Maps memory graph operations to the existing IKnowledgeGraph interface:
  * - Nodes = KnowledgeEntity of type 'memory'
  * - Edges = KnowledgeRelation with memory-specific labels
- * - Uses traverse() and getNeighborhood() for spreading activation
+ * - Reads each memory's relations for spreading activation
  * - Leverages existing Neo4j backend at scale
  *
  * @module agentos/memory/graph/KnowledgeGraphMemoryGraph
  */
 
-import type { IKnowledgeGraph, KnowledgeEntity, KnowledgeRelation } from './knowledge/IKnowledgeGraph.js';
+import { sha256 } from '../../core/util/crossPlatformCrypto.js';
+import type { IKnowledgeGraph, KnowledgeRelation } from './knowledge/IKnowledgeGraph.js';
 import type {
   IMemoryGraph,
   MemoryGraphNodeMeta,
@@ -51,6 +52,26 @@ function labelToEdgeType(label: string, properties?: Record<string, unknown>): M
   if (properties?.memoryEdgeType) return properties.memoryEdgeType as MemoryEdgeType;
   if (label in EDGE_TYPE_TO_LABEL) return label as MemoryEdgeType;
   return LABEL_TO_EDGE_TYPE[label] ?? 'SHARED_ENTITY';
+}
+
+function orderedEdge(edge: MemoryEdge): MemoryEdge {
+  const symmetric = edge.type === 'SHARED_ENTITY' || edge.type === 'SAME_TOPIC' || edge.type === 'CO_ACTIVATED';
+  return symmetric && edge.sourceId > edge.targetId
+    ? { ...edge, sourceId: edge.targetId, targetId: edge.sourceId }
+    : edge;
+}
+
+async function relationId(edge: MemoryEdge): Promise<string> {
+  const { type, sourceId, targetId } = orderedEdge(edge);
+  return (await sha256(`mem_link:${type}:${sourceId}:${targetId}`)).slice(0, 32);
+}
+
+function connects(edge: Pick<MemoryEdge, 'sourceId' | 'targetId'>, a: string, b: string): boolean {
+  return (edge.sourceId === a && edge.targetId === b) || (edge.sourceId === b && edge.targetId === a);
+}
+
+function isMemoryRelation(rel: KnowledgeRelation): boolean {
+  return Boolean(rel.properties?.memoryEdgeType) && rel.source.method === 'cognitive-memory';
 }
 
 // ---------------------------------------------------------------------------
@@ -117,8 +138,10 @@ export class KnowledgeGraphMemoryGraph implements IMemoryGraph {
     if (!this.nodeCache.has(edge.sourceId) || !this.nodeCache.has(edge.targetId)) return;
     if (edge.sourceId === edge.targetId) return;
 
+    edge = orderedEdge(edge);
     const relationType = EDGE_TYPE_TO_LABEL[edge.type] as KnowledgeRelation['type'];
     await this.kg.upsertRelation({
+      id: await relationId(edge),
       sourceId: edge.sourceId,
       targetId: edge.targetId,
       type: relationType,
@@ -147,24 +170,16 @@ export class KnowledgeGraphMemoryGraph implements IMemoryGraph {
   }
 
   async removeEdge(sourceId: string, targetId: string): Promise<void> {
-    // Find the relation ID first
     const relations = await this.kg.getRelations(sourceId, { direction: 'both' });
     for (const rel of relations) {
-      if (
-        (rel.sourceId === sourceId && rel.targetId === targetId) ||
-        (rel.sourceId === targetId && rel.targetId === sourceId)
-      ) {
+      if (connects(rel, sourceId, targetId) && isMemoryRelation(rel)) {
         await this.kg.deleteRelation(rel.id);
-        break;
       }
     }
 
-    // Update cache
-    const sourceEdges = this.edgeCache.get(sourceId);
-    if (sourceEdges) {
-      this.edgeCache.set(sourceId, sourceEdges.filter(
-        (e) => !(e.targetId === targetId || e.sourceId === targetId),
-      ));
+    for (const id of [sourceId, targetId]) {
+      const edges = this.edgeCache.get(id);
+      if (edges) this.edgeCache.set(id, edges.filter(e => !connects(e, sourceId, targetId)));
     }
   }
 
@@ -180,18 +195,19 @@ export class KnowledgeGraphMemoryGraph implements IMemoryGraph {
         if (!this.nodeCache.has(nodeId)) return [];
 
         try {
-          const { relations } = await this.kg.getNeighborhood(nodeId, 1);
-          return relations
-            .filter((r) => {
-              if (r.sourceId !== nodeId && r.targetId !== nodeId) return false;
-              const edgeType = labelToEdgeType(r.label || r.type, r.properties);
-              return edgeType !== 'SUPERSEDES' && edgeType !== 'CONTRADICTS' && r.type !== 'opposite_of';
-            })
-            .map((r) => ({
-              id: r.sourceId === nodeId ? r.targetId : r.sourceId,
-              weight: r.weight,
-            }))
-            .filter((n) => this.nodeCache.has(n.id));
+          const relations = await this.kg.getRelations(nodeId, { direction: 'both' });
+          const strongest = new Map<string, { id: string; weight: number }>();
+          for (const rel of relations) {
+            if (rel.sourceId !== nodeId && rel.targetId !== nodeId) continue;
+            const type = labelToEdgeType(rel.label || rel.type, rel.properties);
+            if (type === 'SUPERSEDES' || type === 'CONTRADICTS' || rel.type === 'opposite_of') continue;
+            const id = rel.sourceId === nodeId ? rel.targetId : rel.sourceId;
+            if (!this.nodeCache.has(id)) continue;
+            const key = `${type}:${id}`;
+            const previous = strongest.get(key);
+            if (!previous || previous.weight < rel.weight) strongest.set(key, { id, weight: rel.weight });
+          }
+          return [...strongest.values()];
         } catch {
           return [];
         }
@@ -212,32 +228,16 @@ export class KnowledgeGraphMemoryGraph implements IMemoryGraph {
         const idB = validIds[j]!;
         if (idA === idB) continue;
 
-        let existingEdges = this.getEdges(idA).filter(
-          (e) => e.targetId === idB || e.sourceId === idB,
-        );
+        let existingEdges = this.getEdges(idA).filter(e => connects(e, idA, idB));
+        let between: KnowledgeRelation[] = [];
 
         // If `edgeCache` is cold (e.g. after process restart), inspect persisted relations before writing
         // so co-activation never creates a `CO_ACTIVATED` bypass across a durable `SUPERSEDES` / `CONTRADICTS` pair.
         if (existingEdges.length === 0) {
           try {
             const persisted = await this.kg.getRelations(idA, { direction: 'both' });
-            const between = persisted.filter(
-              (rel) =>
-                (rel.sourceId === idA && rel.targetId === idB) ||
-                (rel.sourceId === idB && rel.targetId === idA),
-            );
-            if (
-              between.some((rel) => {
-                const edgeType = labelToEdgeType(rel.label || rel.type, rel.properties);
-                return (
-                  edgeType === 'SUPERSEDES' ||
-                  edgeType === 'CONTRADICTS' ||
-                  rel.type === 'opposite_of'
-                );
-              })
-            ) {
-              continue;
-            }
+            between = persisted.filter(rel => connects(rel, idA, idB));
+            if (between.some(rel => rel.type === 'opposite_of')) continue;
             existingEdges = between.map((rel) => ({
               sourceId: rel.sourceId,
               targetId: rel.targetId,
@@ -257,10 +257,17 @@ export class KnowledgeGraphMemoryGraph implements IMemoryGraph {
         }
 
         if (existingEdges.length > 0) {
-          // Strengthen existing associative edge
-          const edge = existingEdges[0]!;
+          const edge = existingEdges.reduce((best, next) => next.weight > best.weight ? next : best);
           const newWeight = Math.min(1.0, edge.weight + learningRate);
           await this.addEdge({ ...edge, weight: newWeight });
+          if (between.length) {
+            const keepId = await relationId(edge);
+            for (const rel of between) {
+              if (rel.id !== keepId && isMemoryRelation(rel) && rel.properties?.memoryEdgeType === edge.type) {
+                await this.kg.deleteRelation(rel.id);
+              }
+            }
+          }
         } else {
           await this.addEdge({
             sourceId: idA,
@@ -355,11 +362,9 @@ export class KnowledgeGraphMemoryGraph implements IMemoryGraph {
     // Cache for both endpoints
     for (const id of [edge.sourceId, edge.targetId]) {
       const list = this.edgeCache.get(id) ?? [];
-      // Remove existing edge between these two nodes
+      // Replace only the link written under this type and direction.
       const filtered = list.filter(
-        (e) =>
-          !((e.sourceId === edge.sourceId && e.targetId === edge.targetId) ||
-            (e.sourceId === edge.targetId && e.targetId === edge.sourceId)),
+        e => e.type !== edge.type || e.sourceId !== edge.sourceId || e.targetId !== edge.targetId,
       );
       filtered.push(edge);
       this.edgeCache.set(id, filtered);
