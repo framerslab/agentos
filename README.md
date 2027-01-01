@@ -22,7 +22,7 @@ npm install @framers/agentos
 
 ## Fast, Persistent Memory
 
-- **Batched memory ingestion:** `encodeBatch()` groups speaker exchanges, resolves relative dates into ISO headers, and links adjacent `±1` turns in SQLite or PostgreSQL.
+- **Batched memory ingestion:** `chunkConversationExchanges()` groups speaker turns and `resolveRelativeDates()` anchors relative dates into ISO headers before `encodeBatch()` persists items in batch and links adjacent `±1` turns (matching `episodeGroupId`, consecutive `chunkIndex`, scope, and user) in SQLite or PostgreSQL.
 - **Hybrid lexical and vector retrieval:** Embedded BM25 / FTS5 search fuses with dense vectors via Reciprocal Rank Fusion and optional [two-layer Stacked GraphRAG](./docs/memory/STACKED_GRAPHRAG.md).
 - **Pooled local ONNX reranking:** A multi-worker local `MiniLM-L6` ONNX cross-encoder reranks candidates in-process with `$0` external reranker API calls.
 
@@ -52,7 +52,7 @@ AgentOS tied Mastra for the top strict score (`68/100`, exact McNemar `p = 1.000
 
 ## Quick Start
 
-Requires Node.js 22+ (ESM). TypeScript 5.4+ declarations ship in the package. Export `ANTHROPIC_API_KEY=sk-ant-...` to run the stateful session below (when memory must persist across process restarts with default-ON false-premise checks, pass `memory.store` with `learning` and `learning.agentKey` to [`gmi()`](https://docs.agentos.sh/architecture/gmi#gmis-from-agent), or point [`souledAgent()`](https://docs.agentos.sh/features/personas) at a `SOUL.md` folder, which opens `memory/.store/memory.sqlite` by default; inline souls do not open a file store):
+Requires Node.js 22+ (ESM). TypeScript 5.4+ declarations ship in the package. Export `ANTHROPIC_API_KEY=sk-ant-...` to run the stateful session below (when memory must persist across process restarts with default-ON false-premise checks, pass `memory.store` with `learning` and `learning.agentKey` to [`gmi()`](https://docs.agentos.sh/architecture/gmi#gmis-from-agent), or point [`souledAgent()`](https://docs.agentos.sh/features/personas) at a `SOUL.md` folder, which opens `memory/.store/memory.sqlite` by default and adds premise checks when cognitive `memory` or `premiseGuard: {}` is enabled; inline souls do not open a file store):
 
 ```ts
 import { agent } from '@framers/agentos';
