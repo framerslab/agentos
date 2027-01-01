@@ -537,6 +537,12 @@ const vsmConfig: VectorStoreManagerConfig = {
 
 A persistent graph logs one warning per engine when it uses the generic `graphrag_` prefix or the empty prefix. Set `tablePrefix` to give the graph its own tables in a shared database.
 
+Give each table prefix to one process. Each save replaces the whole graph, so if two processes
+share a prefix, the last save wins. When the adapter supports transactions, a save or `clear()`
+holds the write lock until it commits or rolls back. Without transactions, an interrupted save
+can leave a partial graph. The engine lists documents only after writing the graph, so it can
+read unlisted documents again when you resubmit them.
+
 - If you use non-OpenAI embedding models (e.g., Ollama), set `GraphRAGConfig.embeddingDimension`, or provide an `embeddingManager` so the engine can probe the embedding dimension at runtime.
 - `GraphRAGEngine` can run without embeddings and/or without an LLM:
   - No embeddings: falls back to text matching (lower quality; no vector search).

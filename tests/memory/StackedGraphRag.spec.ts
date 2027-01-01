@@ -79,6 +79,34 @@ function makeKeywordEmbedder(): IEmbeddingManager {
   } as unknown as IEmbeddingManager;
 }
 
+type GraphPersistence = NonNullable<NonNullable<ConstructorParameters<typeof GraphRAGEngine>[0]>['persistenceAdapter']>;
+
+function watchGraphPersistence(brain: Brain, before: (sql: string) => void, transactional = true) {
+  const wrap = (db: GraphPersistence): GraphPersistence => ({
+    async exec(sql) {
+      before(sql);
+      return db.exec(sql);
+    },
+    async run(sql, params) {
+      before(sql);
+      return db.run(sql, params);
+    },
+    async get<T>(sql: string, params?: unknown[]) {
+      before(sql);
+      return db.get<T>(sql, params);
+    },
+    async all<T>(sql: string, params?: unknown[]) {
+      before(sql);
+      return db.all<T>(sql, params);
+    },
+  });
+  const adapter = wrap(brain);
+  if (transactional) {
+    adapter.transaction = fn => brain.transaction(trx => fn(wrap(trx)));
+  }
+  return adapter;
+}
+
 describe('Stacked GraphRAG + Layer 1 Entity Graph Activation', () => {
   it('Layer 1 (graphActivation: true) auto-extracts trace entities, computes non-zero graphActivation scores, and isolates co-occurrence edges by scope', async () => {
     const mem = await createAgentCognitiveMemory({
@@ -1824,6 +1852,56 @@ describe('Stacked GraphRAG + Layer 1 Entity Graph Activation', () => {
     }
   });
 
+  it.each([true, false])('recovers after an interrupted save with transactions %s', async transactional => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'graphrag-stop-'));
+    const dbPath = path.join(dir, 'brain.sqlite');
+    const config = { engineId: 'stop', tablePrefix: 'stop_gr_', generateEntityEmbeddings: false };
+    const first = { id: 'first', content: 'Aurora Project uses Cobalt Vault.' };
+    const second = { id: 'second', content: 'Zephyr Relay uses Vulcan Engine.' };
+    try {
+      const brain = await Brain.openSqlite(dbPath);
+      try {
+        let inserts = 0;
+        let interrupt = false;
+        const persistenceAdapter = watchGraphPersistence(brain, sql => {
+          if (!interrupt) return;
+          if (/^\s*INSERT INTO/i.test(sql)) inserts++;
+          if (inserts >= 3) throw new Error('write interrupted');
+        }, transactional);
+        const engine = new GraphRAGEngine({ persistenceAdapter });
+        await engine.initialize(config);
+        await engine.ingestDocuments([first]);
+        interrupt = true;
+        await expect(engine.ingestDocuments([second])).rejects.toThrow('write interrupted');
+        await expect(engine.shutdown()).rejects.toThrow('write interrupted');
+      } finally {
+        await brain.close();
+      }
+
+      const reopened = await Brain.openSqlite(dbPath);
+      const restored = new GraphRAGEngine({ persistenceAdapter: reopened });
+      try {
+        await restored.initialize(config);
+        const listed = await reopened.all<{ document_id: string }>('SELECT document_id FROM stop_gr_ingested_documents');
+        expect(listed).toEqual(transactional ? [{ document_id: first.id }] : []);
+        if (transactional) {
+          expect((await restored.getEntities()).map(e => e.name).sort()).toEqual(['Aurora Project', 'Cobalt Vault']);
+          expect((await restored.getStats()).totalRelationships).toBe(1);
+        }
+        const result = await restored.ingestDocuments([second]);
+        expect(result.entitiesExtracted).toBe(2);
+        expect((await restored.getEntities()).map(e => e.name)).toEqual(
+          expect.arrayContaining(['Zephyr Relay', 'Vulcan Engine']),
+        );
+      } finally {
+        await restored.shutdown();
+        await reopened.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('keeps persistenceDirty set when a save fails mid-rewrite and skips redundant queued incremental saves', async () => {
     const dir = mkdtempSync(path.join(tmpdir(), 'graphrag-persist-retry-'));
     const dbPath = path.join(dir, 'brain.sqlite');
@@ -1837,7 +1915,10 @@ describe('Stacked GraphRAG + Layer 1 Entity Graph Activation', () => {
 
     try {
       const brain1 = await Brain.openSqlite(dbPath, { brainId: 'graphrag-persist-retry' });
-      const engine1 = new GraphRAGEngine({ persistenceAdapter: brain1 });
+      let beforeWrite: ((sql: string) => void) | undefined;
+      const engine1 = new GraphRAGEngine({
+        persistenceAdapter: watchGraphPersistence(brain1, sql => beforeWrite?.(sql)),
+      });
       try {
         await engine1.initialize(engineConfig);
         await engine1.ingestDocuments([
@@ -1845,15 +1926,13 @@ describe('Stacked GraphRAG + Layer 1 Entity Graph Activation', () => {
         ]);
 
         // Inject a failure on the first INSERT during a forced save after DELETE runs.
-        const origRun = brain1.run.bind(brain1);
         let failNextInsert = true;
-        brain1.run = (async (sql: string, params?: any[]) => {
+        beforeWrite = sql => {
           if (failNextInsert && sql.includes('INSERT INTO') && sql.includes('entities')) {
             failNextInsert = false;
             throw new Error('simulated mid-rewrite insert failure');
           }
-          return origRun(sql, params);
-        }) as typeof brain1.run;
+        };
 
         await expect((engine1 as any).persistAll({ force: true })).rejects.toThrow(
           'simulated mid-rewrite insert failure',
@@ -1864,16 +1943,14 @@ describe('Stacked GraphRAG + Layer 1 Entity Graph Activation', () => {
         // and an incremental save queued while that save is in flight must skip a redundant rewrite.
         let deleteCount = 0;
         let queuedSave: Promise<void> | undefined;
-        const origExec = brain1.exec.bind(brain1);
-        brain1.exec = (async (sql: string) => {
+        beforeWrite = sql => {
           if (sql.includes('DELETE FROM')) {
             deleteCount += 1;
             if (deleteCount === 1) {
               queuedSave = (engine1 as any).persistAll();
             }
           }
-          return origExec(sql);
-        }) as typeof brain1.exec;
+        };
 
         await engine1.ingestDocuments([
           { id: 'doc-1', content: 'Ada Lovelace designed the Analytical Engine.' },

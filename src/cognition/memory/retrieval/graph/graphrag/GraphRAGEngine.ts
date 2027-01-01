@@ -302,6 +302,10 @@ interface LLMProvider {
 }
 
 interface PersistenceAdapter {
+  transaction?<T>(fn: (trx: PersistenceAdapter) => Promise<T>): Promise<T>;
+  capabilities?: ReadonlySet<string>;
+  /** A brain exposes capabilities on its underlying adapter. */
+  adapter?: { capabilities?: ReadonlySet<string> };
   exec(script: string): Promise<void>;
   run(statement: string, parameters?: any[]): Promise<{ changes: number }>;
   all<T = unknown>(statement: string, parameters?: any[]): Promise<T[]>;
@@ -2793,14 +2797,8 @@ Provide a comprehensive answer based on the information above.`,
       this.graph = new ClearGraphCtor({ multi: false, type: 'undirected' });
 
       if (this.persistenceAdapter) {
-        await this.persistenceAdapter.exec(`
-          DELETE FROM ${this.tablePrefix}document_relationships;
-          DELETE FROM ${this.tablePrefix}document_entities;
-          DELETE FROM ${this.tablePrefix}entities;
-          DELETE FROM ${this.tablePrefix}relationships;
-          DELETE FROM ${this.tablePrefix}communities;
-          DELETE FROM ${this.tablePrefix}ingested_documents;
-        `);
+        // The in-memory snapshot is empty, so this runs only the deletes.
+        await this.replaceSnapshot(this.persistenceAdapter);
       }
       this.persistenceDirty = false;
     } finally {
@@ -3136,23 +3134,41 @@ Provide a comprehensive answer based on the information above.`,
     const versionBeforePersist = this.stateVersion;
 
     try {
-      // Keep persistence consistent with in-memory state (communities are recomputed with fresh IDs each ingest).
-      await this.persistenceAdapter.exec(`
+      await this.replaceSnapshot(this.persistenceAdapter);
+    } catch (error) {
+      // Retry the snapshot on the next save, including after a rollback.
+      this.markPersistenceDirty();
+      throw error;
+    }
+
+    if (this.stateVersion === versionBeforePersist) {
+      this.persistenceDirty = false;
+    }
+  }
+
+  private async replaceSnapshot(adapter: PersistenceAdapter): Promise<void> {
+    const capabilities = adapter.capabilities ?? adapter.adapter?.capabilities;
+    const writeSnapshot = this.writeSnapshot.bind(this);
+    if (typeof adapter.transaction === 'function' && capabilities?.has('transactions') !== false) {
+      await adapter.transaction(writeSnapshot);
+    } else {
+      await writeSnapshot(adapter);
+    }
+  }
+
+  private async writeSnapshot(db: PersistenceAdapter): Promise<void> {
+    // A document added while the rows are being written belongs to the next save.
+    const documents = Array.from(this.ingestedDocumentIds, id => [id, this.ingestedDocumentHashes.get(id)] as const);
+
+    // Without a transaction, a document must be unlisted until all its rows are in place.
+    await db.exec(`
+      DELETE FROM ${this.tablePrefix}ingested_documents;
       DELETE FROM ${this.tablePrefix}document_relationships;
       DELETE FROM ${this.tablePrefix}document_entities;
       DELETE FROM ${this.tablePrefix}communities;
       DELETE FROM ${this.tablePrefix}relationships;
       DELETE FROM ${this.tablePrefix}entities;
-      DELETE FROM ${this.tablePrefix}ingested_documents;
     `);
-
-    // Persist ingested document IDs + content hashes first.
-    for (const docId of this.ingestedDocumentIds) {
-      await this.persistenceAdapter.run(
-        `INSERT INTO ${this.tablePrefix}ingested_documents (document_id, ingested_at, content_hash) VALUES (?, ?, ?)`,
-        [docId, new Date().toISOString(), this.ingestedDocumentHashes.get(docId) ?? null],
-      );
-    }
 
     // Persist entities.
     //
@@ -3166,7 +3182,7 @@ Provide a comprehensive answer based on the information above.`,
     // and the `EXCLUDED.<col>` reference pulls the proposed insert
     // value without re-binding parameters.
     for (const entity of this.entities.values()) {
-      await this.persistenceAdapter.run(
+      await db.run(
         `INSERT INTO ${this.tablePrefix}entities
          (id, name, type, description, properties_json, embedding_json, source_document_ids_json, frequency, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -3198,7 +3214,7 @@ Provide a comprehensive answer based on the information above.`,
     // Persist relationships (see entity comment above for the
     // INSERT OR REPLACE → ON CONFLICT migration rationale).
     for (const rel of this.relationships.values()) {
-      await this.persistenceAdapter.run(
+      await db.run(
         `INSERT INTO ${this.tablePrefix}relationships
          (id, source_entity_id, target_entity_id, type, description, weight, properties_json, source_document_ids_json, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -3230,7 +3246,7 @@ Provide a comprehensive answer based on the information above.`,
     // the next initialize() re-detects communities from the restored graph.
     const communitiesToPersist = this.communitiesDirty ? [] : Array.from(this.communities.values());
     for (const community of communitiesToPersist) {
-      await this.persistenceAdapter.run(
+      await db.run(
         `INSERT INTO ${this.tablePrefix}communities
          (id, level, parent_community_id, child_community_ids_json, entity_ids_json, relationship_ids_json, summary, findings_json, importance, title, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -3264,7 +3280,7 @@ Provide a comprehensive answer based on the information above.`,
     // Persist per-document contribution tables (used for safe re-ingest updates).
     for (const [docId, entityMap] of this.documentEntityContributions) {
       for (const contrib of entityMap.values()) {
-        await this.persistenceAdapter.run(
+        await db.run(
           `INSERT INTO ${this.tablePrefix}document_entities (document_id, entity_id, entity_name, entity_type, description, frequency)
            VALUES (?, ?, ?, ?, ?, ?)`,
           [
@@ -3281,7 +3297,7 @@ Provide a comprehensive answer based on the information above.`,
 
     for (const [docId, relMap] of this.documentRelationshipContributions) {
       for (const contrib of relMap.values()) {
-        await this.persistenceAdapter.run(
+        await db.run(
           `INSERT INTO ${this.tablePrefix}document_relationships (document_id, relationship_id, source_entity_id, target_entity_id, type, description, weight)
            VALUES (?, ?, ?, ?, ?, ?, ?)`,
           [
@@ -3296,15 +3312,12 @@ Provide a comprehensive answer based on the information above.`,
         );
       }
     }
-    } catch (error) {
-      // Tables may have been partially cleared or rewritten before the error; leave
-      // persistence marked dirty so a subsequent save retries and repairs the snapshot.
-      this.markPersistenceDirty();
-      throw error;
-    }
 
-    if (this.stateVersion === versionBeforePersist) {
-      this.persistenceDirty = false;
+    for (const [docId, hash] of documents) {
+      await db.run(
+        `INSERT INTO ${this.tablePrefix}ingested_documents (document_id, ingested_at, content_hash) VALUES (?, ?, ?)`,
+        [docId, new Date().toISOString(), hash ?? null],
+      );
     }
   }
 
