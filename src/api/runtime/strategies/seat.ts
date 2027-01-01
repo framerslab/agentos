@@ -295,14 +295,15 @@ export async function* streamSeat(
 
     outcome = unanswered
       ? { status: 'unanswered', input, text: '', answer: '', result }
-      : await keep(ledger, seat, input, agentText, result, Date.now() - agentStart, answer);
+      // What a failed call wrote before it broke off is text, and never the team's answer.
+      : await keep(ledger, seat, input, agentText, result, Date.now() - agentStart, seatError ? '' : answer);
     if (seatError) yield { type: 'error', error: seatError, agent: name };
   } catch (err) {
     const error = err instanceof Error ? err : new Error(pass && err === undefined ? 'Seat stream failed' : String(err));
     yield { type: 'error', error, agent: name };
     yield { type: 'agent-end', agent: name, output: agentText, durationMs: Date.now() - agentStart };
     if (pass || !built || seat.endsOnThrow) throw err === undefined ? error : err;
-    return { status: 'ran', input, text: agentText, answer: agentText, result: {} };
+    return { status: 'ran', input, text: agentText, answer: '', result: {} };
   }
 
   yield { type: 'agent-end', agent: name, output: agentText, durationMs: Date.now() - agentStart };

@@ -163,7 +163,11 @@ describe.each(['graph', 'sequential'] as const)('%s seat streams', strategy => {
     failAt('b');
     const member = agent({ ...base, instructions: 'You sit at desk b.', fallbackProviders: [] });
     const b = { ...member, dependsOn: ['a'], stream: (input: string) => ({ ...member.stream(input), trace: 'b-1' }) };
-    const options = { ...base, strategy, agents: { ...agents, b }, ...(pooled && { modelPool: { main: base } }) };
+    // A pool gives its seats their model and their fallbacks, so its roster names none.
+    const desk = (name: string, dependsOn: string[] = []) => ({ instructions: `You sit at desk ${name}.`, dependsOn });
+    const options = pooled
+      ? { ...base, strategy, agents: { a: desk('a'), b, c: desk('c', ['b']) }, modelPool: { main: base } }
+      : { ...base, strategy, agents: { ...agents, b } };
     const parts = await drain(agency(options).stream(prompt).fullStream);
     expect(parts.filter(p => p.type === 'error')).toMatchObject([
       { agent: 'b', error: { message: expect.stringContaining('desk offline') } },
@@ -572,6 +576,22 @@ describe.each(['sequential', 'graph'] as const)('%s structured output', strategy
     });
     expect(await stream.text).toBe('{"draft":3}');
     expect(await stream.parsed).toEqual({ draft: 3 });
+  });
+
+  it('parses nothing from a last seat whose call breaks off after a whole object', async () => {
+    const chunk = { ...common, object: 'chat.completion.chunk', choices: [
+      { index: 0, delta: { role: 'assistant', content: last }, finish_reason: null },
+    ] };
+    const failure = { error: { type: 'server_error', message: 'desk offline' } };
+    answer = r => r.seat === 'a' ? first : new Response(
+      `data: ${JSON.stringify(chunk)}\n\ndata: ${JSON.stringify(failure)}\n\n`,
+      { headers: { 'content-type': 'text/event-stream' } },
+    );
+    const stream = agency({ ...base, strategy, agents: pair, output }).stream(prompt);
+    const parts = await drain(stream.fullStream);
+    expect(parts.filter(p => p.type === 'error')).toMatchObject([{ agent: 'b' }]);
+    expect(await stream.text).toBe(first + last);
+    expect(await stream.parsed).toBeUndefined();
   });
 
   it('parses the last answer inside a nested sequential team', async () => {
