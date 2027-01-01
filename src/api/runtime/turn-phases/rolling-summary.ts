@@ -35,6 +35,8 @@ export interface RollingSummaryPhaseInput {
   rollingSummarySystemPrompt: string;
   rollingSummaryStateKey: string;
   modelProviderManager: AIModelProviderManager;
+  /** The turn's stop: it aborts the summary's model call, and the turn goes on without one. */
+  signal?: AbortSignal;
 }
 
 export interface RollingSummaryPhaseResult {
@@ -97,7 +99,11 @@ export async function executeRollingSummaryPhase(
         if (!provider) {
           throw new Error(`Provider '${providerIdResolved}' not found for rolling-summary compaction.`);
         }
-        const response = await provider.generateCompletion(call.modelId, call.messages, call.options);
+        input.signal?.throwIfAborted();
+        const response = await provider.generateCompletion(call.modelId, call.messages, {
+          ...call.options,
+          ...(input.signal ? { abortSignal: input.signal } : {}),
+        });
         const choice = response?.choices?.[0];
         const responseContent = choice?.message?.content ?? choice?.text ?? '';
         if (typeof responseContent === 'string') return responseContent.trim();

@@ -437,7 +437,10 @@ describe('GMIManager.shutdown', () => {
 
 describe('GMIManager idle cleanup', () => {
   const minute = 60_000;
-  afterEach(() => { vi.useRealTimers(); });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
 
   it('keeps a recently reused session with a separate conversation and closes an idle one', async () => {
     const db = await resolveStorageAdapter({ filePath: ':memory:', priority: ['better-sqlite3', 'sqljs'], quiet: true });
@@ -471,6 +474,35 @@ describe('GMIManager idle cleanup', () => {
     expect(active.getCurrentState()).toBe(GMIPrimeState.READY);
     expect(manager.gmiSessionMap.has('idle')).toBe(false);
     expect(idle.getCurrentState()).toBe(GMIPrimeState.SHUTDOWN);
+  });
+
+  it.each([GMIPrimeState.PROCESSING, GMIPrimeState.AWAITING_TOOL_RESULT])('closes a session whose turn has been %s for more than a day', async state => {
+    const { manager, gmis } = await createHarness();
+    vi.spyOn(gmis[0], 'getCurrentState').mockReturnValue(state);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Date.now() + 23 * 60 * minute);
+    expect(await manager.cleanupInactiveGMIs(60)).toBe(1);
+    expect([...manager.gmiSessionMap.keys()]).toEqual(['session-1']);
+    vi.setSystemTime(Date.now() + 2 * 60 * minute);
+    expect(await manager.cleanupInactiveGMIs(60)).toBe(1);
+    expect(manager.gmiSessionMap.size).toBe(0);
+  });
+
+  it('counts idle time from the end of a long turn', async () => {
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const { model, turn, runtime } = await startRuntime([reply.hold([], held, reply.text('Done.'))], {});
+    const waiting = new Promise<void>(resolve => { model.onModelCall = resolve; });
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const pending = turn();
+    await waiting;
+    vi.setSystemTime(Date.now() + 120 * minute);
+    release();
+    await pending;
+    vi.setSystemTime(Date.now() + 59 * minute);
+    expect(await runtime.getGMIManager().cleanupInactiveGMIs(60)).toBe(0);
+    vi.setSystemTime(Date.now() + 2 * minute);
+    expect(await runtime.getGMIManager().cleanupInactiveGMIs(60)).toBe(1);
   });
 
   it.each(['model', 'tool'])('leaves a turn waiting for its %s past the threshold', async waitingFor => {

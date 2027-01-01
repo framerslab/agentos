@@ -13,6 +13,7 @@ export function timeLimitMs(value: number | undefined, fallback: number): number
 
 /**
  * The delay of a timer for a limit a host may leave out, or undefined for no timer: unset, not above 0, or `Infinity`.
+ * A longer limit is held to the longest delay a timer keeps, about 24.8 days.
  * @internal
  */
 export function optionalTimeLimitMs(value: number | undefined): number | undefined {

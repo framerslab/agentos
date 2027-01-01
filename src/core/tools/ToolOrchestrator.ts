@@ -41,6 +41,7 @@ import { ToolOrchestratorConfig } from '../config/ToolOrchestratorConfig';
 import { ToolCallResult, UserContext } from '../../cognition/substrate/IGMI';
 import type { GMIToolCallRefusal } from '../../cognition/substrate/IGMI';
 import { GMIError, GMIErrorCode, createGMIErrorFromError } from '../utils/errors.js';
+import { untilAborted } from '../utils/untilAborted.js';
 import type {
   ActionSeverity,
   IHumanInteractionManager,
@@ -1105,7 +1106,8 @@ export class ToolOrchestrator implements IToolOrchestrator {
         }
 
         try {
-          const decision = await this.hitlManager.requestApproval(pending);
+          const asked = this.hitlManager.requestApproval(pending);
+          const decision = await (signal ? untilAborted(asked, signal) : asked);
           const approved = decision?.approved;
           if (typeof approved !== 'boolean') {
             throw new Error('the approval manager returned a malformed decision: approved must be a boolean');
@@ -1133,6 +1135,8 @@ export class ToolOrchestrator implements IToolOrchestrator {
             );
           }
         } catch (hitlError: any) {
+          // The turn stopped while the approval was pending. A yes that comes later runs nothing.
+          if (signal?.aborted) return ended(stopped(), 'orchestrator_refused');
           const errorMsg = `Approval request failed: ${hitlError?.message ?? String(hitlError)}`;
           console.warn(`${logPrefix} ${quietForge ? 'Approval request failed.' : errorMsg}`);
           return ended(
@@ -1255,6 +1259,7 @@ export class ToolOrchestrator implements IToolOrchestrator {
             message:
               coreExecutorResult.error ||
               `Tool '${toolName}' reported failure without a specific error message.`,
+            ...(coreExecutorResult.details?.code === GMIErrorCode.TIMEOUT ? { code: GMIErrorCode.TIMEOUT } : {}),
             details: coreExecutorResult.details,
           }
         : undefined,

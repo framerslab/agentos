@@ -46,6 +46,8 @@ import { conversationFor, namedUser } from '../../core/conversation/conversation
 // uuidv4 — now used by GMIChunkTransformer
 import { GMIError, GMIErrorCode } from '../../core/utils/errors.js';
 import { optionalTimeLimitMs } from '../../core/utils/timeLimit.js';
+import { asAbortSignal } from '../../core/utils/untilAborted.js';
+import { stepLimitOrUnset, turnStepLimit } from '../../cognition/substrate/stepLimit.js';
 import type { SpendOutcome } from '../../safety/runtime/SpendMeter';
 import { type StreamId } from '../../core/streaming/StreamingManager';
 import { normalizeUsage, snapshotPersonaDetails } from '../../orchestration/turn-planner/helpers';
@@ -154,6 +156,9 @@ const RECALL_PROFILE_DEFAULTS: Record<
 
 // normalizeTaskOutcomeOverride, normalizeRequestedToolFailureMode
 // moved to TaskOutcomeTelemetryManager
+
+/** How often, at most, a running turn renews its spend reservation: a third of the lease a meter gives by default. */
+const SPEND_LEASE_RENEWAL_MS = 15_000;
 
 function clampInteger(value: unknown, fallback: number, min: number, max: number): number {
   const num = Number(value);
@@ -359,7 +364,7 @@ export class AgentOSOrchestrator {
     }
 
     this.config = {
-      maxToolCallIterations: config.maxToolCallIterations ?? 5,
+      maxToolCallIterations: turnStepLimit(stepLimitOrUnset(config.maxToolCallIterations)),
       defaultAgentTurnTimeoutMs: config.defaultAgentTurnTimeoutMs,
       enableConversationalPersistence: config.enableConversationalPersistence ?? true,
       // No profile unless the host names one: DEFAULT_PROMPT_PROFILE_CONFIG is the built-in set, passed explicitly.
@@ -864,9 +869,9 @@ export class AgentOSOrchestrator {
     try {
       const timeoutMs = this.config.defaultAgentTurnTimeoutMs;
       const delay = optionalTimeLimitMs(timeoutMs);
-      let turnSignal = input.options?.abortSignal;
+      let turnSignal = asAbortSignal(input.options?.abortSignal);
+      const expiry = new AbortController();
       if (delay !== undefined) {
-        const expiry = new AbortController();
         turnSignal = turnSignal ? AbortSignal.any([turnSignal, expiry.signal]) : expiry.signal;
         turnTimer = setTimeout(() => {
           expiry.abort(new GMIError(`The turn did not finish within ${timeoutMs} ms.`, GMIErrorCode.TIMEOUT, { timeoutMs }));
@@ -877,7 +882,7 @@ export class AgentOSOrchestrator {
       let releasePersonaRefresh: (() => void) | undefined;
       const prepared = await this.turnPipeline.prepareTurn(agentOSStreamId, input, () => {
         releasePersonaRefresh = this.dependencies.holdPersonaRefresh?.(input.conversationId || input.sessionId);
-      }).finally(() => releasePersonaRefresh?.());
+      }, turnSignal).finally(() => releasePersonaRefresh?.());
 
       gmi = prepared.gmi;
       conversationContext = prepared.conversationContext;
@@ -956,15 +961,20 @@ export class AgentOSOrchestrator {
         phase: 'executing',
         status: lifecycleDegraded ? 'degraded' : 'ok',
         details: {
-          maxToolCallIterations: this.config.maxToolCallIterations,
+          maxToolCallIterations: turnStepLimit(this.config.maxToolCallIterations, input.options?.maxToolCallIterations),
         },
       });
 
-      if (spendMeter && meteredOperationId) {
+      let leaseRenewedAt = -Infinity;
+      /** Renews the lease of the turn's reservation, unless that was done a moment ago. */
+      const renewLease = async (): Promise<void> => {
+        if (!spendMeter || !meteredOperationId || Date.now() - leaseRenewedAt < SPEND_LEASE_RENEWAL_MS) return;
+        leaseRenewedAt = Date.now();
         await spendMeter.heartbeat(meteredOperationId).catch((heartbeatError: unknown) => {
           console.warn(`AgentOSOrchestrator: the spend meter's heartbeat failed for stream ${agentOSStreamId}.`, heartbeatError);
         });
-      }
+      };
+      await renewLease();
 
       if (!gmi) {
         throw new Error('AgentOSOrchestrator: GMI not initialized (unexpected).');
@@ -991,6 +1001,7 @@ export class AgentOSOrchestrator {
           }
 
           const gmiChunk = value;
+          void renewLease();
           if (gmiChunk.type === GMIOutputChunkType.STEP_FINISHED) completedSteps++;
           if (gmiChunk.type === GMIOutputChunkType.TEXT_DELTA && typeof gmiChunk.content === 'string' && gmiChunk.content.length > 0) {
             outputReached = true;
@@ -1102,7 +1113,7 @@ export class AgentOSOrchestrator {
       });
       turnMetricsTaskOutcome = taskOutcome;
       // A turn the host stopped says nothing of how the persona did, so it stays out of the rolling window.
-      const stoppedByHost = stoppedError !== undefined && finalGMIStateForResponse.error?.code !== GMIErrorCode.TIMEOUT;
+      const stoppedByHost = stoppedError !== undefined && !(expiry.signal.aborted && turnSignal?.reason === expiry.signal.reason);
       const taskOutcomeKpi = stoppedByHost ? null : this.telemetry.updateKpi({
         outcome: taskOutcome,
         organizationId: organizationIdForMemory,
@@ -1211,7 +1222,10 @@ export class AgentOSOrchestrator {
       }
 
       if (stoppedError) {
-        await this.chunkTransformer.transformAndPushGMIChunk(agentOSStreamId, streamContext, stoppedError);
+        const { errorDetails } = stoppedError;
+        await this.chunkTransformer.transformAndPushGMIChunk(agentOSStreamId, streamContext, normalizedUsage
+          ? { ...stoppedError, errorDetails: { ...errorDetails, details: { ...errorDetails?.details, usage: normalizedUsage } } }
+          : stoppedError);
         return;
       }
       await this.chunks.pushChunk(

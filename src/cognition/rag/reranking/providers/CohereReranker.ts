@@ -6,6 +6,7 @@
  * @see https://docs.cohere.com/reference/rerank
  */
 
+import { untilAborted } from '../../../../core/utils/untilAborted.js';
 import type {
   IRerankerProvider,
   RerankerInput,
@@ -229,30 +230,4 @@ export class CohereReranker implements IRerankerProvider {
       callerSignal?.removeEventListener('abort', onCallerAbort);
     }
   }
-}
-
-/**
- * Settles as `work` does, or rejects with the signal's reason once the signal aborts, whichever comes first.
- * `fetch` and its body reads end on the same signal; this also holds the deadline for a `fetch` that does not
- * honour it. A rejection of `work` after the abort is handled here, so it never surfaces as unhandled.
- */
-function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = (): void => reject(signal.reason);
-    if (signal.aborted) {
-      onAbort();
-    } else {
-      signal.addEventListener('abort', onAbort, { once: true });
-    }
-    Promise.resolve(work).then(
-      (value) => {
-        signal.removeEventListener('abort', onAbort);
-        resolve(value);
-      },
-      (error: unknown) => {
-        signal.removeEventListener('abort', onAbort);
-        reject(error);
-      },
-    );
-  });
 }

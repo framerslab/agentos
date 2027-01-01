@@ -96,6 +96,8 @@ import { MetapromptExecutor } from './MetapromptExecutor';
 import { feedbackTraceMessage, type NormalizedUserFeedback } from './userFeedback';
 import { resolveReasoningTraceLimits, type ReasoningTraceLimits } from './reasoningTraceLimits';
 import { settlesWithin, shutdownTimeoutOrDefault } from './shutdownBound';
+import { turnStepLimit } from './stepLimit';
+import { asAbortSignal, untilAborted } from '../../core/utils/untilAborted.js';
 import { FORGE_TRACE_HOOK_BOUND_MS } from '../emergent/ForgeTrace.js';
 import { turnContentText } from './turnContent';
 import { matchingUtterances } from '../memory/retrieval/recall/lexical.js';
@@ -181,12 +183,6 @@ function withoutMessageText(value: unknown, depth = 0, redact = false): unknown 
  * together wait for it, in milliseconds. It bounds the wait, not the analysis.
  */
 const SENTIMENT_SETTLE_BUDGET_MS = 2_000;
-
-/** A request can lower the configured number of model steps for this turn. */
-function turnStepLimit(configured?: number, requested?: number): number {
-  const limit = configured !== undefined && Number.isInteger(configured) && configured >= 1 ? configured : 5;
-  return requested !== undefined && Number.isInteger(requested) && requested >= 1 ? Math.min(limit, requested) : limit;
-}
 
 /** The completion options a persona's defaults and a turn's `metadata.options` may set. */
 const FORWARDED_COMPLETION_OPTION_KEYS = [
@@ -375,13 +371,6 @@ function breaksLifetimeOrder(
     }
   }
   return false;
-}
-
-/** `value` when it is an abort signal: an object that takes abort listeners. */
-function asAbortSignal(value: unknown): AbortSignal | undefined {
-  return value && typeof value === 'object' && typeof (value as AbortSignal).addEventListener === 'function'
-    ? (value as AbortSignal)
-    : undefined;
 }
 
 /** `value` when it is a usage report as a provider gives one: an object with a numeric token count. */
@@ -707,6 +696,9 @@ export class GMI implements IGMI {
    * to the turn it continues, so it leaves this as it is.
    */
   private lastTurnInput: ChatMessage | undefined;
+
+  /** @inheritdoc */
+  public lastTurnEndedAt: number | undefined;
 
   /** The learner session the host passed (`GMIBaseConfig.learning`), when its learning option is on. */
   private learnerSession: ILearnerSession | undefined;
@@ -2708,7 +2700,12 @@ export class GMI implements IGMI {
                   strategy: strategyMap[ragCfg.defaultRetrievalStrategy] ?? 'similarity',
                 }),
             };
-            const ragResult = await this.retrievalAugmentor.retrieveContext(currentQueryForRag, retrievalOptions);
+            // A stop ends the wait, not the retrieval, which takes no signal.
+            const ragResult = await untilAborted(
+              this.retrievalAugmentor.retrieveContext(currentQueryForRag, retrievalOptions), stop.signal,
+            ).catch((error: unknown) => {
+              throw stop.signal.aborted ? new GMIError('Turn aborted before it committed.', GMIErrorCode.LLM_PROVIDER_ERROR, { turnId }) : error;
+            });
             augmentedContextFromRAG = ragResult.augmentedContext;
             turnRetrievedContext = augmentedContextFromRAG ?? "";
             lastRagSources = ragResult.retrievedChunks;
@@ -3906,6 +3903,8 @@ export class GMI implements IGMI {
           aggregatedResponseText = replyCheck.text;
           if (currentIterationToolCallRequests.length === 0) assistantMessage.content = replyCheck.text || null;
         }
+        // A stopped turn leaves no reply for the next turn to read.
+        if (stop.signal.aborted) break main_processing_loop;
         if (currentIterationToolCallRequests.length === 0) {
           this.conversationHistoryManager.push(assistantMessage);
           turnMessages.push(assistantMessage);
@@ -4074,6 +4073,7 @@ export class GMI implements IGMI {
         ...(turnHistoryOmitted ? { historyOmitted: turnHistoryOmitted } : {}),
       };
     } finally {
+      this.lastTurnEndedAt = Date.now();
       // An analysis the turn did not wait for applies nothing once the turn ends.
       if (!sentimentSettled) sentimentAbandoned = true;
       // The turn's work is done: shutdown() stops waiting for it, and the

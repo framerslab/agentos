@@ -205,7 +205,7 @@ export function getEnvironmentConfig(): EnvironmentConfig {
     ENABLE_PERSISTENCE: process.env.ENABLE_PERSISTENCE || 'true',
     ENABLE_UTILITY_AI: process.env.ENABLE_UTILITY_AI || 'false',
     MAX_CONCURRENT_STREAMS: process.env.MAX_CONCURRENT_STREAMS || '1000',
-    MAX_TOOL_CALL_ITERATIONS: process.env.MAX_TOOL_CALL_ITERATIONS || '5',
+    MAX_TOOL_CALL_ITERATIONS: process.env.MAX_TOOL_CALL_ITERATIONS,
   };
 
   // Whether the host set Ollama's URL is read with the rest of the snapshot, before the default fills it in.
@@ -596,7 +596,7 @@ export async function createAgentOSConfig(
     };
 
     const orchestratorConfig: AgentOSOrchestratorConfig = {
-      maxToolCallIterations: parseInt(env.MAX_TOOL_CALL_ITERATIONS || '5'),
+      ...(env.MAX_TOOL_CALL_ITERATIONS ? { maxToolCallIterations: Number(env.MAX_TOOL_CALL_ITERATIONS) } : {}),
       enableConversationalPersistence: env.ENABLE_PERSISTENCE === 'true',
     };
 

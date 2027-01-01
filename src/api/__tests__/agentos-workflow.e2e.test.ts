@@ -131,6 +131,17 @@ describe('Workflow steps on the full runtime', () => {
     await waitForWorkflow(os, next.workflowId, WorkflowStatus.COMPLETED);
   });
 
+  it('names the time limit that cut a tool step', async () => {
+    const wait = { ...send, executor: { type: 'tool' as const, extensionId: 'wait' } };
+    const { os } = await boot([wait], [], {
+      toolOrchestratorConfig: { defaultToolCallTimeoutMs: 50 },
+      tools: { wait: { description: 'Wait.', execute: () => new Promise<string>(() => {}) } },
+    });
+    const { workflowId } = await os.startWorkflow('report', input);
+    const workflow = await waitForWorkflow(os, workflowId, WorkflowStatus.ERRORED);
+    expect(workflow.tasks.send).toMatchObject({ status: 'failed', error: { code: GMIErrorCode.TIMEOUT, message: failure } });
+  });
+
   it('waits for the host to complete the human step before sending its answer to the next step', async () => {
     const { os, provider } = await boot([
       draft, { ...review, dependsOn: ['draft'] }, { ...revise, dependsOn: ['review'] },

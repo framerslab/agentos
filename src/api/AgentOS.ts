@@ -66,6 +66,7 @@ import {
   type PremiseTurnCoordinator,
 } from './runtime/premiseTurnCoordinator';
 import { GMIManager, GMIManagerConfig } from '../cognition/substrate/GMIManager';
+import { stepLimitOrUnset } from '../cognition/substrate/stepLimit';
 import { createLearningLayer } from '../cognition/learning/LearningLayer.js';
 import { resolveLearningConfig } from '../cognition/learning/config.js';
 import type { HostLoopName, ILearningLayer, LearningConfig, LearningMemoryTools, LoopState } from '../cognition/learning/types.js';
@@ -1546,11 +1547,14 @@ export class AgentOS implements IAgentOS {
       this.learningLayer = this.resolveLearningLayer();
 
       // Initialize GMI Manager
+      const maxSteps = stepLimitOrUnset(
+        this.config.orchestratorConfig.maxToolCallIterations ?? this.config.gmiManagerConfig.maxToolLoopIterations,
+      );
       const personaSource = resolvePersonaLoader(this.config);
       this.gmiManager = new GMIManager(
         {
           ...this.config.gmiManagerConfig,
-          maxToolLoopIterations: this.config.gmiManagerConfig.maxToolLoopIterations ?? this.config.orchestratorConfig.maxToolCallIterations,
+          maxToolLoopIterations: maxSteps,
           personaLoaderConfig: personaSource.personaLoaderConfig,
           ...(this.learningLayer ? { learningLayer: this.learningLayer } : {}),
           // The seats of launched teams get a prompt engine of their own, which makes no model call.
@@ -1597,7 +1601,7 @@ export class AgentOS implements IAgentOS {
       };
       this.agentOSOrchestrator = new AgentOSOrchestrator();
       await this.agentOSOrchestrator.initialize(
-        this.config.orchestratorConfig,
+        { ...this.config.orchestratorConfig, maxToolCallIterations: maxSteps },
         orchestratorDependencies
       );
       this.logger.info('AgentOS orchestrator initialized');

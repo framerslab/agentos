@@ -144,6 +144,24 @@ it('allows a 31-second call with no configured timeout', async () => {
   }
 });
 
+it('stops waiting for an approval when the turn stops, and a later yes runs nothing', async () => {
+  let approve!: (decision: { approved: boolean }) => void;
+  const hitlManager = {
+    requestApproval: vi.fn(() => new Promise((resolve) => { approve = resolve; })),
+  } as unknown as HumanInteractionManager;
+  const tool = buildEchoTool({ hasSideEffects: true });
+  const orchestrator = new ToolOrchestrator();
+  await orchestrator.initialize({ hitl: { enabled: true } }, createPermissionManager(), new ToolExecutor(), [tool], hitlManager);
+  const turn = new AbortController();
+  const result = orchestrator.processToolCall({ ...makeRequest(), signal: turn.signal });
+  await vi.waitFor(() => expect(hitlManager.requestApproval).toHaveBeenCalledTimes(1));
+  turn.abort();
+  expect(await result).toMatchObject({ isError: true, errorDetails: { code: 'STEP_ABORTED' } });
+  approve({ approved: true });
+  await Promise.resolve();
+  expect(tool.execute).not.toHaveBeenCalled();
+});
+
 it('lets a call run under a limit longer than a timer can hold', async () => {
   const orchestrator = new ToolOrchestrator();
   await orchestrator.initialize({ defaultToolCallTimeoutMs: 3_000_000_000 }, createPermissionManager(), new ToolExecutor(), [

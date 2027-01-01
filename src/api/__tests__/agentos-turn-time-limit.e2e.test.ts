@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { startRuntime } from './helpers/runtimeLimits.js';
+import { GMIError, GMIErrorCode } from '../../core/utils/errors.js';
+import type { IRetrievalAugmentor } from '../../cognition/rag/IRetrievalAugmentor.js';
+import { assistant, startRuntime } from './helpers/runtimeLimits.js';
 import { reply } from './helpers/stubProviders.js';
 
 const orchestratorConfig = { defaultAgentTurnTimeoutMs: 50 };
@@ -27,17 +29,20 @@ describe('stopping a turn on the full runtime', () => {
     expect(next.find(c => c.type === 'final_response')).toMatchObject({ finalResponseText: 'Ready.' });
   });
 
-  it('lets the host stop a provider request before the turn timer expires', async () => {
+  it.each([
+    { title: 'with no reason', reason: undefined, code: 'LLM_PROVIDER_ERROR' },
+    { title: 'with a timeout of its own', reason: new GMIError('The page was closed.', GMIErrorCode.TIMEOUT), code: 'SYS_TIMEOUT' },
+  ])('lets the host stop a provider request $title before the turn timer expires', async ({ reason, code }) => {
     const { model, turn } = await startRuntime([heldReply()], { orchestratorConfig });
     const caller = new AbortController();
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     const started = new Promise<void>(resolve => { model.onModelCall = resolve; });
     const pending = turn({ abortSignal: caller.signal });
     await started;
-    caller.abort();
+    caller.abort(reason);
     const chunks = await pending;
     expect(chunks.filter(c => c.type === 'error')).toHaveLength(1);
-    expect(chunks.at(-1)).toMatchObject({ type: 'error', code: 'LLM_PROVIDER_ERROR' });
+    expect(chunks.at(-1)).toMatchObject({ type: 'error', code });
     expect(model.aborts).toBe(1);
     // the host's own stop is no failure of the persona: the rolling window does not count it
     expect(chunks.find(c => c.type === 'metadata_update' && c.updates.taskOutcome))
@@ -70,7 +75,35 @@ describe('stopping a turn on the full runtime', () => {
     await vi.advanceTimersByTimeAsync(150);
     const chunks = await pending;
     expect(finished).toBe(true);
-    expect(chunks.at(-1)).toMatchObject({ type: 'error', code: 'SYS_TIMEOUT' });
+    // the step before the tool was billed
+    expect(chunks.at(-1)).toMatchObject({
+      type: 'error', code: 'SYS_TIMEOUT', details: { timeoutMs: 50, usage: { totalTokens: 14 } },
+    });
     expect(model.seen).toHaveLength(1);
+  });
+
+  it('ends a turn whose retrieval never answers', async () => {
+    let ask!: () => void;
+    const asked = new Promise<void>(resolve => { ask = resolve; });
+    const retrieveContext = () => { ask(); return new Promise<never>(() => {}); };
+    const { model, turn } = await startRuntime([reply.text('Ready.')], {
+      orchestratorConfig,
+      retrievalAugmentor: { retrieveContext } as unknown as IRetrievalAugmentor,
+      personas: [{
+        ...assistant, memoryConfig: { enabled: true, ragConfig: { enabled: true, retrievalTriggers: { onUserQuery: true } } },
+      }],
+    });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const pending = turn();
+    await asked;
+    await vi.advanceTimersByTimeAsync(50);
+    expect((await pending).at(-1)).toMatchObject({ type: 'error', code: 'SYS_TIMEOUT' });
+    expect(model.seen).toHaveLength(0);
+  });
+
+  it('takes a value that is no abort signal for none', async () => {
+    const { turn } = await startRuntime([reply.text('Ready.')], { orchestratorConfig });
+    const abortSignal = {} as AbortSignal;
+    expect((await turn({ abortSignal })).at(-1)).toMatchObject({ type: 'final_response', finalResponseText: 'Ready.' });
   });
 });

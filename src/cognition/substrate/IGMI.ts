@@ -937,6 +937,8 @@ export interface ModelCompletionOptions extends Record<string, any> {
 export interface IGMI {
   readonly gmiId: string; // Corrected: was instanceId in AgentOSOrchestrator
   readonly creationTimestamp: Date;
+  /** When its last turn ended, in Unix ms. The idle clean-up counts from there, or from the turn's start without it. */
+  readonly lastTurnEndedAt?: number;
 
   initialize(persona: IPersonaDefinition, config: GMIBaseConfig): Promise<void>;
   getPersona(): IPersonaDefinition; // Corrected: was getCurrentPersonaDefinition in AgentOSOrchestrator

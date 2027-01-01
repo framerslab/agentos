@@ -38,6 +38,7 @@ import type { PersonaEvolutionRule } from '../../orchestration/workflows/Workflo
 import type { ICognitiveMemoryManager } from '../memory/CognitiveMemoryManager.js';
 import { feedbackTraceMessage, normalizeUserFeedback } from './userFeedback';
 import { settlesWithin, shutdownTimeoutOrDefault } from './shutdownBound';
+import { stepLimitOrUnset } from './stepLimit';
 import { normalizeHexacoTraits } from './personas/hexaco';
 import { copyPersonaToolIds, normalizePersonaDefinition } from './personas/personaNormalization';
 import { traitOverlayPatch } from './personas/personalityPrompt';
@@ -99,13 +100,19 @@ export class GMIManagerError extends GMIError {
   }
 }
 
+/** How long the idle cleanup passes over a running turn. A tool that never answers would keep its session for good. */
+const RUNNING_TURN_KEPT_MS = 24 * 3_600_000;
+
 /**
  * Configuration options for the GMIManager.
  */
 export interface GMIManagerConfig {
   personaLoaderConfig: PersonaLoaderConfig;
   defaultGMIInactivityCleanupMinutes?: number;
-  /** Maximum model steps per session turn. `AgentOS` takes `orchestratorConfig.maxToolCallIterations` when it is unset; five with neither. */
+  /**
+   * Maximum model steps per session turn. In `AgentOS`, `orchestratorConfig.maxToolCallIterations` comes before it. A
+   * value that is not a whole number of 1 or more counts as unset, which is five.
+   */
   maxToolLoopIterations?: number;
   defaultWorkingMemoryType?: 'in_memory' | string;
   defaultGMIBaseConfigDefaults?: Partial<Pick<GMIBaseConfig, 'defaultLlmProviderId' | 'defaultLlmModelId' | 'customSettings' | 'defaultReasoningTraceMaxEntries' | 'defaultReasoningTraceMaxMessageLength'>>;
@@ -268,7 +275,7 @@ export class GMIManager {
     this.config = {
       personaLoaderConfig: config.personaLoaderConfig,
       defaultGMIInactivityCleanupMinutes: config.defaultGMIInactivityCleanupMinutes ?? 60,
-      maxToolLoopIterations: config.maxToolLoopIterations,
+      maxToolLoopIterations: stepLimitOrUnset(config.maxToolLoopIterations),
       defaultWorkingMemoryType: config.defaultWorkingMemoryType ?? 'in_memory',
       defaultGMIBaseConfigDefaults: config.defaultGMIBaseConfigDefaults,
       personaValidationStrict: config.personaValidationStrict,
@@ -1456,10 +1463,10 @@ export class GMIManager {
 
       try {
         const state = gmi.getCurrentState();
-        if (state === GMIPrimeState.PROCESSING || state === GMIPrimeState.AWAITING_TOOL_RESULT) continue;
-        const lastAcquired = this.lastAcquiredAt.get(sessionId);
-        if (lastAcquired !== undefined && now - lastAcquired > thresholdMs) {
-          console.log(`GMIManager (ID: ${this.managerId}): GMI ${gmiInstanceId} (session ${sessionId}) inactive since ${new Date(lastAcquired).toISOString()}. Deactivating.`);
+        const running = state === GMIPrimeState.PROCESSING || state === GMIPrimeState.AWAITING_TOOL_RESULT;
+        const lastUsed = Math.max(this.lastAcquiredAt.get(sessionId) ?? now, gmi.lastTurnEndedAt ?? 0);
+        if (now - lastUsed > (running ? Math.max(thresholdMs, RUNNING_TURN_KEPT_MS) : thresholdMs)) {
+          console.log(`GMIManager (ID: ${this.managerId}): GMI ${gmiInstanceId} (session ${sessionId}) inactive since ${new Date(lastUsed).toISOString()}. Deactivating.`);
           await this.deactivateGMIForSession(sessionId);
           cleanedUpCount++;
         }

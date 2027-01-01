@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import type { AgentOSResponse } from '../types/AgentOSResponse.js';
 import { startRuntime } from './helpers/runtimeLimits.js';
 import { reply } from './helpers/stubProviders.js';
 
@@ -35,9 +36,13 @@ describe('model steps on the full runtime', () => {
 
   it('lets the request lower the limit but never raise it', async () => {
     const { model, turn } = await start(3, 8);
-    await turn({ maxToolCallIterations: 1 });
+    const limitOf = (chunks: AgentOSResponse[]): unknown => {
+      const executing = chunks.find(c => c.type === 'metadata_update' && c.updates.executionLifecycle?.phase === 'executing');
+      return executing?.type === 'metadata_update' ? executing.updates.executionLifecycle.details : undefined;
+    };
+    expect(limitOf(await turn({ maxToolCallIterations: 1 }))).toEqual({ maxToolCallIterations: 1 });
     expect(model.seen).toHaveLength(1);
-    await turn({ maxToolCallIterations: 50 });
+    expect(limitOf(await turn({ maxToolCallIterations: 50 }))).toEqual({ maxToolCallIterations: 3 });
     expect(model.seen).toHaveLength(4);
   });
 });
