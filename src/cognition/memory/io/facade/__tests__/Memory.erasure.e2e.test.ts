@@ -296,7 +296,24 @@ describe('deleting the document chunks a trace was filed from', () => {
   });
 });
 
+async function deletesContributors({ memory, brain }: Facade): Promise<void> {
+  const shared = await memory.remember('Shared insight', {
+    scope: 'user', scopeId: 'a', metadata: { contributorIds: ['a', 'b', 'b'] },
+  });
+  await memory.remember('Other insight', { metadata: { contributorIds: ['bb'] } });
+  await memory.remember('No contributors', { metadata: { contributorIds: 'b' } });
+  expect(shared.contributorIds).toEqual(['a', 'b']);
+  expect(await memory.listHeldSubjects()).toContainEqual({ kind: 'user', id: 'b' });
+  expect(await memory.tracesNamingUser('b')).toEqual([{ id: shared.id, scope: 'user', scopeId: 'a' }]);
+  expect(await memory.deleteTracesNamingUser('b')).toEqual({ deleted: 1 });
+  expect(await everyContent(brain)).toEqual(['No contributors', 'Other insight']);
+}
+
 describe('deleting the traces that name a user', () => {
+  it('finds an insight by a contributor alone', async () => {
+    await deletesContributors(await facade());
+  });
+
   it('deletes every trace that names a user, under any scope, and no other', async () => {
     await deletesEveryTraceThatNamesAUser(await facade());
   });
@@ -718,6 +735,10 @@ describe("the store's forgotten-user ledger", () => {
 });
 
 describe.skipIf(!POSTGRES_URL)('erasure on Postgres', () => {
+  it('finds an insight by a contributor alone', async () => {
+    await deletesContributors(await postgresFacade());
+  });
+
   it('deletes the chunks, their pictures and an emptied document with the option', async () => {
     await deletesChunksPicturesAndAnEmptiedDocument(await postgresFacade());
   });

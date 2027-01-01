@@ -344,23 +344,42 @@ const REBUILD_SOURCES_ATTEMPTS = 10;
 /** How many times a trace's row is read and written when another write comes between the two each time. */
 const ROW_WRITE_ATTEMPTS = 10;
 
+/** Each string in a trace's contributor list, ignoring metadata that holds no array. */
+function traceContributors(brain: Brain): string {
+  const table = brain.tables.memory_traces;
+  if (brain.features.dialect.name === 'postgres') {
+    const ids = "(t.metadata::jsonb -> 'contributorIds')";
+    return `SELECT t.id AS trace_id, c.value #>> '{}' AS user_id
+              FROM ${table} t CROSS JOIN jsonb_array_elements(
+                CASE WHEN jsonb_typeof(${ids}) = 'array' THEN ${ids} ELSE '[]'::jsonb END
+              ) c
+             WHERE t.brain_id = ? AND jsonb_typeof(c.value) = 'string'`;
+  }
+  return `SELECT t.id AS trace_id, c.value AS user_id
+            FROM ${table} t CROSS JOIN json_each(t.metadata, '$.contributorIds') c
+           WHERE t.brain_id = ? AND json_type(t.metadata, '$.contributorIds') = 'array' AND c.type = 'text'`;
+}
+
+/** All speakers and contributors, including numeric speaker ids from earlier imports. */
+async function usersNamedByTraces(brain: Brain): Promise<Set<string>> {
+  const rows = await brain.all<{ user_id: string | null }>(
+    `SELECT CAST(${brain.features.dialect.jsonExtract('metadata', '$.turnUserId')} AS TEXT) AS user_id
+       FROM ${brain.tables.memory_traces} WHERE brain_id = ?
+     UNION SELECT user_id FROM (${traceContributors(brain)}) contributors`,
+    [brain.brainId, brain.brainId],
+  );
+  const users = new Set<string>();
+  for (const { user_id } of rows) if (user_id) users.add(user_id);
+  return users;
+}
+
 /** Reads named users without decoding scope ids. By default, reads both trace metadata and learning tables. @internal */
 export async function listNamedMemoryUsers(
   brain: Brain,
   namespace?: string,
   options?: { onlyLearningTables?: boolean },
 ): Promise<string[]> {
-  const users = new Set<string>();
-  if (!options?.onlyLearningTables) {
-    const named = await brain.all<{ user_id: unknown }>(
-      `SELECT DISTINCT ${brain.features.dialect.jsonExtract('metadata', '$.turnUserId')} AS user_id FROM ${brain.tables.memory_traces} WHERE brain_id = ?`,
-      [brain.brainId],
-    );
-    for (const { user_id: id } of named) {
-      if (typeof id === 'number') users.add(String(id));
-      else if (typeof id === 'string' && id !== '') users.add(id);
-    }
-  }
+  const users = options?.onlyLearningTables ? new Set<string>() : await usersNamedByTraces(brain);
   for (const id of await listSqlLearningUserIds(brain, namespace)) users.add(id);
   return [...users];
 }
@@ -2087,7 +2106,7 @@ export class Memory {
   }
 
   /**
-   * Deletes for good every trace whose metadata names the user as `turnUserId`, under any scope and under none, live
+   * Deletes for good every trace whose metadata names the user as a speaker or contributor, under any scope and under none, live
    * or soft-deleted, with the document chunks those traces were filed from ({@link deleteTraces} with
    * `documentChunks: 'delete'`). A person's deletion calls it for what they said on someone else's session.
    *
@@ -2105,7 +2124,7 @@ export class Memory {
   }
 
   /**
-   * Every trace whose metadata names the user as `turnUserId`, under any scope and under none, live or soft-deleted,
+   * Every trace whose metadata names the user as a speaker or contributor, under any scope and under none, live or soft-deleted,
    * each with the scope and the scope id it is filed under (`''` for none). A person's deletion reads them first, to
    * find the pages of another person's conversation that were compiled from them.
    *
@@ -2118,8 +2137,9 @@ export class Memory {
     await this._initPromise;
     const rows = await this._brain.all<{ id: string; scope: string; scope_id: string | null }>(
       `SELECT id, scope, scope_id FROM ${this._brain.tables.memory_traces}
-        WHERE brain_id = ? AND CAST(${this._brain.features.dialect.jsonExtract('metadata', '$.turnUserId')} AS TEXT) = ?`,
-      [this._brain.brainId, userId],
+        WHERE brain_id = ? AND (CAST(${this._brain.features.dialect.jsonExtract('metadata', '$.turnUserId')} AS TEXT) = ?
+          OR id IN (SELECT trace_id FROM (${traceContributors(this._brain)}) contributors WHERE user_id = ?))`,
+      [this._brain.brainId, userId, this._brain.brainId, userId],
     );
     return rows.map((row) => ({ id: row.id, scope: row.scope, scopeId: row.scope_id ?? '' }));
   }
@@ -2519,7 +2539,7 @@ export class Memory {
   /**
    * Every subject this store holds anything of, each once: the users and sessions whose conversation key names a
    * registry row, a trace or a wiki page of this brain (a registry row may be gone after a deletion that did not
-   * finish), the users a trace's metadata names as `turnUserId`, and, where the store's database holds the learning
+   * finish), the users a trace's metadata names as speakers or contributors, and, where the store's database holds the learning
    * tables, the users any learner row names (sessions, chain heads, the ledger and its turn users, traits, freezes,
    * outcomes, lessons and skills), so a restore that put back one row of a learner alone leads back to them, and the
    * user memory from before per-user scope is
@@ -4535,7 +4555,7 @@ export class Memory {
    *
    * - for each forgotten subject the Brain holds a conversation key of, each page under another key that lists one of
    *   the traces under such a key, then the traces, pages and registry row under every such key, whichever agent's;
-   * - for each forgotten user a trace names as `turnUserId`, under another subject's key or under no conversation key,
+   * - for each forgotten user a trace names as speaker or contributor, under another subject's key or under no conversation key,
    *   whether or not the Brain still holds a key of that user's: each page compiled from such a trace, then the traces;
    * - each trace the ledger records as deleted, after each page compiled from it.
    *
@@ -4562,7 +4582,7 @@ export class Memory {
       }
       // What a forgotten user said under scopes that are not theirs is found by the traces that name them, so a user
       // whose own keys are all gone is still reached. Their own keys were emptied above.
-      for (const userId of await this._usersNamedByTraces()) {
+      for (const userId of await usersNamedByTraces(this._brain)) {
         if (!(await forgotten({ kind: 'user', id: userId }))) continue;
         const named = (await this.tracesNamingUser(userId)).map((trace) => trace.id);
         if (named.length === 0) continue;
@@ -4591,21 +4611,6 @@ export class Memory {
     return keys;
   }
 
-  /** The users the Brain's traces name as their speaker (`turnUserId`), under any scope. */
-  private async _usersNamedByTraces(): Promise<Set<string>> {
-    const namings = await this._brain.all<{ user_id: unknown }>(
-      `SELECT DISTINCT ${this._brain.features.dialect.jsonExtract('metadata', '$.turnUserId')} AS user_id
-         FROM ${this._brain.tables.memory_traces} WHERE brain_id = ?`,
-      [this._brain.brainId],
-    );
-    const named = new Set<string>();
-    for (const { user_id: id } of namings) {
-      if (typeof id === 'number') named.add(String(id));
-      else if (typeof id === 'string' && id !== '') named.add(id);
-    }
-    return named;
-  }
-
   /**
    * Whether the store holds a row {@link _replayForgotten} would delete, read without deleting anything: a row under a
    * forgotten subject's conversation key, a trace that names a forgotten user, a trace the ledger records as deleted,
@@ -4622,7 +4627,7 @@ export class Memory {
         if (owner === undefined || owner.kind === 'operator' || typeof owner.id !== 'string' || owner.id === '') continue;
         if (await forgotten({ kind: owner.kind, id: owner.id })) return true;
       }
-      for (const userId of await this._usersNamedByTraces()) if (await forgotten({ kind: 'user', id: userId })) return true;
+      for (const userId of await usersNamedByTraces(this._brain)) if (await forgotten({ kind: 'user', id: userId })) return true;
     }
     const marked = await ledger.deletedTraceIds();
     if (marked.length === 0) return false;

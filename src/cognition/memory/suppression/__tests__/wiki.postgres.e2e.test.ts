@@ -1209,6 +1209,19 @@ describe.skipIf(!RUNS)('per-user wiki memory on PostgreSQL', () => {
     expect((await memory.listPageRows(bobKey)).map((row) => row.pageId)).toEqual(['entities/wren']);
   });
 
+  it(gateTitle('B6', "an export removes a forgotten contributor's shared insight", 'postgres'), async () => {
+    const adapter = await postgres(newSchema(), 1);
+    const memory = await storeOn(adapter, await sqliteCopy());
+    const scope = { scope: 'user' as const, scopeId: BOB.id };
+    const shared = await memory.remember('Shared insight', { ...scope, metadata: { contributorIds: [ALICE.id, BOB.id] } });
+    await memory.remember('Kept insight', { ...scope, metadata: { contributorIds: [BOB.id] } });
+    await memory.forgotten!.markForgotten(ALICE);
+    const text = await memory.exportToString();
+    expect(text).toContain('Kept insight');
+    expect(text).not.toContain('Shared insight');
+    expect(await adapter.all('SELECT id FROM memory_traces WHERE id = ?', [shared.id])).toEqual([]);
+  });
+
   it(gateTitle('B6', "a JSON export carries the traces a scope's next compile reads after its replay deleted a page, and an import into another store keeps them", 'postgres'), async () => {
     const adapter = await postgres(newSchema(), 1);
     const memory = await storeOn(adapter, await sqliteCopy());

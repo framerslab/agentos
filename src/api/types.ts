@@ -109,8 +109,9 @@ export interface MemoryConfig {
    * Hourly consolidation and post-turn fact replacement on the GMI runtime.
    * On the GMI path (`agent({ runtime: 'gmi' })`), `enabled: true` starts the memory
    * manager's hourly consolidation cycle and `interval` is not applied (docs/GMI.md,
-   * "GMIs from agent()"). `souledAgent()` refuses `enabled: true` on that path: a cycle can
-   * merge two people's traces, and a souled agent files each person's memory under a key of their own.
+   * "GMIs from agent()"). `souledAgent()` refuses `enabled: true` on that path. Its mind files only
+   * conversation traces. The cycle reads the agent's own user scope and skips conversations for
+   * summaries. Only fact replacement can revisit them, and it already runs after turns when enabled.
    */
   consolidation?: {
     /** Whether to start the hourly timer. This does not control fact replacement. */
