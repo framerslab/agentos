@@ -2,11 +2,10 @@
  * @module io/segmentation/providers/ReplicateSegmentationProvider
  *
  * Hosted segmentation via Replicate. Geometric prompts (points/box/automatic)
- * route to a SAM2 model; text prompts route to a GroundedSAM model. Contains
- * its own minimal predict/poll cycle (no dependency on the image provider).
+ * route to a SAM2 model. Text prompts route to a GroundedSAM model.
  */
 import { ApiKeyPool } from '../../../core/providers/ApiKeyPool.js';
-import { pollOnSameKey } from '../../../core/providers/jobPoll.js';
+import { REPLICATE_API_URL, runReplicatePrediction, type ReplicatePrediction } from '../../media/replicatePredictions.js';
 import { getImageProviderOptions } from '../../media/images/IImageProvider.js';
 import { SegmentationProviderError, SegmentationModeNotSupportedError } from '../errors.js';
 import { computeMaskBbox } from '../maskGeometry.js';
@@ -19,25 +18,12 @@ import type {
   SegmentMask,
 } from '../types.js';
 
-const REPLICATE_BASE = 'https://api.replicate.com/v1';
 /** Default SAM2 model for geometric prompts. Verify/adjust in the smoke step. */
 const DEFAULT_SAM_MODEL = 'meta/sam-2';
 /** Default GroundedSAM model for text prompts. Verify/adjust in the smoke step. */
 const DEFAULT_GROUNDED_SAM_MODEL = 'schananas/grounded_sam';
 
-type ReplicatePrediction = {
-  id?: string;
-  status?: string;
-  output?: unknown;
-  error?: string;
-  urls?: { get?: string };
-};
-
 type MaskRef = string | { mask?: string; score?: number; label?: string; box?: number[] };
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
 
 export class ReplicateSegmentationProvider implements ISegmentationProvider {
   public readonly providerId = 'replicate';
@@ -162,35 +148,21 @@ export class ReplicateSegmentationProvider implements ISegmentationProvider {
     // official and community models. The version-less /models/.../predictions
     // endpoint only serves official models and 404s for community ones.
     const version = await this.resolveVersion(modelId, apiKey);
-    const res = await fetch(`${REPLICATE_BASE}/predictions`, {
-      method: 'POST', headers: this.headers(apiKey), body: JSON.stringify({ version, input }),
+    return runReplicatePrediction({
+      baseURL: REPLICATE_API_URL,
+      path: '/predictions',
+      body: { version, input },
+      apiKey,
+      pollIntervalMs,
+      timeoutMs,
+      pauseBeforeFirstPoll: true,
+      followUrl: true,
+      errors: {
+        create: (status, text) => new SegmentationProviderError(`Replicate returned ${status}: ${text}`, 'provider_failed'),
+        poll: (status) => new SegmentationProviderError(`Replicate poll returned ${status}.`, 'provider_failed'),
+        timeout: () => new SegmentationProviderError('Replicate segmentation timed out.', 'timeout'),
+      },
     });
-    if (!res.ok) {
-      throw new SegmentationProviderError(`Replicate returned ${res.status}: ${await res.text()}`, 'provider_failed');
-    }
-    let prediction = (await res.json()) as ReplicatePrediction;
-
-    const deadline = Date.now() + timeoutMs;
-    while (
-      prediction.status
-      && !['succeeded', 'failed', 'canceled'].includes(prediction.status)
-      && prediction.urls?.get
-    ) {
-      if (Date.now() > deadline) {
-        throw new SegmentationProviderError('Replicate segmentation timed out.', 'timeout');
-      }
-      await sleep(pollIntervalMs);
-      const url = prediction.urls.get;
-      const pollRes = await pollOnSameKey(
-        () => fetch(url, { headers: this.headers(apiKey) }),
-        { deadline, pauseMs: pollIntervalMs },
-      );
-      if (!pollRes.ok) {
-        throw new SegmentationProviderError(`Replicate poll returned ${pollRes.status}.`, 'provider_failed');
-      }
-      prediction = (await pollRes.json()) as ReplicatePrediction;
-    }
-    return prediction;
   }
 
   /**
@@ -214,7 +186,7 @@ export class ReplicateSegmentationProvider implements ISegmentationProvider {
         'invalid_request',
       );
     }
-    const res = await fetch(`${REPLICATE_BASE}/models/${modelId}`, { headers: this.headers(apiKey) });
+    const res = await fetch(`${REPLICATE_API_URL}/models/${modelId}`, { headers: this.headers(apiKey) });
     if (!res.ok) {
       throw new SegmentationProviderError(`Failed to resolve model "${modelId}": ${res.status}`, 'provider_failed');
     }

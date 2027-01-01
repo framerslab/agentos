@@ -3,6 +3,8 @@ import { AssemblyAISTTProvider } from '../../hearing/providers/AssemblyAISTTProv
 import { ReplicateSegmentationProvider } from '../../segmentation/providers/ReplicateSegmentationProvider.js';
 import { FalAudioProvider } from '../audio/providers/FalAudioProvider.js';
 import { ReplicateAudioProvider } from '../audio/providers/ReplicateAudioProvider.js';
+import { SunoProvider } from '../audio/providers/SunoProvider.js';
+import { UdioProvider } from '../audio/providers/UdioProvider.js';
 import { FalImageProvider } from '../images/providers/FalImageProvider.js';
 import { FluxImageProvider } from '../images/providers/FluxImageProvider.js';
 import { ReplicateImageProvider } from '../images/providers/ReplicateImageProvider.js';
@@ -38,7 +40,8 @@ type Job = () => Promise<unknown>;
 
 async function mediaJob(
   provider: FalImageProvider | FalVideoProvider | FalAudioProvider | ReplicateImageProvider
-    | ReplicateVideoProvider | ReplicateAudioProvider | RunwayVideoProvider | FluxImageProvider,
+    | ReplicateVideoProvider | ReplicateAudioProvider | RunwayVideoProvider | FluxImageProvider
+    | SunoProvider | UdioProvider,
 ): Promise<Job> {
   await provider.initialize({ apiKey, baseURL: server.origin, pollIntervalMs: 1 });
   if ('generateImage' in provider) return () => provider.generateImage({ prompt });
@@ -75,6 +78,8 @@ const jobs: Array<[string, () => Promise<Job>]> = [
   ['Replicate image', () => mediaJob(new ReplicateImageProvider())],
   ['Replicate video', () => mediaJob(new ReplicateVideoProvider())],
   ['Replicate audio', () => mediaJob(new ReplicateAudioProvider())],
+  ['Suno', () => mediaJob(new SunoProvider())],
+  ['Udio', () => mediaJob(new UdioProvider())],
   ['Runway', () => mediaJob(new RunwayVideoProvider())],
   ['Flux', () => mediaJob(new FluxImageProvider())],
   ['AssemblyAI', transcriptionJob],
