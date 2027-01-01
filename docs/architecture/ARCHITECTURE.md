@@ -931,7 +931,7 @@ const weatherTool: ITool = {
 
 1. LLM emits a `tool_call` chunk with name and arguments
 2. `ToolOrchestrator` resolves the tool by name from its registry
-3. [`ToolPermissionManager`](https://github.com/framerslab/agentos/blob/master/src/core/tools/permissions/ToolPermissionManager.ts) checks persona capabilities and user subscription
+3. [`ToolPermissionManager`](https://github.com/framerslab/agentos/blob/master/src/core/tools/permissions/ToolPermissionManager.ts) checks persona capabilities and user subscription. With `toolPermissionManagerConfig.strictCapabilityChecking: false` it skips the capability check, for the list of tools a persona is offered and for the call; a tool that names a capability then runs for every persona
 4. If `hasSideEffects` and the orchestrator's `hitl.enabled` is set, [`HumanInteractionManager`](https://github.com/framerslab/agentos/blob/master/src/orchestration/hitl/HumanInteractionManager.ts) gates the execution
 5. [`ToolExecutor`](https://github.com/framerslab/agentos/blob/master/src/core/tools/ToolExecutor.ts) validates arguments against `inputSchema` and calls `execute()`
 6. Result is formatted as [`ToolCallResult`](https://github.com/framerslab/agentos/blob/master/src/cognition/substrate/IGMI.ts) and fed back to the LLM

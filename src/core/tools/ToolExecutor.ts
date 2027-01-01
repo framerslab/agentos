@@ -81,6 +81,13 @@ export interface ToolExecutionRequestDetails {
    * sharing one executor each keep their own policy. Unset, the executor's own setting applies.
    */
   logToolCalls?: boolean;
+  /**
+   * Whether the permission manager has already allowed this call. Set by `ToolOrchestrator.processToolCall` once its
+   * manager answered yes, which covers the persona's capabilities under the manager's own setting
+   * (`strictCapabilityChecking`); a caller's own value is overwritten there. The executor then skips its capability
+   * check. Unset, as on a direct `executeTool()` call, the executor checks the capabilities itself.
+   */
+  permissionChecked?: boolean;
 }
 
 /**
@@ -329,7 +336,7 @@ export class ToolExecutor {
       return { success: false, error: errorMsg, details: { toolName, reason: "NotRegisteredInExecutor" } };
     }
     
-    if (tool.requiredCapabilities && tool.requiredCapabilities.length > 0) {
+    if (requestDetails.permissionChecked !== true && tool.requiredCapabilities && tool.requiredCapabilities.length > 0) {
       const hasAllCapabilities = tool.requiredCapabilities.every(cap => personaCapabilities.includes(cap));
       if (!hasAllCapabilities) {
         const missingCaps = tool.requiredCapabilities.filter(rc => !personaCapabilities.includes(rc));
