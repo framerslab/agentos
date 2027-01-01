@@ -966,7 +966,7 @@ export class ToolOrchestrator implements IToolOrchestrator {
       const wrappedError = createGMIErrorFromError(
         permError,
         GMIErrorCode.PERMISSION_DENIED,
-        permissionContext,
+        undefined,
         errorMsg
       );
       return ended(
@@ -975,11 +975,8 @@ export class ToolOrchestrator implements IToolOrchestrator {
           toolName,
           output: null,
           isError: true,
-          errorDetails: {
-            message: wrappedError.message,
-            code: wrappedError.code,
-            details: wrappedError.details,
-          },
+          // The model reads this. It gets neither the person's context nor the error's details.
+          errorDetails: { message: wrappedError.message, code: wrappedError.code, details: { toolName, personaId } },
         },
         'permission_check_failed',
       );

@@ -269,6 +269,19 @@ describe('ToolOrchestrator', () => {
     expect(result.errorDetails?.code).toBe(GMIErrorCode.PERMISSION_DENIED);
   });
 
+  it('tells the model of a failed permission check without the person it was for', async () => {
+    permissionManager.isExecutionAllowed = vi.fn(async () => {
+      throw Object.assign(new Error('permission blew up'), { details: { userId: 'person-1' } });
+    });
+    await orchestrator.registerTool(buildEchoTool());
+    const request = { ...makeRequest('echo'), userContext: { userId: 'person-1', preferences: { city: 'Lisbon' } } };
+
+    const result = await orchestrator.processToolCall(request);
+
+    expect(result.errorDetails?.details).toEqual({ toolName: 'echo', personaId: request.personaId });
+    expect(JSON.stringify(result.errorDetails)).not.toMatch(/person-1|Lisbon/);
+  });
+
   it('returns executor failures as tool errors', async () => {
     const failingTool = buildEchoTool({
       execute: vi.fn(async () => ({ success: false, error: 'boom', details: { reason: 'fail' } })),
