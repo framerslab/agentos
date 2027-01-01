@@ -5,7 +5,7 @@ import type {
   TextToSpeechProvider,
 } from '../types.js';
 import type { ApiKeyPool, ApiKeyPoolConfig } from '../../../core/providers/ApiKeyPool.js';
-import { createDeepgramKeyPool, fetchWithDeepgramKey } from '../../voice-pipeline/providers/deepgramKeyPool.js';
+import { DeepgramAuraBatchTTS } from '../../voice-pipeline/providers/DeepgramAuraBatchTTS.js';
 
 /**
  * Configuration for the {@link DeepgramTextToSpeechProvider}.
@@ -22,6 +22,15 @@ export interface DeepgramTextToSpeechProviderConfig {
    * @default 'https://api.deepgram.com/v1'
    */
   baseUrl?: string;
+  /** Time in milliseconds for each key attempt, including the upload. @default 60000 */
+  timeoutMs?: number;
+  /**
+   * Send `mip_opt_out=true` on every chunk to opt out of Deepgram's Model Improvement Program.
+   * Deepgram keeps an opted-out request's data only for the time needed to process it.
+   * Check the pricing implications before enabling this option.
+   * @default false
+   */
+  mipOptOut?: boolean;
   /**
    * Default Aura voice model.
    * @default 'aura-2-thalia-en'
@@ -30,9 +39,6 @@ export interface DeepgramTextToSpeechProviderConfig {
   /** Custom fetch implementation for dependency injection in tests. */
   fetchImpl?: typeof fetch;
 }
-
-/** Aura hard limit: 2000 characters per `/v1/speak` request. */
-const MAX_CHARS = 2000;
 
 /**
  * Static catalog of the Aura-2 English voices (ids confirmed against the
@@ -74,33 +80,6 @@ function encodingFor(format: string | undefined): { encoding: string; mime: stri
 }
 
 /**
- * Split `text` into chunks no longer than `max` characters, preferring a
- * sentence boundary then whitespace then a hard cut. Mirrors `chunkForAura`
- * in the voice-pipeline batch provider; kept local so io/speech stays
- * independent of io/voice-pipeline.
- */
-function chunkText(text: string, max = MAX_CHARS): string[] {
-  if (text.length <= max) return [text];
-  const chunks: string[] = [];
-  let rest = text.trim();
-  while (rest.length > max) {
-    // Search within [0, max-1] so the chunk (including the boundary char)
-    // never exceeds `max`; Aura rejects a request over 2000 characters.
-    let cut = rest.lastIndexOf('. ', max - 1);
-    if (cut < max * 0.5) cut = rest.lastIndexOf(' ', max - 1);
-    if (cut <= 0) {
-      chunks.push(rest.slice(0, max).trim());
-      rest = rest.slice(max).trim();
-    } else {
-      chunks.push(rest.slice(0, cut + 1).trim());
-      rest = rest.slice(cut + 1).trim();
-    }
-  }
-  if (rest) chunks.push(rest);
-  return chunks;
-}
-
-/**
  * Text-to-speech provider backed by the Deepgram Aura `/v1/speak` REST API.
  *
  * ## API Contract
@@ -127,12 +106,17 @@ export class DeepgramTextToSpeechProvider implements TextToSpeechProvider {
   public readonly displayName = 'Deepgram Aura';
   public readonly supportsStreaming = true;
 
-  private readonly fetchImpl: typeof fetch;
-  private readonly keyPool: ApiKeyPool;
+  private readonly batch: DeepgramAuraBatchTTS;
 
   constructor(private readonly config: DeepgramTextToSpeechProviderConfig) {
-    this.fetchImpl = config.fetchImpl ?? fetch;
-    this.keyPool = createDeepgramKeyPool(config.apiKey, config.keyPool, { baseUrl: config.baseUrl, fetchImpl: config.fetchImpl });
+    this.batch = new DeepgramAuraBatchTTS({
+      apiKey: config.apiKey,
+      keyPool: config.keyPool,
+      baseUrl: config.baseUrl,
+      fetchImpl: config.fetchImpl,
+      mipOptOut: config.mipOptOut,
+      timeoutMs: config.timeoutMs,
+    });
   }
 
   getProviderName(): string {
@@ -145,16 +129,15 @@ export class DeepgramTextToSpeechProvider implements TextToSpeechProvider {
   ): Promise<SpeechSynthesisResult> {
     const voice = options.voice ?? this.config.voice ?? 'aura-2-thalia-en';
     const { encoding, mime } = encodingFor(options.outputFormat);
-    const baseUrl = this.config.baseUrl ?? 'https://api.deepgram.com/v1';
-    const url = `${baseUrl}/speak?model=${encodeURIComponent(voice)}&encoding=${encoding}`;
-
-    const buffers: Buffer[] = [];
-    for (const chunk of chunkText(text)) {
-      buffers.push(await this.synthesizeOne(url, chunk));
-    }
+    const audioBuffer = await this.batch.speak(text, {
+      voice: encodeURIComponent(voice),
+      encoding,
+      concurrency: 1,
+      formatError: (status, body) => `Deepgram Aura synthesis failed (${status}): ${body}`,
+    });
 
     return {
-      audioBuffer: Buffer.concat(buffers),
+      audioBuffer,
       mimeType: mime,
       cost: 0, // Cost tracking is handled at a higher layer.
       voiceUsed: voice,
@@ -164,21 +147,6 @@ export class DeepgramTextToSpeechProvider implements TextToSpeechProvider {
         modelUsed: voice,
       },
     };
-  }
-
-  private async synthesizeOne(url: string, text: string): Promise<Buffer> {
-    const doFetch = (key: string) =>
-      this.fetchImpl(url, {
-        method: 'POST',
-        headers: { Authorization: `Token ${key}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text }),
-      });
-
-    const response = await fetchWithDeepgramKey(this.keyPool, doFetch, (status, body) =>
-      `Deepgram Aura synthesis failed (${status}): ${body}`
-    );
-
-    return Buffer.from(await response.arrayBuffer());
   }
 
   /** Returns the static Aura-2 voice catalog (a shallow copy). */

@@ -7,6 +7,8 @@ import type {
   SpeechTranscriptionSegment,
 } from '../../speech/types.js';
 import { openAIEndpointKeyPool, type OpenAIKeyPool, type OpenAIKeyPoolOptions } from '../../../core/providers/OpenAIKeyPool.js';
+import { timeLimitMs } from '../../../core/utils/timeLimit.js';
+import { transcriptionLimitMs } from '../transcriptionLimit.js';
 
 /**
  * Configuration for the {@link OpenAIWhisperSpeechToTextProvider}.
@@ -22,6 +24,8 @@ export interface OpenAIWhisperSpeechToTextProviderConfig {
   apiKey: string;
   /** Selection strategy for a comma-separated key list. */
   keyPool?: OpenAIKeyPoolOptions;
+  /** Milliseconds per key attempt, including upload. Defaults to 300 seconds plus one second per 100 kB. */
+  timeoutMs?: number;
 
   /**
    * Base URL for the OpenAI API. Override for proxies, Azure OpenAI, or
@@ -29,6 +33,8 @@ export interface OpenAIWhisperSpeechToTextProviderConfig {
    * @default 'https://api.openai.com/v1'
    */
   baseUrl?: string;
+  /** Full transcriptions URL. Takes precedence over `baseUrl`. */
+  endpoint?: string;
 
   /**
    * Default transcription model.
@@ -103,6 +109,23 @@ function pickModel(
 /** `gpt-transcribe` takes language hints as a `languages` list in place of the singular `language` field. */
 function takesLanguageList(model: string): boolean {
   return model === 'gpt-transcribe' || model.startsWith('gpt-transcribe-');
+}
+
+/** Builds the multipart body with the language field the chosen model accepts. @internal */
+export function transcriptionForm(
+  file: { data: Uint8Array; mimeType: string; fileName: string },
+  fields: { model: string; responseFormat: string; language?: string; prompt?: string; temperature?: number },
+): FormData {
+  const form = new FormData();
+  form.append('file', new Blob([file.data as unknown as BlobPart], { type: file.mimeType }), file.fileName);
+  form.append('model', fields.model);
+  form.append('response_format', fields.responseFormat);
+  if (fields.language !== undefined) {
+    form.append(takesLanguageList(fields.model) ? 'languages[]' : 'language', fields.language);
+  }
+  if (fields.prompt) form.append('prompt', fields.prompt);
+  if (typeof fields.temperature === 'number') form.append('temperature', String(fields.temperature));
+  return form;
 }
 
 /** Reads the billed audio seconds from a `usage` block of type `duration`. */
@@ -251,6 +274,9 @@ export class OpenAIWhisperSpeechToTextProvider implements SpeechToTextProvider {
 
   /** Fetch implementation — injected for testability, defaults to global fetch. */
   private readonly fetchImpl: typeof fetch;
+  private readonly keyPool: OpenAIKeyPool;
+  /** Where every request goes. */
+  private readonly url: string;
 
   /**
    * Creates a new OpenAIWhisperSpeechToTextProvider.
@@ -266,18 +292,16 @@ export class OpenAIWhisperSpeechToTextProvider implements SpeechToTextProvider {
    * });
    * ```
    */
-  private readonly keyPool: OpenAIKeyPool;
-
-  constructor(private readonly config: OpenAIWhisperSpeechToTextProviderConfig) {
-    this.fetchImpl = config.fetchImpl ?? fetch;
+  constructor(
+    private readonly config: OpenAIWhisperSpeechToTextProviderConfig,
+    /** @internal The pool of a caller that keeps its own. */
+    keyPool?: OpenAIKeyPool,
+  ) {
+    this.fetchImpl = config.fetchImpl ?? ((input, init) => fetch(input, init));
     // Shared by instances on the same keys and endpoint: analyzeVideo() builds a provider for each
     // call, and a key refused on one call is not sent first again on the next.
-    this.keyPool = openAIEndpointKeyPool(
-      config.apiKey,
-      this.id,
-      config.baseUrl ?? 'https://api.openai.com/v1',
-      config.keyPool
-    );
+    this.url = config.endpoint ?? `${config.baseUrl ?? 'https://api.openai.com/v1'}/audio/transcriptions`;
+    this.keyPool = keyPool ?? openAIEndpointKeyPool(config.apiKey, this.id, this.url, config.keyPool);
   }
 
   /**
@@ -292,6 +316,31 @@ export class OpenAIWhisperSpeechToTextProvider implements SpeechToTextProvider {
    */
   getProviderName(): string {
     return this.displayName;
+  }
+
+  /**
+   * Sends one form through the key pool with a fresh timeout per attempt. The caller reads the answer.
+   * @internal
+   */
+  async send(
+    form: FormData,
+    audioBytes: number,
+    formatError: (status: number, body: string) => string,
+  ): Promise<Response> {
+    const { response, readErrorText } = await this.keyPool.fetch((key) =>
+      this.fetchImpl(this.url, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${key}` },
+        // FormData supplies the multipart boundary.
+        body: form,
+        signal: AbortSignal.timeout(timeLimitMs(this.config.timeoutMs, transcriptionLimitMs(audioBytes))),
+      })
+    );
+
+    if (!response.ok) {
+      throw new Error(formatError(response.status, await readErrorText().catch(() => '')));
+    }
+    return response;
   }
 
   /**
@@ -320,7 +369,6 @@ export class OpenAIWhisperSpeechToTextProvider implements SpeechToTextProvider {
     audio: SpeechAudioInput,
     options: SpeechTranscriptionOptions = {}
   ): Promise<SpeechTranscriptionResult> {
-    const form = new FormData();
     const requestedFormat = options.responseFormat;
     const model = pickModel(options.model, this.config.model, requestedFormat);
     const responseFormat: SpeechResponseFormat =
@@ -328,44 +376,23 @@ export class OpenAIWhisperSpeechToTextProvider implements SpeechToTextProvider {
     // Generate a filename with the correct extension for Whisper's format detection
     const fileName = audio.fileName ?? `speech.${audio.format ?? 'wav'}`;
 
-    // Build the multipart form payload — Whisper requires a file upload
-    form.append(
-      'file',
-      new Blob([Uint8Array.from(audio.data)], { type: audio.mimeType ?? 'audio/wav' }),
-      fileName
+    const form = transcriptionForm(
+      { data: audio.data, mimeType: audio.mimeType ?? 'audio/wav', fileName },
+      {
+        model,
+        responseFormat,
+        language: options.language || undefined,
+        prompt: options.prompt,
+        temperature: options.temperature,
+      },
     );
-    form.append('model', model);
-    form.append('response_format', responseFormat);
-    // Optional fields are sent only when set, to avoid API warnings.
-    // gpt-transcribe reads its language hint from `languages`; OpenAI asks
-    // callers not to send both fields.
-    if (options.language) {
-      if (takesLanguageList(model)) form.append('languages[]', options.language);
-      else form.append('language', options.language);
-    }
-    if (options.prompt) form.append('prompt', options.prompt);
-    if (typeof options.temperature === 'number') {
-      form.append('temperature', String(options.temperature));
-    }
-
-    const url = `${this.config.baseUrl ?? 'https://api.openai.com/v1'}/audio/transcriptions`;
-    const { response, readErrorText } = await this.keyPool.fetch((key) =>
-      this.fetchImpl(url, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${key}` },
-        // FormData supplies the multipart boundary.
-        body: form,
-      })
+    const response = await this.send(form, audio.data.byteLength, (status, body) =>
+      `OpenAI Whisper transcription failed (${status}): ${body}`
     );
-
-    if (!response.ok) {
-      const message = await readErrorText();
-      throw new Error(`OpenAI Whisper transcription failed (${response.status}): ${message}`);
-    }
 
     // Plain text responses (format=text, or server returning text/plain)
     // don't have structured data — return minimal result with just the text.
-    if (responseFormat === 'text' || response.headers.get('content-type')?.includes('text/plain')) {
+    if (responseFormat === 'text' || response.headers?.get('content-type')?.includes('text/plain')) {
       const text = await response.text();
       return {
         text,

@@ -14,6 +14,11 @@
 
 import type { IBatchSTT, BatchSTTConfig, BatchSTTResult } from '../types.js';
 import { OpenAIKeyPool, type OpenAIKeyPoolOptions } from '../../../core/providers/OpenAIKeyPool.js';
+import {
+  OpenAIWhisperSpeechToTextProvider,
+  transcriptionForm,
+} from '../../hearing/providers/OpenAIWhisperSpeechToTextProvider.js';
+import { timeLimitMs } from '../../../core/utils/timeLimit.js';
 import { EmptyTranscriptError } from './BatchSTTFallback.js';
 
 /** Injectable fetch for tests; defaults to the global. */
@@ -29,11 +34,6 @@ interface TranscriptionResponse {
 
 /** The model OpenAI recommends for transcribing recorded speech. */
 const DEFAULT_MODEL = 'gpt-transcribe';
-
-/** `gpt-transcribe` takes language hints as a `languages` list in place of `language`. */
-function takesLanguageList(model: string): boolean {
-  return model === 'gpt-transcribe' || model.startsWith('gpt-transcribe-');
-}
 
 /** Configuration for the OpenAI batch STT provider. */
 export interface OpenAIWhisperBatchSTTConfig {
@@ -56,60 +56,40 @@ export interface OpenAIWhisperBatchSTTConfig {
 const DEFAULT_BASE_URL = 'https://api.openai.com/v1/audio/transcriptions';
 const DEFAULT_TIMEOUT_MS = 60_000;
 
+/** Transcribes a recorded clip and reports silence to the fallback chain. */
 export class OpenAIWhisperBatchSTT implements IBatchSTT {
   readonly providerId = 'openai-whisper';
-  private readonly keyPool: OpenAIKeyPool;
+  private readonly hearing: OpenAIWhisperSpeechToTextProvider;
   private readonly model: string;
   private readonly language: string;
-  private readonly baseUrl: string;
-  private readonly timeoutMs: number;
-  private readonly fetchImpl: FetchLike;
 
   constructor(config: OpenAIWhisperBatchSTTConfig) {
-    this.keyPool = new OpenAIKeyPool(config.apiKey, this.providerId, config.keyPool);
+    this.hearing = new OpenAIWhisperSpeechToTextProvider({
+      apiKey: config.apiKey,
+      endpoint: config.baseUrl ?? DEFAULT_BASE_URL,
+      timeoutMs: timeLimitMs(config.timeoutMs, DEFAULT_TIMEOUT_MS),
+      fetchImpl: config.fetchImpl as typeof fetch,
+    }, new OpenAIKeyPool(config.apiKey, this.providerId, config.keyPool));
     this.model = config.model ?? DEFAULT_MODEL;
     this.language = config.language ?? 'en';
-    this.baseUrl = config.baseUrl ?? DEFAULT_BASE_URL;
-    this.timeoutMs = config.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-    this.fetchImpl = config.fetchImpl ?? ((input, init) => fetch(input, init));
   }
 
   async transcribe(audio: Buffer, config?: BatchSTTConfig): Promise<BatchSTTResult> {
     const mimeType = config?.mimeType ?? 'audio/webm';
     const ext = mimeType.split('/')[1]?.split(';')[0] ?? 'webm';
-    const form = new FormData();
-    form.append(
-      'file',
-      new Blob([audio as unknown as BlobPart], { type: mimeType }),
-      `voice-note.${ext}`,
-    );
     const model = config?.model ?? this.model;
     const language = config?.language ?? this.language;
-    form.append('model', model);
-    // gpt-transcribe reads its language hint from `languages`; OpenAI asks
-    // callers not to send both fields.
-    if (takesLanguageList(model)) form.append('languages[]', language);
-    else form.append('language', language);
     // OpenAI's gpt- transcription models answer in json and report the
     // duration under `usage`. Every other model, whisper-1 and a
     // whisper-compatible server's own included, answers in verbose_json,
     // which carries the duration.
-    form.append('response_format', model.startsWith('gpt-') ? 'json' : 'verbose_json');
-
-    const { response: res, readErrorText } = await this.keyPool.fetch((key) =>
-      this.fetchImpl(this.baseUrl, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${key}` },
-        body: form as unknown as BodyInit,
-        // Armed for each key attempt, so a key refused late leaves the next key the whole timeout.
-        signal: AbortSignal.timeout(this.timeoutMs),
-      })
+    const form = transcriptionForm(
+      { data: audio, mimeType, fileName: `voice-note.${ext}` },
+      { model, language, responseFormat: model.startsWith('gpt-') ? 'json' : 'verbose_json' },
     );
-
-    if (!res.ok) {
-      const body = await readErrorText().catch(() => '');
-      throw new Error(`whisper_http_${res.status}${body ? `: ${body.slice(0, 240)}` : ''}`);
-    }
+    const res = await this.hearing.send(form, audio.byteLength, (status, body) =>
+      `whisper_http_${status}${body ? `: ${body.slice(0, 240)}` : ''}`
+    );
 
     const data = (await res.json()) as TranscriptionResponse;
     const transcript = (data.text ?? '').trim();
