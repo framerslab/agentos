@@ -49,12 +49,16 @@ import { openWikiStore, type WikiStoreLease } from '../../../../api/runtime/wiki
 import { resetLoggerFactory, setLogger } from '../../../../core/logging/loggerFactory.js';
 import { InMemoryLearningStore } from '../../../learning/store/InMemoryLearningStore.js';
 import { SqlLearningStore } from '../../../learning/store/SqlLearningStore.js';
+import { SqlHnswIndexStorage } from '../../../rag/vector-search/SqlHnswIndexStorage.js';
 import { Memory } from '../../io/facade/Memory.js';
 import { forgetUserMemory, reapplyTombstones } from '../../io/forgetUserMemory.js';
+import { sweepRetention } from '../../io/retentionSweep.js';
+import { correctSubjectMemory } from '../../io/userMemoryExport.js';
 import { attachMemoryWiki } from '../../io/attachMemoryWiki.js';
 import { UserWikiStore } from '../../../substrate/memory/wiki/UserWikiStore.js';
 import type { WikiPage } from '../../../substrate/memory/wiki/types.js';
 import { conversationScopeKey } from '../../retrieval/store/conversationScopeKey.js';
+import { deleteTraceRows } from '../../retrieval/store/tracePersistence.js';
 import {
   ADMITTED_WIKI_BACKENDS,
   admitWikiBackend,
@@ -153,9 +157,10 @@ function shaped(kind: string, capabilities: string[] = ['transactions', 'persist
 const refusals = () => events.filter(({ event }) => event === 'memory.wiki_refused');
 
 /** The facade a deletion runs on: the lease's wiki Brain over the case's own connection, with a tombstone copy. */
-async function facadeOn(leased: WikiStoreLease): Promise<Memory> {
+async function facadeOn(leased: WikiStoreLease, persistHnswInAdapter = false): Promise<Memory> {
   const { adapter: copy } = await sqlite('copy.sqlite');
   const memory = await Memory.fromBrain(leased.wikiBrain, {
+    persistHnswInAdapter,
     graph: false,
     selfImprove: false,
     decay: false,
@@ -693,6 +698,63 @@ describe('a page listing a trace under another key', () => {
       await reapplyTombstones({ memory, wiki, agentId: AGENT });
       expect((await store.listPages()).map((page) => page.id)).toEqual(['entities/wren']);
       expect(await memory.tracesStoredBefore('conversation', bobKey, Number.MAX_SAFE_INTEGER)).toEqual([his.id]);
+    });
+  }
+});
+
+describe('a store delete that fails after the mind ran', () => {
+  for (const action of ['replay', 'sweep', 'correction'] as const) {
+    it(`${action} reports rows left for a retry and rewrites the index once the mind takes the last row`, async () => {
+      const { adapter } = await sqlite();
+      const leased = await lease(adapter);
+      const brain = leased.wikiBrain;
+      const memory = await facadeOn(leased, true);
+      const wiki = wikiFor(memory);
+      const index = new SqlHnswIndexStorage(adapter, 'brain', JSON.stringify([brain.tablePrefix, brain.brainId]));
+      const scope = { scope: 'conversation', scopeId: aliceKey, createdAt: 1 };
+      const last = await memory.remember('Wren', scope);
+      const ids = [last.id];
+      if (action === 'replay') await memory.forgotten!.markTracesDeleted(ids);
+      else ids.push((await memory.remember('Lark', scope)).id);
+
+      // The first attempt leaves one row. The sweep and correction also have a deleted row to count.
+      let retry = false;
+      const mind = {
+        async deleteTraces(batch: readonly string[]) {
+          const taken = retry ? batch : batch.filter((id) => id !== last.id);
+          return { deleted: await deleteTraceRows(brain, brain.brainId, taken) };
+        },
+        evictTraces: vi.fn(async (_ids: readonly string[]) => undefined),
+      };
+      const options = { memory, wiki, agentId: AGENT, mind };
+      const remove = vi.spyOn(memory, 'deleteTraces');
+      const attempt = async (traceIds: string[]) => {
+        remove.mockRejectedValueOnce(new Error('store busy'));
+        if (action === 'replay') {
+          await reapplyTombstones(options);
+          const lines = events.filter(({ event }) => event === 'memory.tombstone_reapplied');
+          expect(lines[lines.length - 1]).toMatchObject({ traces: retry ? 1 : 0, tracesMissed: retry ? 0 : 1 });
+        } else if (action === 'sweep') {
+          const result = await sweepRetention({ ...options, retention: { traces: { days: 1 } } });
+          expect(result.traces).toBe(1);
+        } else {
+          const result = await correctSubjectMemory({ ...options, subject: ALICE, correction: { traceIds } });
+          expect(result.deleted).toBe(1);
+        }
+      };
+
+      if (action === 'replay') await attempt(ids);
+      else await expect(attempt(ids)).rejects.toMatchObject({ message: 'store busy', deleted: 1 });
+      expect((await memory.storedTracesAmong(ids)).map((row) => row.id)).toEqual([last.id]);
+      expect(mind.evictTraces).not.toHaveBeenCalled();
+
+      retry = true;
+      const before = await index.readGeneration();
+      await attempt([last.id]);
+      expect(await memory.storedTracesAmong(ids)).toHaveLength(0);
+      expect(mind.evictTraces).toHaveBeenCalledOnce();
+      expect(mind.evictTraces.mock.calls[0][0]).toEqual([last.id]);
+      expect(await index.readGeneration()).not.toBe(before);
     });
   }
 });

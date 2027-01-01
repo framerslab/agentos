@@ -24,6 +24,7 @@ import { listNamedMemoryUsers, readStoredTraceRefs, type Memory } from './facade
 import { LEGACY_GMI_STORE, type LegacyGmiStore } from './legacyGmiStore.js';
 import { LEGACY_SCOPE, legacyScopeIds } from './legacyMemory.js';
 import { RETENTION_DAY_MS } from './retentionSweep.js';
+import { deleteTracesForGood } from './deleteTracesForGood.js';
 import { deletePagesBuiltFrom } from './pagesBuiltFrom.js';
 
 /** What one part of a deletion did: reached, with what it deleted, or missed, with why. */
@@ -1150,22 +1151,10 @@ async function reapplyDeletedTraces(
   /** Deletes the traces again; whether they went. */
   const remove = async (ids: readonly string[]): Promise<boolean> => {
     try {
-      if (mind) {
-        // As in a correction: the graph records while the rows still name them, then the mind takes the rows with what
-        // it keeps of each, then the store's own delete.
-        await memory.deleteGraphRecordsOf(ids);
-        try {
-          const { deleted } = await mind.deleteTraces(ids);
-          done.traces += deleted;
-          if (deleted > 0) memory.markErasureOwed();
-        } catch (error) {
-          memory.markErasureOwed();
-          throw error;
-        }
-      }
-      done.traces += (await memory.deleteTraces(ids)).deleted;
+      done.traces += await deleteTracesForGood({ memory, mind, ids });
       return true;
-    } catch {
+    } catch (error) {
+      done.traces += (error as { deleted: number }).deleted;
       done.missed += ids.length;
       return false;
     }

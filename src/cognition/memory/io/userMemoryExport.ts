@@ -26,6 +26,7 @@ import type { SubjectPages } from './forgetUserMemory.js';
 import { LEGACY_GMI_STORE, legacyGmiTraceIdsOf, readLegacyGmiRowsOf, type LegacyGmiStore } from './legacyGmiStore.js';
 import { LEGACY_SCOPE } from './legacyMemory.js';
 import type { RetentionPeriod } from './retentionSweep.js';
+import { deleteTracesForGood } from './deleteTracesForGood.js';
 import { deletePagesBuiltFrom } from './pagesBuiltFrom.js';
 
 /** One compiled page as the export holds it. */
@@ -786,31 +787,8 @@ export async function correctSubjectMemory(
     const removed = ids.filter((id) => id !== correctionTraceId);
     await ledger?.markTracesDeleted(removed, kept ? { keep: kept } : {});
     const going = removed.filter((id) => own.has(id));
-    let deleted = 0;
     const mind = options.mind;
-    if (mind) {
-      // What the store finds of each trace by its id while its row is still there (its knowledge-graph copy, with its
-      // text, and its memory-graph node) goes first: the mind's delete takes the rows, with what the mind keeps of
-      // each, and a call made again after a failure further on finds the traces by their rows.
-      await memory.deleteGraphRecordsOf(going);
-      try {
-        deleted += (await mind.deleteTraces(going)).deleted;
-      } catch (error) {
-        // A delete that failed part way may have deleted rows: their words leave the indexes with the call made again.
-        memory.markErasureOwed();
-        throw error;
-      }
-      if (deleted > 0) memory.markErasureOwed();
-    }
-    // The store's own delete reaches each trace's vector, and any row the mind left.
-    try {
-      deleted += (await memory.deleteTraces(going)).deleted;
-    } catch (error) {
-      // Once the mind has taken every named row, the store owes them its indexes alone, which the rewrite below makes;
-      // a call made again would find no row to own. With a row left, the call made again finishes it.
-      if (!mind || (await memory.storedTracesAmong(going)).length > 0) throw error;
-      memory.markErasureOwed();
-    }
+    let deleted = await deleteTracesForGood({ memory, mind, ids: going });
     // A slot of an open session holds a trace's id and no words: it goes once the traces are gone.
     if (mind) await mind.evictTraces(going, options.sessions?.() ?? []);
     try {
