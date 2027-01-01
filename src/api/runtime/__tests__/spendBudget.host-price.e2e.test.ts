@@ -11,9 +11,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { LiteLLMProvider } from '../../../core/llm/providers/implementations/LiteLLMProvider.js';
+import { CostCapExceededError } from '../../../safety/runtime/CostGuard.js';
+import { generateText, type GenerateTextOptions } from '../../generateText.js';
 import { meteredProvider } from '../agencyLaunch/meteredProviderManager.js';
 import { registerModelPricing } from '../modelPricing.js';
-import { SpendBudget } from '../spendBudget.js';
+import { SpendBudget, UnpricedModelError } from '../spendBudget.js';
 
 const BASE_URL = 'http://litellm.test/v1';
 
@@ -76,5 +78,63 @@ describe('a call through a gateway the host prices', () => {
     await meteredProvider(litellm, budget, 'test.gateway').generateCompletion('gpt-4o-mini', [{ role: 'user', content: 'hi' }], { maxTokens: 1000 });
 
     expect(budget.spentUSD()).toBeCloseTo((1000 * 0.15 + 1000 * 0.6) / 1e6, 12);
+  });
+});
+
+describe('a model with a built-in price', () => {
+  const call: GenerateTextOptions = {
+    provider: 'gemini', model: 'gemini-3.1-pro-preview', apiKey: 'test-gemini-spending',
+    prompt: 'Reply briefly.', maxTokens: 1000, fallbackProviders: [],
+  };
+
+  it('settles at the reported price of the whole prompt, answer and thinking', async () => {
+    vi.mocked(globalThis.fetch).mockImplementation(async () => Response.json({
+      candidates: [{ content: { role: 'model', parts: [{ text: 'Done.' }] }, finishReason: 'STOP' }],
+      usageMetadata: {
+        promptTokenCount: 1000, cachedContentTokenCount: 800, candidatesTokenCount: 20,
+        thoughtsTokenCount: 80, totalTokenCount: 1100,
+      },
+    }));
+    const budget = new SpendBudget({ maxCostUSD: 1 });
+    const result = await generateText({ ...call, budget });
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+    expect(result.usage).toMatchObject({ promptTokens: 1000, completionTokens: 100, totalTokens: 1100 });
+    expect(result.usage.costUSD).toBeCloseTo((1000 * 2 + 100 * 12) / 1e6, 12);
+    expect(budget.spentUSD()).toBe(result.usage.costUSD);
+    expect(budget.tokensUsed()).toBe(1100);
+  });
+
+  it('checks the more expensive route but settles at the cost the adapter reports', async () => {
+    const model = 'gemini-2.5-flash-lite';
+    vi.mocked(globalThis.fetch).mockImplementation(async () => Response.json({
+      candidates: [{ content: { role: 'model', parts: [{ text: 'Done.' }] }, finishReason: 'STOP' }],
+      usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 10, totalTokenCount: 110 },
+    }));
+    await expect(generateText({ ...call, model, budget: { maxCostUSD: 0.001 } })).rejects.toBeInstanceOf(CostCapExceededError);
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+    const budget = new SpendBudget({ maxCostUSD: 0.003 });
+    const result = await generateText({ ...call, model, budget });
+    expect(result.usage.costUSD).toBeCloseTo((100 * 0.10 + 10 * 0.40) / 1e6, 12);
+    expect(budget.spentUSD()).toBe(result.usage.costUSD);
+  });
+
+  it('estimates the output at the ceiling the adapter sends', async () => {
+    vi.mocked(globalThis.fetch).mockImplementation(async () => Response.json({
+      candidates: [{ content: { role: 'model', parts: [{ text: 'Done.' }] }, finishReason: 'STOP' }],
+      usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 10, totalTokenCount: 110 },
+    }));
+    await expect(generateText({ ...call, maxTokens: 128_000, budget: { maxCostUSD: 1, maxTotalTokens: 66_000 } }))
+      .resolves.toMatchObject({ text: 'Done.' });
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses an estimate over the cap and still refuses a model without a price', async () => {
+    const budget = new SpendBudget({ maxCostUSD: 0.005 });
+    await expect(generateText({ ...call, budget })).rejects.toBeInstanceOf(CostCapExceededError);
+    await expect(generateText({ ...call, budget, model: 'gemini-unknown' })).rejects.toBeInstanceOf(UnpricedModelError);
+    await expect(generateText({ ...call, budget: { maxCostUSD: 0.005, unpriced: 'allow' } }))
+      .rejects.toBeInstanceOf(CostCapExceededError);
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+    expect(budget.spentUSD()).toBe(0);
   });
 });

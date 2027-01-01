@@ -15,6 +15,7 @@ import type { CostCapType } from '../../safety/runtime/CostGuard.js';
 import type { ISpendMeter, SpendDenyReason, SpendReserveResult } from '../../safety/runtime/SpendMeter.js';
 import { ceilMicro, toMicro } from '../../safety/runtime/SpendReservations.js';
 import type { AttemptOutcome, ModelCompletionOptions, ModelCompletionResponse } from '../../core/llm/providers/IProvider.js';
+import { GEMINI_MODELS } from '../../core/llm/providers/implementations/geminiCatalog.js';
 import { clampMaxOutputTokens } from '../../core/llm/providers/model-output-limits.js';
 import { OPENAI_RESPONSES_MIN_OUTPUT_TOKENS, openAiRequiresResponsesApi } from '../../core/llm/providers/implementations/openaiModelFamilies.js';
 import { generateUUID } from '../../core/utils/uuid.js';
@@ -23,6 +24,7 @@ import { readerLeft } from '../../utils/interruptibleStream.js';
 import {
   costOfUsageUSD,
   estimateMaxCallCostUSD,
+  estimatePricing,
   modelPricing,
   perThousand,
   type MaxCostRequest,
@@ -156,7 +158,9 @@ export function outputEstimateTokens(modelId: string, maxOutputTokens: number | 
   // A cap of NaN (what `Number(undefined)` gives) limits nothing: OpenAI is sent it as null. An estimate made with it
   // would be NaN, which every check lets through, since every comparison with NaN is false.
   const cap = clampMaxOutputTokens(modelId, maxOutputTokens);
-  return cap === undefined || Number.isNaN(cap) ? DEFAULT_OUTPUT_ESTIMATE_TOKENS : cap;
+  if (cap === undefined || Number.isNaN(cap)) return DEFAULT_OUTPUT_ESTIMATE_TOKENS;
+  const ceiling = GEMINI_MODELS.find(row => row.modelId === modelId)?.outputTokenLimit;
+  return typeof ceiling === 'number' ? Math.min(cap, ceiling) : cap;
 }
 
 /**
@@ -1723,7 +1727,7 @@ export function tokensOfChars(chars: number): number {
  * a request can reach, is `estimateMaxCallCostUSD`'s (modelPricing.ts).
  */
 export function estimateCallCostUSD(providerId: string, modelId: string, promptChars: number, maxOutputTokens: number | undefined): number | undefined {
-  const price = modelPricing(providerId, modelId);
+  const price = estimatePricing(providerId, modelId);
   if (!price) return undefined;
   const prompt = tokensOfChars(promptChars);
   const card: ModelPriceTier = price.longContext && prompt > price.longContext.thresholdTokens ? price.longContext : price;

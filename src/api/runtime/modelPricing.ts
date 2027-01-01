@@ -1,12 +1,13 @@
 /**
  * @file modelPricing.ts
- * @description The price of a model call before it is sent, for every provider: the rows OpenAI's and Anthropic's
- * tables hold and a table the host registers for any other provider (OpenRouter's models, say), in one shape, and
+ * @description The price of a model call before it is sent, from the built-in
+ * catalogs and the host's registered tables in one shape, and
  * {@link estimateMaxCallCostUSD}, an upper bound on what a call can cost that a host can reserve before the call and
  * settle after it. The spend budget's typical estimate (`estimateCallCostUSD`) and its cost of a finished call
  * (`costOfUsageUSD`) read the same rows. This module imports no provider, so `@framers/agentos/safety/runtime`
  * carries it.
  */
+import { geminiModelPricing } from '../../core/llm/providers/implementations/geminiCatalog.js';
 import { anthropicModelPricing, type AnthropicModelPrice } from '../../core/llm/providers/implementations/anthropicCatalog.js';
 import {
   OPENAI_CACHE_WRITE_MULTIPLIER,
@@ -62,9 +63,8 @@ const hostTables = new Map<string, ModelPriceTable>();
 
 /**
  * Registers the host's price table for `providerId`, replacing any table registered for it before. For `openai` and
- * `anthropic` the table is read only for a model the built-in table does not price; for any other provider it is the
- * only table. A host that refreshes its prices (OpenRouter's models endpoint each day) registers again; a table that
- * prices nothing (`() => undefined`) takes its prices away.
+ * `anthropic` the table fills gaps in the built-in prices. For `gemini` a host row takes precedence.
+ * Other providers use the host's table alone. Register `() => undefined` to remove the host's prices.
  */
 export function registerModelPricing(providerId: string, table: ModelPriceTable): void {
   hostTables.set(providerId, table);
@@ -183,15 +183,27 @@ function anthropicPrice(modelId: string): ModelPrice | undefined {
 }
 
 /**
- * The rates a call to `modelId` on `providerId` is billed at: the built-in table's row for `openai` and `anthropic`,
- * else the row of the table the host registered for the provider ({@link registerModelPricing}); undefined when
- * neither prices the model, or the host's row holds a rate that cannot be counted (NaN, infinite or negative).
+ * The rates for a model, following the table order in {@link registerModelPricing}.
+ * Returns undefined if no row exists or a host rate is NaN, infinite or negative.
  */
 export function modelPricing(providerId: string, modelId: string): ModelPrice | undefined {
+  return lookupPrice(providerId, modelId, false);
+}
+
+/** The rate to check before the provider selects a route. @internal */
+export function estimatePricing(providerId: string, modelId: string): ModelPrice | undefined {
+  return lookupPrice(providerId, modelId, true);
+}
+
+function lookupPrice(providerId: string, modelId: string, estimate: boolean): ModelPrice | undefined {
   const builtIn = providerId === 'openai' ? openAIPrice(modelId) : providerId === 'anthropic' ? anthropicPrice(modelId) : undefined;
   if (builtIn) return builtIn;
-  const table = hostTables.get(providerId);
-  return table ? checkedHostRow(table(modelId)) : undefined;
+  const row = hostTables.get(providerId)?.(modelId);
+  if (row !== undefined) return checkedHostRow(row);
+  if (providerId !== 'gemini') return undefined;
+  // A project with no prior 2.5 calls gets the more expensive 3.5 route.
+  // The adapter still reports the requested model's catalog cost.
+  return geminiModelPricing(estimate && modelId === 'gemini-2.5-flash-lite' ? 'gemini-3.5-flash-lite' : modelId);
 }
 
 /** What a request sends, for {@link estimateMaxCallCostUSD}. */
@@ -433,7 +445,7 @@ function higher(a: number | undefined, b: number | undefined): number | undefine
 export function estimateMaxCallCostUSD(providerId: string, modelId: string, req: MaxCostRequest): number | undefined {
   if ((req.n ?? 1) !== 1) return undefined;
   if (req.nonTextParts || req.providerSideTools || req.priorityTier || req.regionalProcessing) return undefined;
-  const price = modelPricing(providerId, modelId);
+  const price = estimatePricing(providerId, modelId);
   if (!price) return undefined;
   const cap = req.maxOutputTokens;
   if (cap === undefined || !Number.isFinite(cap) || cap < 0) return undefined;
@@ -501,7 +513,7 @@ const OPENAI_CLIENT_PRICED = new Set(['groq', 'litellm', 'mistral', 'together', 
 
 /**
  * A finished call's cost: the provider's own `costUSD` when it reported one, else its tokens at the table's rates
- * ({@link modelPricing}: OpenAI's and Anthropic's tables and a table the host registered); undefined when neither is
+ * ({@link modelPricing} reads the built-in and host tables). The cost is undefined when neither is
  * known. A reported cost that is not a finite number, zero or more, is not used: a budget would record nothing for a
  * cost of NaN. For a provider built on the OpenAI provider (Groq, LiteLLM, Mistral, Together, xAI, MiniMax), a row
  * the host registered prices the call before the cost it reports, which is OpenAI's list price for the
