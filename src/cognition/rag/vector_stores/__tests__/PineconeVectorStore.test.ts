@@ -1,14 +1,13 @@
 /**
- * @fileoverview Unit tests for PineconeVectorStore with mocked global fetch.
- *
- * All Pinecone API calls are intercepted via vi.stubGlobal('fetch', ...) so
- * no network access is required. Tests verify correct URL construction,
- * request bodies, header handling, batch splitting, and response parsing.
+ * @fileoverview Tests for PineconeVectorStore with mocked fetch and a local HTTP server.
  *
  * @module rag/vector_stores/__tests__/PineconeVectorStore.test
  */
 
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { describe, it, expect, vi, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
+import type { MetadataFilter } from '../../IVectorStore.js';
 
 // ---------------------------------------------------------------------------
 // Mock global fetch
@@ -52,12 +51,6 @@ const mockFetch = vi.fn(async (input: string | URL, init?: RequestInit) => {
   return okJson({});
 });
 
-vi.stubGlobal('fetch', mockFetch);
-
-// ---------------------------------------------------------------------------
-// Import class under test after mocks are installed.
-// ---------------------------------------------------------------------------
-
 import { PineconeVectorStore } from '../PineconeVectorStore.js';
 import type { PineconeVectorStoreConfig } from '../PineconeVectorStore.js';
 
@@ -99,6 +92,7 @@ describe('PineconeVectorStore', () => {
   let store: PineconeVectorStore;
 
   beforeEach(() => {
+    vi.stubGlobal('fetch', mockFetch);
     resetMocks();
   });
 
@@ -107,6 +101,7 @@ describe('PineconeVectorStore', () => {
       await store?.close();
     } catch { /* ok */ }
     vi.useRealTimers();
+    vi.unstubAllGlobals();
     resetMocks();
   });
 
@@ -819,5 +814,161 @@ describe('PineconeVectorStore', () => {
       const body = parseFetchBody(fetchCalls[0]);
       expect(body.namespace).toBe('my-agent-ns');
     });
+  });
+});
+
+describe('Pinecone metadata filters over HTTP', () => {
+  let store: PineconeVectorStore;
+  const bodies: Array<{ filter?: unknown }> = [];
+  const server = createServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    bodies.push(JSON.parse(body));
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify({ matches: [], vectors: {} }));
+  });
+
+  beforeAll(async () => {
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  });
+  beforeEach(() => {
+    bodies.length = 0;
+    const indexHost = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    store = new PineconeVectorStore(makeConfig({ indexHost }));
+  });
+  afterEach(async () => { await store.shutdown(); });
+  afterAll(async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+
+  it('sends an equality for each required tag and keeps other conditions on the same key', async () => {
+    await store.initialize();
+    bodies.length = 0;
+    const filter = {
+      sourceId: 's', tags: { $exists: true, $contains: 'invoice', $all: ['filed', 'old'], $nin: [] },
+    };
+    const sent = { $and: [
+      { sourceId: { $eq: 's' } },
+      { tags: { $exists: true } },
+      { tags: { $eq: 'invoice' } },
+      { tags: { $eq: 'filed' } },
+      { tags: { $eq: 'old' } },
+    ] };
+    await store.query('docs', [1, 0], { filter });
+    await store.hybridSearch('docs', [1, 0], 'invoice', {
+      filter, customParams: { sparseVector: { indices: [1], values: [1] } },
+    });
+    await store.scanByMetadata('docs', { filter });
+    await store.delete('docs', undefined, { filter });
+    expect(bodies.map((body) => body.filter)).toEqual([sent, sent, sent, sent]);
+  });
+
+  it('uses the stored text of list elements while preserving scalar filter types', async () => {
+    await store.initialize();
+    bodies.length = 0;
+    await store.upsert('docs', [{
+      id: 'one', embedding: [1, 0], metadata: { years: [2024], flags: [true, false], year: 2024, active: true },
+    }]);
+    expect(bodies[0]).toMatchObject({ vectors: [{ metadata: {
+      years: ['2024'], flags: ['true', 'false'], year: 2024, active: true,
+    } }] });
+    const filter = {
+      years: { $contains: 2024 }, flags: { $all: [true, false] },
+      year: 2024, active: { $eq: true }, count: { $in: [1], $nin: [2] },
+    };
+    const sent = { $and: [
+      { years: { $eq: '2024' } }, { flags: { $eq: 'true' } }, { flags: { $eq: 'false' } },
+      { year: { $eq: 2024 } }, { active: { $eq: true } }, { count: { $in: [1], $nin: [2] } },
+    ] };
+    await store.query('docs', [1, 0], { filter });
+    await store.delete('docs', undefined, { filter });
+    expect(bodies.slice(1).map(body => body.filter)).toEqual([sent, sent]);
+  });
+
+  it('searches without a filter that asks for nothing, and deletes nothing by it', async () => {
+    await store.initialize();
+    const filters: MetadataFilter[] = [{}, { tags: { $all: [] } }, { tags: { $nin: [] } }];
+    for (const filter of filters) {
+      bodies.length = 0;
+      await store.query('docs', [1, 0], { filter });
+      expect(bodies).toHaveLength(1);
+      expect(bodies[0]).not.toHaveProperty('filter');
+      expect((await store.delete('docs', undefined, { filter })).deletedCount).toBe(0);
+      expect(bodies).toHaveLength(1);
+    }
+  });
+
+  it('requires the field of an empty list of values beside another condition', async () => {
+    await store.initialize();
+    const sourced = { $and: [{ sourceId: { $eq: 's' } }, { tags: { $exists: true } }] };
+    const cases: Array<{ filter: MetadataFilter; sent: Record<string, unknown> }> = [
+      { filter: { sourceId: 's', tags: { $all: [] } }, sent: sourced },
+      { filter: { tags: { $nin: [] }, sourceId: 's' }, sent: sourced },
+      {
+        filter: { tags: { $exists: false, $all: [] } },
+        sent: { $and: [{ tags: { $exists: false } }, { tags: { $exists: true } }] },
+      },
+    ];
+    for (const { filter, sent } of cases) {
+      bodies.length = 0;
+      await store.query('docs', [1, 0], { filter });
+      await store.delete('docs', undefined, { filter });
+      expect(bodies.map((body) => body.filter)).toEqual([sent, sent]);
+    }
+  });
+
+  it('checks delete options before dropping empty conditions or initializing', async () => {
+    const filters: MetadataFilter[] = [{ tags: { $all: [] } }, { tags: { $nin: [] } }, { tags: { $in: [] } }];
+    for (const filter of filters) {
+      await expect(store.delete('docs', undefined, { filter, deleteAll: true })).rejects.toThrow(/mutually exclusive/);
+      await expect(store.delete('docs', ['one'], { filter })).rejects.toThrow(/mutually exclusive/);
+      expect((await store.delete('docs', undefined, { filter })).deletedCount).toBe(0);
+    }
+    expect(bodies).toEqual([]);
+  });
+
+  it('returns nothing for empty inclusion even with other keys and sends no requests', async () => {
+    const filter = { sourceId: 's', tags: { $in: [] } };
+    expect((await store.query('docs', [1, 0], { filter })).documents).toEqual([]);
+    const hybrid = await store.hybridSearch('docs', [1, 0], 'invoice', {
+      filter, customParams: { sparseVector: { indices: [1], values: [1] } },
+    });
+    expect(hybrid.documents).toEqual([]);
+    expect((await store.scanByMetadata('docs', { filter })).documents).toEqual([]);
+    expect((await store.delete('docs', undefined, { filter })).deletedCount).toBe(0);
+    expect(bodies).toEqual([]);
+  });
+
+  it('keeps inherited membership conditions on a filtered delete', async () => {
+    await store.initialize();
+    bodies.length = 0;
+    const filter = Object.create({ tags: { $in: ['old', 2], $nin: [3, 'new'] } });
+    await store.delete('docs', undefined, { filter });
+    expect(bodies).toEqual([{ namespace: 'docs', filter: { tags: { $in: ['old', 2], $nin: [3, 'new'] } } }]);
+  });
+
+  it.each([
+    { op: '$textSearch', value: 'old' },
+    { op: '$eq', value: ['old'] },
+    { op: '$ne', value: ['old'] },
+    { op: '$contains', value: ['old'] },
+    { op: '$all', value: ['old', {}] },
+    { op: '$in', value: ['old', {}] },
+    { op: '$in', value: [false] },
+    { op: '$nin', value: ['old', true] },
+    { op: '$nin', value: [null] },
+  ])('refuses an unsupported $op before sending a query or delete', async ({ op, value }) => {
+    const filter = { sourceId: 's', tags: { [op]: value } } as unknown as MetadataFilter;
+    const error = `PineconeVectorStore: '${op}' on the metadata key 'tags' cannot be sent to Pinecone`;
+    await expect(store.query('docs', [1, 0], { filter })).rejects.toThrow(error);
+    await expect(store.delete('docs', undefined, { filter })).rejects.toThrow(error);
+    expect(bodies).toEqual([]);
+  });
+
+  it.each([{ tags: undefined }, { tags: ['old'] }, { sourceId: 's', tags: { $bad: 'old' } }])('rejects an invalid filter %j before any request', async (input) => {
+    const filter = input as unknown as MetadataFilter;
+    await expect(store.query('docs', [1, 0], { filter })).rejects.toThrow(/PineconeVectorStore/);
+    await expect(store.delete('docs', undefined, { filter })).rejects.toThrow(/PineconeVectorStore/);
+    expect(bodies).toEqual([]);
   });
 });

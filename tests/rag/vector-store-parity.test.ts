@@ -3,8 +3,7 @@
  * @module tests/rag/vector-store-parity
  *
  * Runs the same test battery against every IVectorStore backend.
- * SQLite tests always run. Postgres and Qdrant tests are conditional
- * on Docker availability — they auto-skip if the backend is unreachable.
+ * SQLite always runs. A configured Postgres must open. Qdrant needs a reachable server.
  *
  * This ensures migration between any pair of backends preserves behavior.
  */
@@ -48,24 +47,20 @@ async function createSqliteStore(): Promise<IVectorStore> {
   return store;
 }
 
-// Postgres and Qdrant factories return null if not available.
-async function createPostgresStore(): Promise<IVectorStore | null> {
-  try {
-    const { PostgresVectorStore } = await import(
-      '../../src/cognition/rag/vector_stores/PostgresVectorStore.js'
-    );
-    const connStr = process.env.TEST_POSTGRES_URL ?? 'postgresql://postgres:wunderland@localhost:5432/agent_memory';
-    const store = new PostgresVectorStore({
-      id: 'test-postgres',
-      type: 'postgres',
-      connectionString: connStr,
-      tablePrefix: 'parity_test_',
-    });
-    await store.initialize();
-    return store;
-  } catch {
-    return null;
-  }
+const postgresUrl = process.env.AGENTOS_TEST_POSTGRES_URL;
+
+async function createPostgresStore(): Promise<IVectorStore> {
+  const { PostgresVectorStore } = await import(
+    '../../src/cognition/rag/vector_stores/PostgresVectorStore.js'
+  );
+  const store = new PostgresVectorStore({
+    id: 'test-postgres',
+    type: 'postgres',
+    connectionString: postgresUrl,
+    tablePrefix: 'parity_test_',
+  });
+  await store.initialize();
+  return store;
 }
 
 async function createQdrantStore(): Promise<IVectorStore | null> {
@@ -91,27 +86,6 @@ async function createQdrantStore(): Promise<IVectorStore | null> {
   }
 }
 
-async function isPostgresAvailable(): Promise<boolean> {
-  try {
-    const { PostgresVectorStore } = await import(
-      '../../src/cognition/rag/vector_stores/PostgresVectorStore.js'
-    );
-    const connStr =
-      process.env.TEST_POSTGRES_URL ?? 'postgresql://postgres:wunderland@localhost:5432/agent_memory';
-    const store = new PostgresVectorStore({
-      id: 'test-postgres-health',
-      type: 'postgres',
-      connectionString: connStr,
-      tablePrefix: 'parity_test_health_',
-    });
-    await store.initialize();
-    await store.shutdown();
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 async function isQdrantAvailable(): Promise<boolean> {
   try {
     const url = process.env.TEST_QDRANT_URL ?? 'http://localhost:6333';
@@ -127,12 +101,11 @@ async function isQdrantAvailable(): Promise<boolean> {
 // ---------------------------------------------------------------------------
 
 const COLLECTION = 'parity-test';
-const POSTGRES_AVAILABLE = await isPostgresAvailable();
 const QDRANT_AVAILABLE = await isQdrantAvailable();
 
 describe.each([
   { name: 'sqlite', available: true, factory: createSqliteStore },
-  { name: 'postgres', available: POSTGRES_AVAILABLE, factory: createPostgresStore },
+  { name: 'postgres', available: Boolean(postgresUrl), factory: createPostgresStore },
   { name: 'qdrant', available: QDRANT_AVAILABLE, factory: createQdrantStore },
 ] as const)('IVectorStore parity: $name', ({ available, factory }) => {
   let store: IVectorStore | null = null;
@@ -142,15 +115,8 @@ describe.each([
       return;
     }
 
-    try {
-      store = await factory();
-      if (store?.createCollection) {
-        // Create a fresh collection for tests.
-        await store.createCollection(COLLECTION, 4, { similarityMetric: 'cosine' });
-      }
-    } catch {
-      store = null;
-    }
+    store = await factory();
+    await store?.createCollection?.(COLLECTION, 4, { similarityMetric: 'cosine' });
   }, 120000);
 
   afterAll(async () => {

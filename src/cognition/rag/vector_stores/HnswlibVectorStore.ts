@@ -28,11 +28,9 @@ import type {
   DeleteOptions,
   DeleteResult,
   CreateCollectionOptions,
-  MetadataFilter,
-  MetadataFieldCondition,
-  MetadataScalarValue,
   MetadataValue,
 } from '../IVectorStore.js';
+import { checkMetadataFilter, matchesMetadataFilter } from '../../../core/vector-store/metadataFilter.js';
 import { GMIError, GMIErrorCode } from '../../../core/utils/errors.js';
 import { describeRefusedName, resolveInsideFolder } from '../../../core/utils/pathName.js';
 
@@ -714,6 +712,7 @@ export class HnswlibVectorStore implements IVectorStore {
     queryEmbedding: number[],
     options?: QueryOptions,
   ): Promise<QueryResult> {
+    if (options?.filter) checkMetadataFilter(options.filter, 'HnswlibVectorStore');
     this.ensureInitialized();
 
     const collection = await this.getExistingCollection(collectionName);
@@ -789,7 +788,7 @@ export class HnswlibVectorStore implements IVectorStore {
       }
 
       // Apply metadata filter
-      if (options?.filter && !this.matchesFilter(docData.metadata, options.filter)) {
+      if (options?.filter && !matchesMetadataFilter(docData.metadata, options.filter, { absentPassesNegation: !!docData.metadata })) {
         continue;
       }
 
@@ -830,6 +829,7 @@ export class HnswlibVectorStore implements IVectorStore {
     collectionName: string,
     options?: MetadataScanOptions,
   ): Promise<MetadataScanResult> {
+    if (options?.filter) checkMetadataFilter(options.filter, 'HnswlibVectorStore');
     this.ensureInitialized();
 
     const collection = await this.getExistingCollection(collectionName);
@@ -844,7 +844,7 @@ export class HnswlibVectorStore implements IVectorStore {
     const documents: RetrievedVectorDocument[] = [];
 
     for (const [docId, docData] of collection.metadata) {
-      if (options?.filter && !this.matchesFilter(docData.metadata, options.filter)) {
+      if (options?.filter && !matchesMetadataFilter(docData.metadata, options.filter, { absentPassesNegation: !!docData.metadata })) {
         continue;
       }
 
@@ -884,6 +884,7 @@ export class HnswlibVectorStore implements IVectorStore {
     ids?: string[],
     options?: DeleteOptions,
   ): Promise<DeleteResult> {
+    const filter = checkMetadataFilter(options?.filter, 'HnswlibVectorStore');
     this.ensureInitialized();
 
     const collection = await this.getExistingCollection(collectionName);
@@ -891,7 +892,7 @@ export class HnswlibVectorStore implements IVectorStore {
       return { deletedCount: 0 };
     }
 
-    if (options?.deleteAll) {
+    if (options?.deleteAll && !filter && !ids?.length) {
       const count = collection.idToLabel.size;
       // Rebuild empty index
       const spaceType = this.getSpaceType(collection.similarityMetric);
@@ -929,10 +930,10 @@ export class HnswlibVectorStore implements IVectorStore {
       }
     }
 
-    if (options?.filter) {
+    if (filter) {
       const toDelete: string[] = [];
       for (const [docId, docData] of collection.metadata) {
-        if (this.matchesFilter(docData.metadata, options.filter)) {
+        if (matchesMetadataFilter(docData.metadata, filter, { absentPassesNegation: !!docData.metadata })) {
           toDelete.push(docId);
         }
       }
@@ -1032,107 +1033,5 @@ export class HnswlibVectorStore implements IVectorStore {
         documentCount: col.idToLabel.size,
       })),
     };
-  }
-
-  // ===========================================================================
-  // Metadata Filtering (matches InMemoryVectorStore/SqlVectorStore pattern)
-  // ===========================================================================
-
-  private matchesFilter(
-    metadata: Record<string, MetadataValue> | undefined,
-    filter: MetadataFilter,
-  ): boolean {
-    if (!metadata) return false;
-
-    for (const [key, condition] of Object.entries(filter)) {
-      const value = metadata[key];
-
-      if (typeof condition === 'string' || typeof condition === 'number' || typeof condition === 'boolean') {
-        if (value !== condition) return false;
-        continue;
-      }
-
-      const fieldCondition = condition as MetadataFieldCondition;
-
-      if (fieldCondition.$eq !== undefined && value !== fieldCondition.$eq) return false;
-      if (fieldCondition.$ne !== undefined && value === fieldCondition.$ne) return false;
-
-      if (fieldCondition.$gt !== undefined) {
-        if (typeof value === 'number') {
-          if (typeof fieldCondition.$gt !== 'number' || value <= fieldCondition.$gt) return false;
-        } else if (typeof value === 'string') {
-          if (value <= String(fieldCondition.$gt)) return false;
-        } else {
-          return false;
-        }
-      }
-      if (fieldCondition.$gte !== undefined) {
-        if (typeof value === 'number') {
-          if (typeof fieldCondition.$gte !== 'number' || value < fieldCondition.$gte) return false;
-        } else if (typeof value === 'string') {
-          if (value < String(fieldCondition.$gte)) return false;
-        } else {
-          return false;
-        }
-      }
-      if (fieldCondition.$lt !== undefined) {
-        if (typeof value === 'number') {
-          if (typeof fieldCondition.$lt !== 'number' || value >= fieldCondition.$lt) return false;
-        } else if (typeof value === 'string') {
-          if (value >= String(fieldCondition.$lt)) return false;
-        } else {
-          return false;
-        }
-      }
-      if (fieldCondition.$lte !== undefined) {
-        if (typeof value === 'number') {
-          if (typeof fieldCondition.$lte !== 'number' || value > fieldCondition.$lte) return false;
-        } else if (typeof value === 'string') {
-          if (value > String(fieldCondition.$lte)) return false;
-        } else {
-          return false;
-        }
-      }
-
-      if (fieldCondition.$in !== undefined) {
-        if (!fieldCondition.$in.includes(value as MetadataScalarValue)) return false;
-      }
-      if (fieldCondition.$nin !== undefined) {
-        if (fieldCondition.$nin.includes(value as MetadataScalarValue)) return false;
-      }
-
-      if (fieldCondition.$exists !== undefined) {
-        const exists = value !== undefined && value !== null;
-        if (fieldCondition.$exists !== exists) return false;
-      }
-
-      if (fieldCondition.$contains !== undefined) {
-        if (Array.isArray(value)) {
-          if (!value.includes(fieldCondition.$contains)) return false;
-        } else if (typeof value === 'string') {
-          if (!value.includes(String(fieldCondition.$contains))) return false;
-        } else {
-          return false;
-        }
-      }
-
-      if (fieldCondition.$all !== undefined) {
-        if (!Array.isArray(value)) return false;
-        for (const item of fieldCondition.$all) {
-          if (!value.includes(item)) return false;
-        }
-      }
-
-      if (fieldCondition.$textSearch !== undefined) {
-        const searchTerm = fieldCondition.$textSearch.toLowerCase();
-        if (typeof value === 'string') {
-          if (!value.toLowerCase().includes(searchTerm)) return false;
-        } else {
-          return false;
-        }
-      }
-    }
-
-    return true;
   }
 }
