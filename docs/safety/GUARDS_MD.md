@@ -34,7 +34,7 @@ Prior-claim anti-gaslighting verification (`premise_guard`, with `anti_gaslighti
 
 ### 1. Default Full-Stack (Recommended)
 
-Enforces all five boundaries and checks claims about past chats (`"as we agreed"`).
+Enforces all five boundaries and checks claims about past chats (such as `"as we agreed"`).
 
 ```markdown
 ---
