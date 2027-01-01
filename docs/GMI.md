@@ -133,7 +133,7 @@ The snippet leaves `enableConversationalPersistence` out, so `AgentOS.create` ke
 
 A persona with a non-empty `toolIds` list needs an entry for the date tool as well as a host that registers it. The bundled `atlas-systems-architect` mentions `getCurrentDateTime` in `tools.enabled` and has no `toolIds` limit. If a persona lists only `getCurrentDateTime` in `toolIds` and the host has no such tool, validation reports `unknown_tool_id`. By default the runtime serves that persona with no tools. Strict validation refuses its turns when that error is blocking.
 
-A turn records the `userFeedback` of its request, which is about an earlier reply, before the GMI answers. The turn's time limit and `options.abortSignal` cover that step, and a failure to record it never ends the turn. Send feedback here or through `receiveFeedback()`: sent both ways, or again with a request you repeat, it is recorded twice. A request brings the session's GMI back first. `receiveFeedback()` drops what it is given when the session has no GMI in memory.
+A turn records the `userFeedback` of its request, which is about an earlier reply, before the GMI answers. The turn's time limit and `options.abortSignal` cover that step, and a failure to record it never ends the turn. A turn that fails in its preparation, before it has the session's GMI, records none. Send feedback here or through `receiveFeedback()`: sent both ways, or again with a request you repeat, it is recorded twice. A request brings the session's GMI back first. `receiveFeedback()` drops what it is given when the session has no GMI in memory.
 
 The runtime warns once per instance for each field below, at startup for settings and on first use for request fields. The warning omits the value.
 

@@ -2481,8 +2481,8 @@ export class GMI implements IGMI {
         throw new GMIError('Turn aborted: it was stopped while it waited for its memory rules.', GMIErrorCode.LLM_PROVIDER_ERROR, { turnId });
       }
 
-      // Analyze sentiment of user input only when sentiment tracking is enabled
-      if (this.activePersona.sentimentTracking?.enabled && soulAnswer?.sentiment !== false) {
+      // Analyze sentiment of user input only when sentiment tracking is enabled, and never for a turn already stopped
+      if (this.activePersona.sentimentTracking?.enabled && soulAnswer?.sentiment !== false && !stop.signal.aborted) {
         const lastMsg = this.conversationHistoryManager.history.length > 0
           ? this.conversationHistoryManager.history[this.conversationHistoryManager.history.length - 1]
           : null;

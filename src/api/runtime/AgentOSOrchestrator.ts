@@ -824,8 +824,8 @@ export class AgentOSOrchestrator {
   }
 
   /**
-   * Records what a request says about an earlier reply, before its GMI answers it. A failure never ends the turn; the
-   * turn's own stop does, while a store is still writing.
+   * Records what a request says about an earlier reply, before its GMI answers it. A failure never ends the turn. The
+   * turn's stop ends the wait for a store that is still writing, and the GMI then ends the turn as it ends any other.
    */
   private async recordFeedback(input: AgentOSInput, personaId: string | undefined, signal?: AbortSignal): Promise<void> {
     const recorded = this.dependencies.gmiManager
@@ -833,7 +833,7 @@ export class AgentOSOrchestrator {
       .catch((error: unknown) => {
         console.warn(`AgentOSOrchestrator: could not record userFeedback (${listedErrorFields(error).code}).`);
       });
-    await (signal ? untilAborted(recorded, signal) : recorded);
+    await (signal ? untilAborted(recorded, signal).catch(() => undefined) : recorded);
   }
 
   /**
@@ -973,7 +973,7 @@ export class AgentOSOrchestrator {
       }
 
       // Preparation registers the stream and checks the tenant and the turn plan.
-      if (onPrepared) await onPrepared(organizationIdForMemory);
+      if (onPrepared && !turnSignal?.aborted) await onPrepared(organizationIdForMemory);
       let completedSteps = 0;
       let stoppedError: GMIOutputChunk | undefined;
       let lastGMIOutput: GMIOutput | undefined;

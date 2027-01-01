@@ -15,6 +15,8 @@ interface Session {
   waiting: Array<(admit: boolean) => void>;
   /** The metered operations that run or wait here. */
   operations: Set<string>;
+  /** The place of the turn that came last. */
+  holder?: Place;
 }
 
 /** The place a turn holds in its session, and the place of the turn whose code started it. */
@@ -22,6 +24,8 @@ interface Place {
   session: Session;
   holding: boolean;
   outer: Place | undefined;
+  /** The sessions that requests from the turn's code stand in line for. */
+  waitsFor: Session[];
 }
 
 /** The place of the turn whose code runs in the current async context. */
@@ -48,7 +52,8 @@ export class SessionTurn {
     let outer = places.getStore();
     // A turn that has ended holds nothing back. Skipping it keeps a tool that schedules its next request from growing a chain.
     while (outer && !outer.holding) outer = outer.outer;
-    this.place = { session, holding: true, outer };
+    this.place = { session, holding: true, outer, waitsFor: [] };
+    session.holder = this.place;
   }
 
   /** Runs code of the turn, so that a request it makes on its own session is known as one. */
@@ -71,6 +76,7 @@ export class SessionTurn {
       }
     } finally {
       this.pulling = false;
+      this.waitForCaller();
       await this.drive(() => reader.return?.());
     }
   }
@@ -112,7 +118,7 @@ export class SessionTurn {
   }
 
   private waitForCaller(): void {
-    if (!this.unread || this.pulling) return;
+    if (!this.unread || this.pulling || !this.place.holding) return;
     clearTimeout(this.gone);
     this.gone = setTimeout(() => this.end(), READ_WAIT_MS);
   }
@@ -146,7 +152,7 @@ export class SessionTurns {
    * @param operationId - The metered operation the request runs under.
    * @returns The turn. Or `'in_flight'`, at once, when the session already runs or holds in line a request of the same
    *   operation. Or `'busy'`: 30 seconds have passed, `signal` has aborted, the runtime shut down, or the request comes
-   *   from the code of a turn of this session, which would wait for itself.
+   *   from the code of a turn that would wait for itself, in this session or through the turns this one waits for.
    */
   async enter(sessionId: string, signal?: AbortSignal, operationId?: string): Promise<SessionTurn | 'busy' | 'in_flight'> {
     const held = this.sessions.get(sessionId);
@@ -154,12 +160,19 @@ export class SessionTurns {
     // A request that names no session has none to wait for.
     if (!sessionId) return new SessionTurn(session, false, undefined, () => undefined);
     if (operationId && session.operations.has(operationId)) return 'in_flight';
-    if (held && (insideTurnOf(held) || signal?.aborted)) return 'busy';
+    if (held && (waitsForCaller(held) || signal?.aborted)) return 'busy';
     if (!held) this.sessions.set(sessionId, session);
     if (operationId) session.operations.add(operationId);
-    if (held && !(await admitted(held, signal))) {
-      if (operationId) session.operations.delete(operationId);
-      return 'busy';
+    if (held) {
+      const callers = callingTurns();
+      for (const place of callers) place.waitsFor.push(held);
+      const admit = await admitted(held, signal, () => {
+        for (const place of callers) place.waitsFor.splice(place.waitsFor.indexOf(held), 1);
+      });
+      if (!admit) {
+        if (operationId) session.operations.delete(operationId);
+        return 'busy';
+      }
     }
     const turn = new SessionTurn(session, held !== undefined, operationId, () => {
       const next = session.waiting.shift();
@@ -183,18 +196,34 @@ export class SessionTurns {
   }
 }
 
-/** Whether the calling code runs inside a turn that holds the session now. */
-function insideTurnOf(session: Session): boolean {
-  for (let place = places.getStore(); place; place = place.outer) {
-    if (place.session === session && place.holding) return true;
-  }
-  return false;
+/** The places of the turns whose code is calling, the innermost first. */
+function callingTurns(): Place[] {
+  const calling: Place[] = [];
+  for (let place = places.getStore(); place; place = place.outer) if (place.holding) calling.push(place);
+  return calling;
 }
 
-/** Waits in line. A request that gives up leaves the line at once. */
-function admitted({ waiting }: Session, signal?: AbortSignal): Promise<boolean> {
+/**
+ * Whether a request of the calling code would wait for the turn it comes from: that turn holds the session, or the
+ * turn that holds it waits, itself or through others, for a session the calling turn holds.
+ */
+function waitsForCaller(session: Session): boolean {
+  const own = new Set(callingTurns().map((place) => place.session));
+  const seen = new Set<Session>();
+  const blocked = (at: Session): boolean => {
+    if (own.has(at)) return true;
+    if (seen.has(at) || !at.holder?.holding) return false;
+    seen.add(at);
+    return at.holder.waitsFor.some(blocked);
+  };
+  return own.size > 0 && blocked(session);
+}
+
+/** Waits in line. A request that gives up leaves the line at once, and `left` hears of either end right then. */
+function admitted({ waiting }: Session, signal: AbortSignal | undefined, left: () => void): Promise<boolean> {
   return new Promise((resolve) => {
     const answer = (admit: boolean): void => {
+      left();
       clearTimeout(timer);
       signal?.removeEventListener('abort', giveUp);
       resolve(admit);
