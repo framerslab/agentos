@@ -105,6 +105,8 @@ export class GMIManagerError extends GMIError {
 export interface GMIManagerConfig {
   personaLoaderConfig: PersonaLoaderConfig;
   defaultGMIInactivityCleanupMinutes?: number;
+  /** Maximum model steps per session turn. `AgentOS` takes `orchestratorConfig.maxToolCallIterations` when it is unset; five with neither. */
+  maxToolLoopIterations?: number;
   defaultWorkingMemoryType?: 'in_memory' | string;
   defaultGMIBaseConfigDefaults?: Partial<Pick<GMIBaseConfig, 'defaultLlmProviderId' | 'defaultLlmModelId' | 'customSettings' | 'defaultReasoningTraceMaxEntries' | 'defaultReasoningTraceMaxMessageLength'>>;
   /** Strict validation enforcement configuration (optional, defaults to permissive). */
@@ -198,8 +200,8 @@ export interface AgencySeatSpec {
  * Manages the lifecycle of Generalized Mind Instances (GMIs).
  */
 export class GMIManager {
-  private config!: Required<Omit<GMIManagerConfig, 'defaultGMIBaseConfigDefaults' | 'personaValidationStrict' | 'cognitiveMemoryFactory' | 'learningLayer' | 'agencySeatPromptEngineConfig'>> &
-    Pick<GMIManagerConfig, 'defaultGMIBaseConfigDefaults' | 'personaValidationStrict' | 'cognitiveMemoryFactory' | 'learningLayer' | 'agencySeatPromptEngineConfig'>;
+  private config!: Required<Omit<GMIManagerConfig, 'defaultGMIBaseConfigDefaults' | 'personaValidationStrict' | 'cognitiveMemoryFactory' | 'learningLayer' | 'agencySeatPromptEngineConfig' | 'maxToolLoopIterations'>> &
+    Pick<GMIManagerConfig, 'defaultGMIBaseConfigDefaults' | 'personaValidationStrict' | 'cognitiveMemoryFactory' | 'learningLayer' | 'agencySeatPromptEngineConfig' | 'maxToolLoopIterations'>;
   private personaLoader: IPersonaLoader;
   private allPersonaDefinitions: Map<string, IPersonaDefinition>;
   private readonly loadedToolIds = new Map<string, readonly string[] | undefined>();
@@ -264,6 +266,7 @@ export class GMIManager {
     this.config = {
       personaLoaderConfig: config.personaLoaderConfig,
       defaultGMIInactivityCleanupMinutes: config.defaultGMIInactivityCleanupMinutes ?? 60,
+      maxToolLoopIterations: config.maxToolLoopIterations,
       defaultWorkingMemoryType: config.defaultWorkingMemoryType ?? 'in_memory',
       defaultGMIBaseConfigDefaults: config.defaultGMIBaseConfigDefaults,
       personaValidationStrict: config.personaValidationStrict,
@@ -779,6 +782,7 @@ export class GMIManager {
       defaultReasoningTraceMaxEntries: this.config.defaultGMIBaseConfigDefaults?.defaultReasoningTraceMaxEntries,
       defaultReasoningTraceMaxMessageLength: this.config.defaultGMIBaseConfigDefaults?.defaultReasoningTraceMaxMessageLength,
       customSettings: persona.customFields,
+      maxToolLoopIterations: this.config.maxToolLoopIterations,
       // A GMI waits as long for the turns its shutdown stops as the manager waits for the GMI.
       shutdownTimeoutMs: this.config.shutdownTimeoutMs,
       ...(await this.assembleLearning(persona, runtimeContext, learningSource, cognitiveMemory)),

@@ -424,7 +424,7 @@ export interface GMITurnInput {
   userContextOverride?: Partial<UserContext>;
   taskContextOverride?: Partial<TaskContext>;
   metadata?: Record<string, any> & {
-    options?: Partial<ModelCompletionOptions & { preferredModelId?: string; preferredProviderId?: string; toolChoice?: any; responseFormat?: any }>; // Added for GMI.ts usage
+    options?: Partial<ModelCompletionOptions & { preferredModelId?: string; preferredProviderId?: string; maxToolCallIterations?: number; toolChoice?: any; responseFormat?: any }>; // Added for GMI.ts usage
     userApiKeys?: Record<string, string>; // Added for GMI.ts usage
     userFeedback?: any; // Added for GMI.ts usage
     explicitPersonaSwitchId?: string; // Added for GMI.ts usage
@@ -705,6 +705,8 @@ export interface GMIOutput {
      */
     isFinal: boolean;
     responseText?: string | null;
+    /** `'tool-calls'` means the step limit ran out while the model was still asking for tools. */
+    finishReason?: import('../../core/llm/providers/finish-reason.js').FinishReason;
     /**
      * On an output with `isFinal: false`, the calls the host runs: the runtime reads every one of them as a call that
      * waits on the host, since a call carries no mode of its own, so a GMI leaves out of such an output the calls it ran

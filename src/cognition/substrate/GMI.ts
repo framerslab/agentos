@@ -63,6 +63,7 @@ import { customModelParamsAsSent } from '../../core/llm/providers/openrouter-onl
 import { cliConversationOverheadTokensOf, cliToolPromptOf, cliUserMessageTextOf, escapeCliText, isCliTextProvider } from '../../core/llm/providers/cliRequestText';
 import type { ZodType } from 'zod';
 import type { CompletionAttempt, CompletionOutcome, CompletionResolution, CompletionRoute } from '../../api/runtime/completionGateway.js';
+import { gmiTurnFinishReason } from '../../api/runtime/gmiFinishReason.js';
 import { checkStructuredReply, resolveStructuredReply, STRUCTURED_REPLY_REFUSED_ISSUE, structuredRepairMessage, StructuredReplyConfigError, type StructuredReplyOutput } from '../../api/runtime/structuredReply.js';
 import type { AgencyLaunchFrame } from '../../api/runtime/agencyLaunch/types';
 import { hostApplicationNote } from '../../api/runtime/applicationNote.js';
@@ -179,6 +180,12 @@ function withoutMessageText(value: unknown, depth = 0, redact = false): unknown 
  * together wait for it, in milliseconds. It bounds the wait, not the analysis.
  */
 const SENTIMENT_SETTLE_BUDGET_MS = 2_000;
+
+/** A request can lower the configured number of model steps for this turn. */
+function turnStepLimit(configured?: number, requested?: number): number {
+  const limit = configured !== undefined && Number.isInteger(configured) && configured >= 1 ? configured : 5;
+  return requested !== undefined && Number.isInteger(requested) && requested >= 1 ? Math.min(limit, requested) : limit;
+}
 
 /** The completion options a persona's defaults and a turn's `metadata.options` may set. */
 const FORWARDED_COMPLETION_OPTION_KEYS = [
@@ -2635,7 +2642,9 @@ export class GMI implements IGMI {
       // break in sync with LoopController's maxIterations concept.
       // -------------------------------------------------------------------
       let safetyBreak = 0;
-      const maxToolLoopIterations = this.config.maxToolLoopIterations ?? 5;
+      const maxToolLoopIterations = turnStepLimit(this.config.maxToolLoopIterations, turnInput.metadata?.options?.maxToolCallIterations);
+      let lastStep: StepFinishedChunkPayload | undefined;
+      let lastStepCalledTools = false;
       const checkTurnReply = turnInput.metadata?.onTurnReply;
       let replyCheck: Awaited<ReturnType<NonNullable<typeof checkTurnReply>>> | undefined;
       let schemaRepairPrompt: string | undefined;
@@ -3679,6 +3688,8 @@ export class GMI implements IGMI {
           ...(stepMemoryContextText ? { memoryContext: stepMemoryContextText } : {}),
           ...(stepHasConfiguredFormat ? { responseFormat: stepResponseFormat } : {}),
         };
+        lastStep = stepPayload;
+        lastStepCalledTools = currentIterationToolCallRequests.length > 0;
         yield this.createOutputChunk(turnInput.interactionId, GMIOutputChunkType.STEP_FINISHED, stepPayload, {
           ...(stepFinishReason ? { finishReason: stepFinishReason } : {}),
           ...(stepUsage ? { usage: stepUsage } : {}),
@@ -4007,6 +4018,7 @@ export class GMI implements IGMI {
       const finalTurnOutput: GMIOutput = {
         isFinal: true,
         responseText: aggregatedResponseText || null,
+        finishReason: gmiTurnFinishReason(lastStep, lastStepCalledTools),
         toolCalls: aggregatedToolCalls.length > 0 ? aggregatedToolCalls : undefined,
         uiCommands: aggregatedUiCommands.length > 0 ? aggregatedUiCommands : undefined, // Assuming GMI can populate these
         usage: aggregatedUsage,

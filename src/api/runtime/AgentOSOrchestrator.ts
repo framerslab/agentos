@@ -846,7 +846,6 @@ export class AgentOSOrchestrator {
     let currentPersonaId = input.selectedPersonaId;
     let gmiInstanceIdForChunks = 'gmi_pending_init';
     let organizationIdForMemory: string | undefined;
-    let didForceTerminate = false;
     let lifecycleDegraded = false;
     let keepStreamContextActive = false;
     // the requests for host calls the GMI streamed: the host stops reading at the first, so they wait for the GMI's output
@@ -926,9 +925,8 @@ export class AgentOSOrchestrator {
 
       // Preparation registers the stream and checks the tenant and the turn plan.
       if (onPrepared) await onPrepared(organizationIdForMemory);
-      let currentToolCallIteration = 0;
-      let continueProcessing = true;
-      let lastGMIOutput: GMIOutput | undefined; // To store the result from handleToolResult or final processTurnStream result
+      let completedSteps = 0;
+      let lastGMIOutput: GMIOutput | undefined;
 
       await this.chunks.emitLifecycleUpdate({
         streamId: agentOSStreamId,
@@ -941,130 +939,61 @@ export class AgentOSOrchestrator {
         },
       });
 
-      while (continueProcessing && currentToolCallIteration < this.config.maxToolCallIterations) {
-        currentToolCallIteration++;
-        if (spendMeter && meteredOperationId) {
-          await spendMeter.heartbeat(meteredOperationId).catch((heartbeatError: unknown) => {
-            console.warn(`AgentOSOrchestrator: the spend meter's heartbeat failed for stream ${agentOSStreamId}.`, heartbeatError);
-          });
-        }
-
-        if (lastGMIOutput?.toolCalls && lastGMIOutput.toolCalls.length > 0) {
-          // This case should be handled by external call to orchestrateToolResult.
-          // If GMI's handleToolResult itself requests more tools *synchronously* in its GMIOutput,
-          // the orchestrator needs to initiate those.
-          // For now, we assume gmi.processTurnStream is the entry point for a 'thought cycle'.
-          // This part of the loop might need to re-evaluate if GMI.handleToolResult directly returns new tool_calls.
-          // Based on GMI.ts, handleToolResult calls processTurnStream internally and returns a final GMIOutput for that step.
-          // So, we'd take the tool_calls from that GMIOutput and then break this loop to let orchestrateToolResult handle them.
-          await this.chunkTransformer.processGMIOutput(
-            agentOSStreamId,
-            streamContext,
-            lastGMIOutput,
-            true /*isContinuation*/
-          );
-          if (lastGMIOutput.toolCalls && lastGMIOutput.toolCalls.length > 0) {
-            // Yield tool call requests and expect external call to orchestrateToolResult
-            continueProcessing = false; // Exit this loop, further action via orchestrateToolResult
-            break;
-          }
-          continueProcessing = !lastGMIOutput.isFinal; // isFinal comes from GMIOutput
-          if (!continueProcessing) break;
-          // If not final and no tool calls, what's the next GMI input? This implies GMI yielded intermediate text.
-          // The GMI itself should manage its internal state for continuation.
-          // Here we assume processTurnStream will pick up from where it left.
-          // For simplicity in this refactor, we'll assume after handleToolResult, if not final & no tools, it's an error or unexpected state.
-          // A robust solution might require GMI to provide a continuation token or explicit next step.
-          console.warn(
-            `AgentOSOrchestrator: GMI output after tool result was not final and had no tool calls. Ending turn for stream ${agentOSStreamId}.`
-          );
-          continueProcessing = false;
-          break;
-        }
-
-        if (!gmi) {
-          throw new Error('AgentOSOrchestrator: GMI not initialized (unexpected).');
-        }
-        const gmiForTurn = gmi;
-        // The GMI records the turn in its own history, which a continuation of another conversation on the session
-        // must not read.
-        this.toolResultHandler.noteTurnOnGmi(gmiForTurn, streamContext.conversationId);
-
-        await withAgentOSSpan('agentos.gmi.process_turn_stream', async (span) => {
-          span?.setAttribute('agentos.stream_id', agentOSStreamId);
-          span?.setAttribute('agentos.gmi_id', gmiInstanceIdForChunks);
-          span?.setAttribute('agentos.tool_call_iteration', currentToolCallIteration);
-
-          const gmiStreamIterator = gmiForTurn.processTurnStream(gmiInput); // For initial turn or if GMI internally continues
-
-          // Consume the async generator manually so we can capture its return value (GMIOutput).
-          // `for await...of` does not expose the generator return value, which caused placeholder
-          // FINAL_RESPONSE payloads (e.g. "Turn processing sequence complete.").
-          while (true) {
-            const { value, done } = await gmiStreamIterator.next();
-            if (done) {
-              lastGMIOutput = value;
-              continueProcessing = false;
-              break;
-            }
-
-            const gmiChunk = value;
-            if (gmiChunk.type === GMIOutputChunkType.TEXT_DELTA && typeof gmiChunk.content === 'string' && gmiChunk.content.length > 0) {
-              outputReached = true;
-            }
-            // A request for calls the host runs waits for the GMI's output, which names the calls the turn stops for:
-            // the host stops reading at the first such request and runs only its calls. A request for calls the GMI
-            // runs itself is informational, and the host reads on past it.
-            if (streamsActionableToolCalls(gmiChunk)) {
-              streamedHostToolCallRequests.push(gmiChunk);
-            } else {
-              await this.chunkTransformer.transformAndPushGMIChunk(agentOSStreamId, streamContext, gmiChunk);
-              if (
-                premiseCoordinator &&
-                !premiseCoordinator.holdUntilFinal &&
-                gmiChunk.type === GMIOutputChunkType.TEXT_DELTA &&
-                typeof gmiChunk.content === 'string' &&
-                gmiChunk.content.length > 0
-              ) {
-                premiseCoordinator.markAlreadyStreamed();
-              }
-            }
-
-            // NOTE: Tool calls may be executed internally by the GMI/tool orchestrator. Do not stop
-            // streaming on TOOL_CALL_REQUEST; treat it as informational for observers/UI.
-            if (gmiChunk.isFinal || gmiChunk.type === GMIOutputChunkType.FINAL_RESPONSE_MARKER) {
-              // Still keep consuming to capture the generator's return value.
-              continueProcessing = false;
-            }
-          }
+      if (spendMeter && meteredOperationId) {
+        await spendMeter.heartbeat(meteredOperationId).catch((heartbeatError: unknown) => {
+          console.warn(`AgentOSOrchestrator: the spend meter's heartbeat failed for stream ${agentOSStreamId}.`, heartbeatError);
         });
-
-        if (!continueProcessing) break; // Exit the while loop
-      } // End while
-
-      if (currentToolCallIteration >= this.config.maxToolCallIterations && continueProcessing) {
-        console.warn(
-          `AgentOSOrchestrator: Max tool call iterations reached for stream ${agentOSStreamId}. Forcing termination.`
-        );
-        didForceTerminate = true;
-        await this.chunks.pushError(
-          agentOSStreamId,
-          currentPersonaId,
-          gmiInstanceIdForChunks,
-          GMIErrorCode.RATE_LIMIT_EXCEEDED, // Or a more specific code
-          'Agent reached maximum tool call iterations.',
-          { maxIterations: this.config.maxToolCallIterations }
-        );
       }
 
-      // Final processing at the end of the turn or if no more continuation.
-      // This should use the true GMIOutput returned by GMI (either initial or after tool handling)
-      // For now, this relies on the fact that the last interaction with GMI (processTurnStream or handleToolResult)
-      // updated the conversation context, and we generate a final response summary.
+      if (!gmi) {
+        throw new Error('AgentOSOrchestrator: GMI not initialized (unexpected).');
+      }
+      const gmiForTurn = gmi;
+      // The GMI records the turn in its own history, which a continuation of another conversation on the session
+      // must not read.
+      this.toolResultHandler.noteTurnOnGmi(gmiForTurn, streamContext.conversationId);
 
-      // Send a final response chunk if not already implicitly sent by an error or final GMI chunk transform.
-      // This part needs careful consideration of what `lastGMIOutput` represents here.
-      // It should represent the *actual* TReturn from the GMI's processing.
+      await withAgentOSSpan('agentos.gmi.process_turn_stream', async (span) => {
+        span?.setAttribute('agentos.stream_id', agentOSStreamId);
+        span?.setAttribute('agentos.gmi_id', gmiInstanceIdForChunks);
+
+        const gmiStreamIterator = gmiForTurn.processTurnStream(gmiInput); // For initial turn or if GMI internally continues
+
+        // Consume the async generator manually so we can capture its return value (GMIOutput).
+        // `for await...of` does not expose the generator return value, which caused placeholder
+        // FINAL_RESPONSE payloads (e.g. "Turn processing sequence complete.").
+        while (true) {
+          const { value, done } = await gmiStreamIterator.next();
+          if (done) {
+            lastGMIOutput = value;
+            break;
+          }
+
+          const gmiChunk = value;
+          if (gmiChunk.type === GMIOutputChunkType.STEP_FINISHED) completedSteps++;
+          if (gmiChunk.type === GMIOutputChunkType.TEXT_DELTA && typeof gmiChunk.content === 'string' && gmiChunk.content.length > 0) {
+            outputReached = true;
+          }
+          // A request for calls the host runs waits for the GMI's output, which names the calls the turn stops for:
+          // the host stops reading at the first such request and runs only its calls. A request for calls the GMI
+          // runs itself is informational, and the host reads on past it.
+          if (streamsActionableToolCalls(gmiChunk)) {
+            streamedHostToolCallRequests.push(gmiChunk);
+          } else {
+            await this.chunkTransformer.transformAndPushGMIChunk(agentOSStreamId, streamContext, gmiChunk);
+            if (
+              premiseCoordinator &&
+              !premiseCoordinator.holdUntilFinal &&
+              gmiChunk.type === GMIOutputChunkType.TEXT_DELTA &&
+              typeof gmiChunk.content === 'string' &&
+              gmiChunk.content.length > 0
+            ) {
+              premiseCoordinator.markAlreadyStreamed();
+            }
+          }
+        }
+      });
+
       const finalGMIStateForResponse: GMIOutput = lastGMIOutput || {
         isFinal: true,
         responseText: gmi ? 'Processing complete.' : 'Processing ended.',
@@ -1138,12 +1067,12 @@ export class AgentOSOrchestrator {
               : undefined,
         };
       }
-      if (didForceTerminate || Boolean(finalGMIStateForResponse.error)) {
+      if (finalGMIStateForResponse.error) {
         turnMetricsStatus = 'error';
       }
       const taskOutcome = evaluateTaskOutcome({
         finalOutput: finalGMIStateForResponse,
-        didForceTerminate,
+        didForceTerminate: finalGMIStateForResponse.finishReason === 'tool-calls' && !finalGMIStateForResponse.responseText?.trim(),
         degraded: lifecycleDegraded,
         customFlags: input.options?.customFlags,
       });
@@ -1176,7 +1105,7 @@ export class AgentOSOrchestrator {
           phase: 'errored',
           status: 'error',
           details: {
-            didForceTerminate,
+            didForceTerminate: false,
             hasFinalError: Boolean(finalGMIStateForResponse.error),
             taskOutcomeStatus: taskOutcome.status,
             taskOutcomeScore: taskOutcome.score,
@@ -1202,7 +1131,7 @@ export class AgentOSOrchestrator {
           phase: 'completed',
           status: 'ok',
           details: {
-            toolIterations: currentToolCallIteration,
+            toolIterations: completedSteps,
             taskOutcomeStatus: taskOutcome.status,
             taskOutcomeScore: taskOutcome.score,
           },

@@ -1550,6 +1550,7 @@ export class AgentOS implements IAgentOS {
       this.gmiManager = new GMIManager(
         {
           ...this.config.gmiManagerConfig,
+          maxToolLoopIterations: this.config.gmiManagerConfig.maxToolLoopIterations ?? this.config.orchestratorConfig.maxToolCallIterations,
           personaLoaderConfig: personaSource.personaLoaderConfig,
           ...(this.learningLayer ? { learningLayer: this.learningLayer } : {}),
           // The seats of launched teams get a prompt engine of their own, which makes no model call.

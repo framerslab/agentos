@@ -152,6 +152,7 @@ export const APPLICATION_NOTE_INPUT_FIELD = 'applicationNote' as const;
  */
 export interface ProcessingOptions {
   streamUICommands?: boolean;
+  /** A positive whole number can lower the host's step limit for this turn. */
   maxToolCallIterations?: number;
   /** The model for this turn's model calls, over the persona's `defaultModelId` and the config's default model. */
   preferredModelId?: string;

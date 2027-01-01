@@ -125,6 +125,8 @@ export interface AgentOSUICommandChunk extends AgentOSResponseChunk {
 export interface AgentOSFinalResponseChunk extends AgentOSResponseChunk {
   type: AgentOSResponseChunkType.FINAL_RESPONSE;
   finalResponseText: string | null;
+  /** `'tool-calls'` means the step limit ran out while the model was still asking for tools. */
+  finishReason?: import('../../core/llm/providers/finish-reason.js').FinishReason;
   /**
    * Plain-text rendering of `finalResponseText` intended for voice/TTS and logs.
    * When omitted, clients can derive it by stripping Markdown.
