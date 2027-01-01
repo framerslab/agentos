@@ -170,7 +170,7 @@ await copilot.close();
 
 ## Use Cases
 
-- **Customer support, billing & operations copilots:** [`PremiseContradictionGuardrail`](https://docs.agentos.sh/features/premise-contradiction-guardrail) runs by default on cognitive-memory `gmi()` and `souledAgent()` sessions (and [`createPremiseGuard()`](./docs/safety/PREMISE_CONTRADICTION_GUARDRAIL.md) wraps external memory stacks), checking prior-claim cues against stored history before replies are sent or saved (`< 0.1 ms` and `$0` on ordinary turns).
+- **Customer support, billing & operations copilots:** [`PremiseContradictionGuardrail`](https://docs.agentos.sh/features/premise-contradiction-guardrail) runs by default on cognitive-memory `gmi()` and `souledAgent()` sessions (and [`createPremiseGuard()`](./docs/safety/PREMISE_CONTRADICTION_GUARDRAIL.md) wraps external memory stacks), checking claims about earlier chats against stored history before replies are sent or saved (`< 0.1 ms` and `$0` on ordinary turns).
 - **Persistent companions, tutors & NPCs:** `gmi()` and `souledAgent()` pair `SOUL.md` character files and HEXACO personality traits with hybrid BM25 + dense vector recall (`30–31/32` zero-overlap reworded callbacks recalled vs. `14/32` for SQLite Keyword FTS5).
 - **Multi-agent teams, voice & channels:** [`agency()`](https://docs.agentos.sh/features/agency-api) coordinates `7` strategies (`graph`, `sequential`, `parallel`, `debate`, `review-loop`, `hierarchical`, `panel`) across `15` LLM providers under `SpendBudget` caps, while [`AgentOS.create()`](https://docs.agentos.sh/architecture/system-architecture) shares memory and guardrails across streaming STT/TTS, telephony, and `37` channel adapters.
 
@@ -208,7 +208,7 @@ Mastra led by one answer on `gpt-4o-mini` (`28/30 = 93.3%` on AgentOS's 30-case 
 | **LongMemEval-S (`N = 500`)** | **87.8%** (`gpt-6.3-astra` + Cohere) · **86.4%** (`gpt-6.2-sol` + Cohere) · **85.6%** (`gpt-6.2-sol` + `$0` local ONNX, `3.51 s` `p50`) · **74.2%** live `gmi()` | Self-reported: ContextStream 96.8%, Mastra OM 94.87% (`gpt-5-mini`) / 84.23% (`gpt-4o`), Hindsight 94.6%, Mem0 94.4%, Supermemory 94.0%, `rohitg00/agentmemory` 92.6%, Honcho 90.4%, EmergenceMem 86.0%, Zep 71.2% |
 | **LongMemEval-M (`N = 500`)** | **70.2%** (`351/500`, 500 sessions / ~1.5M tokens) | Wu et al. paper `gpt-4o` 65.7%–72.0%; closed AgentBrain 71.7% |
 | **GMI vs. `agent()` (4 arms, `0.27.7`)** | **69.4% / 84.7%** `gmi('full')` (`1.42 s` `p50`, **`$0.00087`/chat**, **`25–16` pairwise win** vs. Dense RAG, `19` ties) | Dense RAG `68.1% / 83.3%` at `3.9x` higher spend (`$0.00338`/chat; `0/32` pushback at 16-turn depth); Stateless `22.2% / 41.7%` |
-| **64-case callback selectivity** | **30/32** (`93.8%`) accurate reminders unchallenged · **0/32** rollover | Two-stage 8-family cue check (`$0` & `< 0.1 ms` on normal turns) |
+| **64-case callback selectivity** | **30/32** (`93.8%`) accurate reminders unchallenged · **0/32** consensus rollover | Two-stage guard: 9/64 rewrites vs. 30/64 single-stage (`$0` & `< 0.1 ms` on ordinary turns) |
 
 <details>
 <summary>Detailed benchmark charts, confidence intervals, and JSON receipt links</summary>

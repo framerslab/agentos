@@ -479,6 +479,10 @@ const result = await rag.retrieveContext('How do GMIs work?', { topK: 5 });
 console.log(result.augmentedContext);
 ```
 
+`retrieveContext()` takes `topK` from the request, then the resolved policy, then the category's
+`defaultRetrievalOptions`, then `globalDefaultRetrievalOptions`. It falls back to 5. When sources
+have different limits, the largest limit sets the maximum number of results after merging.
+
 ## Vector Store Providers
 
 `VectorStoreManager` builds a store for each provider `type` in its config:
@@ -532,6 +536,32 @@ const vsmConfig: VectorStoreManagerConfig = {
 [`GraphRAGEngine`](https://github.com/framerslab/agentos/blob/master/src/cognition/memory/retrieval/graph/graphrag/GraphRAGEngine.ts) is a TypeScript implementation built on `graphology` and Louvain community detection (`graphology` and `graphology-communities-louvain` are optional peer dependencies). GMIs do not use it; a host that wants entity and relationship structure constructs it.
 
 A persistent graph logs one warning per engine when it uses the generic `graphrag_` prefix or the empty prefix. Set `tablePrefix` to give the graph its own tables in a shared database.
+
+Give each table prefix to one process. Each save replaces the whole graph, so if two processes
+share a prefix, the last save wins. A save or `clear()` inside a tracked transaction uses a
+savepoint without waiting for standalone saves. If you roll back after ingesting documents,
+the database undoes the write, but the engine keeps the documents in memory. The next save
+or `shutdown()` writes the whole graph again, and sending the same text again triggers that
+save. A standalone save that waited for the transaction writes the graph as it is when its
+turn comes.
+
+- With a `better-sqlite3` or PostgreSQL adapter that offers transactions (a `transaction()` method,
+  and `transactions` among its capabilities when it lists any), the engine opens one for a standalone
+  save or `clear()`. On `better-sqlite3`, other statements on the connection wait for it to finish.
+- On sql.js, a standalone save runs without a transaction. During a save inside a caller's
+  transaction, other writes through the brain wait. A write sent straight to the shared adapter
+  while the savepoint is open joins the save and can roll back with it.
+- Other adapters also run standalone saves without a transaction.
+
+Without a transaction, a save can leave a partial graph. The engine empties the document list
+first and writes it last. If all contribution rows were written, the engine recognizes
+unlisted documents from those rows. You can remove them or send the same text again to
+replace their contributions.
+
+If the save stopped partway through the contribution rows, sending a document again can
+count its relationships twice. The engine warns once per load if an entity or relationship
+names a document with no contribution rows. To repair a partial graph, call `clear()` and
+send all documents again.
 
 - If you use non-OpenAI embedding models (e.g., Ollama), set `GraphRAGConfig.embeddingDimension`, or provide an `embeddingManager` so the engine can probe the embedding dimension at runtime.
 - `GraphRAGEngine` can run without embeddings and/or without an LLM:
@@ -606,11 +636,11 @@ With `AGENTOS_RAG_VECTOR_PROVIDER=hnswlib`, the service builds an hnswlib store 
 - `similarity`: Dense similarity search (bi-encoder) via `IVectorStore.query()`.
 - `hybrid`: Dense + lexical fusion via `IVectorStore.hybridSearch()` when the store implements it.
   - `SqlVectorStore.hybridSearch()` performs BM25-style lexical scoring and fuses dense + lexical rankings (default: RRF).
-- `mmr`: Maximal Marginal Relevance. The augmentor fetches five times `topK` candidates with their embeddings and selects a diverse top-K set using `strategyParams.mmrLambda` (0 to 1, default 0.7).
+- `mmr`: Maximal Marginal Relevance. The augmentor fetches five times `topK` candidates with their embeddings and selects a diverse top-K set using `strategyParams.mmrLambda` (0 to 1, default 0.7). When several sources are merged, the request's `mmrLambda` applies, else that of the first source queried: the order of `targetDataSourceIds`, then of `targetMemoryCategories`. Name it in the request when sources disagree.
 
 Notes:
 - If a store does not implement `hybridSearch()`, AgentOS falls back to dense `query()`.
-- For `mmr`, embeddings are used internally even if `includeEmbeddings=false`; embeddings are stripped from the output unless explicitly requested.
+- For `mmr`, the augmentor uses embeddings internally. It returns them only when `includeEmbeddings` is true for that source, taking the request setting first, then the category default, then the global default.
 
 ## Reranking and the Reranker Chain {#reranker-chain}
 

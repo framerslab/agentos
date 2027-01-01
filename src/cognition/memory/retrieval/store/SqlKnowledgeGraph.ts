@@ -88,7 +88,7 @@ interface EdgeRow {
   weight: number;
   bidirectional: number;
   metadata: string;
-  created_at: number;
+  created_at: number | string;
 }
 
 // ---------------------------------------------------------------------------
@@ -583,9 +583,7 @@ export class SqlKnowledgeGraph implements IKnowledgeGraph {
       [this.brain.brainId, id],
     );
 
-    const createdAt = existing
-      ? new Date(existing.created_at).toISOString()
-      : now;
+    const createdAt = existing ? this._createdAtIso(existing.created_at) : now;
 
     // Pack extended edge fields into the metadata JSON column.
     const extended: ExtendedEdgeFields = {
