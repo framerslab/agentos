@@ -93,6 +93,7 @@ export interface AgentOSAdaptiveExecutionConfig {
   minSamples?: number;
   minWeightedSuccessRate?: number;
   forceAllToolsWhenDegraded?: boolean;
+  /** Allow a degraded turn to relax fail_closed unless the request explicitly requires it. Defaults to false. */
   forceFailOpenWhenDegraded?: boolean;
 }
 

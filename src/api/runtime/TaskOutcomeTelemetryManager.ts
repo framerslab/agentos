@@ -121,7 +121,7 @@ export function resolveAdaptiveExecutionConfig(
       Math.min(1, Number(config?.minWeightedSuccessRate ?? 0.7)),
     ),
     forceAllToolsWhenDegraded: config?.forceAllToolsWhenDegraded !== false,
-    forceFailOpenWhenDegraded: config?.forceFailOpenWhenDegraded !== false,
+    forceFailOpenWhenDegraded: config?.forceFailOpenWhenDegraded === true,
   };
 }
 
@@ -146,7 +146,7 @@ function normalizeTaskOutcomeOverride(
   customFlags: Record<string, any> | undefined,
 ): TaskOutcomeAssessment | null {
   if (!customFlags) return null;
-  const raw = customFlags.taskOutcome ?? customFlags.task_outcome;
+  const raw = customFlags.taskOutcome ?? customFlags.task_outcome ?? customFlags.taskSuccess;
   if (raw == null) return null;
 
   if (typeof raw === 'boolean') {
@@ -216,7 +216,7 @@ export function evaluateTaskOutcome(args: {
   const text = typeof args.finalOutput.responseText === 'string'
     ? args.finalOutput.responseText.trim()
     : '';
-  if (text.length >= 48) {
+  if (text.length > 0) {
     return {
       status: 'success',
       score: args.degraded ? 0.85 : 0.95,
@@ -224,11 +224,11 @@ export function evaluateTaskOutcome(args: {
       source: 'heuristic',
     };
   }
-  if (text.length > 0 || (args.finalOutput.toolCalls?.length ?? 0) > 0) {
+  if ((args.finalOutput.toolCalls?.length ?? 0) > 0) {
     return {
       status: 'partial',
       score: args.degraded ? 0.5 : 0.6,
-      reason: 'Turn completed but produced a limited final response.',
+      reason: 'Turn completed with tool calls and no reply text.',
       source: 'heuristic',
     };
   }
