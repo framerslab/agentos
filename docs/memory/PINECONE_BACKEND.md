@@ -83,6 +83,12 @@ const results = await store.query('my-namespace', embedding, {
 | `$in` | In set | `{ type: { $in: ['a', 'b'] } }` |
 | `$nin` | Not in set | `{ type: { $nin: ['x'] } }` |
 | `$exists` | Field exists | `{ tags: { $exists: true } }` |
+| `$contains` | A list holds the value or a string equals it | `{ tags: { $contains: 'invoice' } }` |
+| `$all` | Each listed value must match | `{ tags: { $all: ['invoice', 'filed'] } }` |
+
+[Pinecone treats equality on a list as membership](https://docs.pinecone.io/guides/search/filter-by-metadata). The store sends `$contains` as one `$eq` and `$all` as one `$eq` per value under `$and`. Pinecone takes up to 10,000 strings or numbers in `$in` and `$nin`.
+
+The store throws before it sends a request for `$textSearch`, a list used as an equality value or another condition it cannot send. A rejected condition stops the whole search or deletion. An empty filter and an empty `$all` ask for nothing: a search runs without them, and a delete that names nothing else removes nothing.
 
 Metadata values must be string, number, boolean, or string arrays. Complex objects are JSON-stringified before storage.
 

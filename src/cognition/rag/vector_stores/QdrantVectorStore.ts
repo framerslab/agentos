@@ -32,13 +32,13 @@ import type {
   DeleteResult,
   CreateCollectionOptions,
   MetadataFilter,
-  MetadataFieldCondition,
   MetadataScalarValue,
   MetadataValue,
   MetadataScanOptions,
   MetadataScanResult,
 } from '../IVectorStore.js';
-import { matchesMetadataFilter } from '../../../core/vector-store/metadataFilter.js';
+import { isLexicalGroupInstant } from '../../../core/vector-store/lexicalGroupForms.js';
+import { checkMetadataFilter, matchesMetadataFilter } from '../../../core/vector-store/metadataFilter.js';
 import { GMIError, GMIErrorCode } from '../../../core/utils/errors.js';
 import { uuidv4 } from '../../../core/utils/uuid.js';
 
@@ -169,62 +169,58 @@ type QdrantFilter = {
   min_should?: number;
 };
 
-const buildQdrantFilter = (filter: MetadataFilter | undefined): QdrantFilter | undefined => {
+// Null means no point can match. Undefined means there is no filter.
+const buildQdrantFilter = (filter: MetadataFilter | undefined): QdrantFilter | null | undefined => {
   if (!filter) return undefined;
+  checkMetadataFilter(filter, 'QdrantVectorStore');
+  if (Object.values(filter).some((c) => c && typeof c === 'object' && c.$in?.length === 0)) return null;
 
-  const must: any[] = [];
-  const must_not: any[] = [];
+  const must: unknown[] = [];
+  const must_not: unknown[] = [];
 
-  const addEq = (key: string, value: MetadataScalarValue) => {
-    must.push({ key, match: { value } });
-  };
-
-  const addNe = (key: string, value: MetadataScalarValue) => {
-    must_not.push({ key, match: { value } });
-  };
-
-  const addAny = (key: string, values: MetadataScalarValue[]) => {
-    if (values.length === 0) return;
-    must.push({ key, match: { any: values } });
-  };
-
-  const addNotAny = (key: string, values: MetadataScalarValue[]) => {
-    if (values.length === 0) return;
-    must_not.push({ key, match: { any: values } });
-  };
-
-  const addRange = (key: string, range: { gt?: number; gte?: number; lt?: number; lte?: number }) => {
-    const normalized: any = {};
-    if (typeof range.gt === 'number') normalized.gt = range.gt;
-    if (typeof range.gte === 'number') normalized.gte = range.gte;
-    if (typeof range.lt === 'number') normalized.lt = range.lt;
-    if (typeof range.lte === 'number') normalized.lte = range.lte;
-    if (Object.keys(normalized).length === 0) return;
-    must.push({ key, range: normalized });
-  };
-
-  for (const [key, rawCondition] of Object.entries(filter)) {
-    // Implicit equality
-    if (isScalar(rawCondition)) {
-      addEq(key, rawCondition);
+  for (const [key, condition] of Object.entries(filter)) {
+    const unsupported = (op: string) =>
+      new Error(`QdrantVectorStore: '${op}' on the metadata key '${key}' cannot be sent to Qdrant`);
+    const scalar = (op: string, value: unknown) => {
+      if (!isScalar(value) || (typeof value === 'number' && !Number.isFinite(value))) throw unsupported(op);
+      return value;
+    };
+    if (typeof condition !== 'object' || condition === null) {
+      must.push({ key, match: { value: scalar('$eq', condition) } });
       continue;
     }
 
-    const condition = rawCondition as MetadataFieldCondition;
-    if (isScalar(condition.$eq)) addEq(key, condition.$eq);
-    if (isScalar(condition.$ne)) addNe(key, condition.$ne);
-    if (Array.isArray(condition.$in)) addAny(key, condition.$in.filter(isScalar));
-    if (Array.isArray(condition.$nin)) addNotAny(key, condition.$nin.filter(isScalar));
+    if (condition.$textSearch !== undefined) throw unsupported('$textSearch');
+    if (condition.$eq !== undefined) must.push({ key, match: { value: scalar('$eq', condition.$eq) } });
+    if (condition.$ne !== undefined) must_not.push({ key, match: { value: scalar('$ne', condition.$ne) } });
+    if (condition.$in) must.push({ key, match: { any: condition.$in.map((v) => scalar('$in', v)) } });
+    // An empty $nin or $all asks for nothing.
+    if (condition.$nin?.length) must_not.push({ key, match: { any: condition.$nin.map((v) => scalar('$nin', v)) } });
 
-    addRange(key, {
-      gt: typeof condition.$gt === 'number' ? condition.$gt : undefined,
-      gte: typeof condition.$gte === 'number' ? condition.$gte : undefined,
-      lt: typeof condition.$lt === 'number' ? condition.$lt : undefined,
-      lte: typeof condition.$lte === 'number' ? condition.$lte : undefined,
-    });
+    const range: Record<string, string | number> = {};
+    for (const op of ['$gt', '$gte', '$lt', '$lte'] as const) {
+      const bound = condition[op];
+      if (bound === undefined) continue;
+      if (typeof bound === 'string') {
+        // The calendar check takes up to six fractional digits. Send the original precision.
+        const instant = bound.length === 10
+          ? `${bound}T00:00:00Z`
+          : bound.toUpperCase().replace(' ', 'T').replace(/(\.\d{6})\d+/, '$1');
+        if (!isLexicalGroupInstant(instant)) throw unsupported(op);
+      } else if (!Number.isFinite(bound)) {
+        throw unsupported(op);
+      }
+      range[op.slice(1)] = bound;
+    }
+    if (Object.keys(range).length) must.push({ key, range });
 
-    // Best-effort: `$contains` works for array payloads in Qdrant (any element equals).
-    if (isScalar(condition.$contains)) addEq(key, condition.$contains);
+    if (condition.$contains !== undefined) must.push({ key, match: { value: scalar('$contains', condition.$contains) } });
+    for (const value of condition.$all ?? []) must.push({ key, match: { value: scalar('$all', value) } });
+    if (condition.$exists !== undefined) {
+      if (typeof condition.$exists !== 'boolean') throw unsupported('$exists');
+      // The server counts [] as empty along with null and missing fields. The local scan counts [] as present.
+      (condition.$exists ? must_not : must).push({ is_empty: { key } });
+    }
   }
 
   if (must.length === 0 && must_not.length === 0) return undefined;
@@ -628,6 +624,7 @@ export class QdrantVectorStore implements IVectorStore {
     const topK = options?.topK ?? 10;
 
     const qFilter = buildQdrantFilter(options?.filter);
+    if (qFilter === null) return { documents: [] };
     const withPayload = Boolean(options?.includeMetadata !== false) || Boolean(options?.includeTextContent);
 
     const body: any = {
@@ -663,6 +660,7 @@ export class QdrantVectorStore implements IVectorStore {
     const encoded = encodeURIComponent(collectionName);
     const limit = Math.max(1, options?.limit ?? 100);
     const qFilter = buildQdrantFilter(options?.filter);
+    if (qFilter === null) return { documents: [] };
     const withPayload = options?.includeMetadata !== false || Boolean(options?.includeTextContent) || Boolean(options?.filter);
     const withVector = Boolean(options?.includeEmbedding);
 
@@ -760,6 +758,7 @@ export class QdrantVectorStore implements IVectorStore {
     const denseTopK = Math.max(topK * 6, 50);
 
     const qFilter = buildQdrantFilter(options?.filter);
+    if (qFilter === null) return { documents: [] };
     const withPayload = Boolean(options?.includeMetadata !== false) || Boolean(options?.includeTextContent);
 
     const encoded = encodeURIComponent(collectionName);
@@ -903,6 +902,8 @@ export class QdrantVectorStore implements IVectorStore {
   ): Promise<DeleteResult> {
     this.ensureInitialized();
     const encoded = encodeURIComponent(collectionName);
+    const qFilter = buildQdrantFilter(options?.filter);
+    if (qFilter === null) return { deletedCount: 0, failedCount: 0 };
 
     if (options?.deleteAll) {
       // Deleting everything efficiently depends on the deployment.
@@ -915,7 +916,6 @@ export class QdrantVectorStore implements IVectorStore {
       );
     }
 
-    const qFilter = buildQdrantFilter(options?.filter);
     if ((!ids || ids.length === 0) && !qFilter) {
       return { deletedCount: 0, failedCount: 0 };
     }

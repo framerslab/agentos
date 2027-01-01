@@ -3,10 +3,12 @@
  * @description Tests for the Qdrant-backed vector store implementation.
  */
 
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
 
 import { QdrantVectorStore } from '../vector_stores/QdrantVectorStore';
-import type { VectorDocument } from '../IVectorStore';
+import type { MetadataFilter, VectorDocument } from '../IVectorStore';
 
 type FetchCall = { url: string; init?: RequestInit };
 
@@ -292,5 +294,101 @@ describe('QdrantVectorStore', () => {
     expect(stats.status).toBe('ok');
     expect(stats.time).toBe(0.001);
     expect(stats.result).toEqual(serverEnvelope.result);
+  });
+});
+
+describe('Qdrant metadata filters over HTTP', () => {
+  const store = new QdrantVectorStore();
+  const bodies: Array<{ filter?: unknown; prefetch?: { filter?: unknown }[] }> = [];
+  const server = createServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    bodies.push(JSON.parse(body));
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify({ result: { points: [] } }));
+  });
+
+  beforeAll(async () => {
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const config = { id: 'local', type: 'qdrant', url };
+    await store.initialize(config);
+  });
+  beforeEach(() => { bodies.length = 0; });
+  afterAll(async () => {
+    await store.shutdown();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+
+  it('sends every tag, both existence checks and date bounds on every path', async () => {
+    const filter = {
+      sourceId: 's', tags: { $all: ['old', 'invoice'] },
+      archived: { $exists: false }, owner: { $exists: true },
+      date: { $gte: '2026-02-01', $lt: '2026-03-01T12:00:00.123456789+02:00' },
+    };
+    const sent = {
+      must: [
+        { key: 'sourceId', match: { value: 's' } },
+        { key: 'tags', match: { value: 'old' } },
+        { key: 'tags', match: { value: 'invoice' } },
+        { is_empty: { key: 'archived' } },
+        { key: 'date', range: { gte: filter.date.$gte, lt: filter.date.$lt } },
+      ],
+      must_not: [{ is_empty: { key: 'owner' } }],
+    };
+    await store.query('docs', [1, 0], { filter });
+    await store.hybridSearch('docs', [1, 0], 'invoice', { filter });
+    await store.scanByMetadata('docs', { filter });
+    await store.delete('docs', undefined, { filter });
+    expect(bodies.map((body) => body.filter)).toEqual([sent, sent, sent, sent]);
+    expect(bodies[1].prefetch?.map((leg) => leg.filter)).toEqual([sent, sent]);
+  });
+
+  it('returns no matches and sends no request for an empty inclusion list', async () => {
+    const filter = { sourceId: 's', tags: { $in: [] } };
+    expect((await store.query('docs', [1, 0], { filter })).documents).toEqual([]);
+    expect((await store.hybridSearch('docs', [1, 0], 'invoice', { filter })).documents).toEqual([]);
+    expect((await store.scanByMetadata('docs', { filter })).documents).toEqual([]);
+    expect((await store.delete('docs', undefined, { filter })).deletedCount).toBe(0);
+    expect(bodies).toEqual([]);
+  });
+
+  it('adds nothing for an empty exclusion list or an empty list of required values', async () => {
+    const filter = { sourceId: 's', tags: { $nin: [], $all: [] } };
+    await store.query('docs', [1, 0], { filter });
+    await store.delete('docs', undefined, { filter });
+    const sent = { must: [{ key: 'sourceId', match: { value: 's' } }] };
+    expect(bodies.map((body) => body.filter)).toEqual([sent, sent]);
+
+    bodies.length = 0;
+    expect((await store.delete('docs', undefined, { filter: { tags: { $nin: [] } } })).deletedCount).toBe(0);
+    expect(bodies).toEqual([]);
+  });
+
+  it('rejects an unknown operator alongside a valid condition before any request', async () => {
+    const filter = { sourceId: 's', tags: { $bad: 'old' } } as unknown as MetadataFilter;
+    const error = "QdrantVectorStore: '$bad' on the metadata key 'tags' is not a filter operator.";
+    await expect(store.query('docs', [1, 0], { filter })).rejects.toThrow(error);
+    await expect(store.delete('docs', undefined, { filter })).rejects.toThrow(error);
+    expect(bodies).toEqual([]);
+  });
+
+  it.each([
+    { op: '$textSearch', value: 'old' },
+    { op: '$gte', value: 'January' },
+    { op: '$lt', value: '2026-02-30' },
+    { op: '$eq', value: ['old'] },
+    { op: '$ne', value: null },
+    { op: '$in', value: ['old', {}] },
+    { op: '$nin', value: [null] },
+    { op: '$contains', value: {} },
+    { op: '$all', value: ['old', {}] },
+    { op: '$exists', value: 'yes' },
+  ])('refuses an unsupported $op before sending a query or delete', async ({ op, value }) => {
+    const filter = { sourceId: 's', tags: { [op]: value } } as unknown as MetadataFilter;
+    const error = `QdrantVectorStore: '${op}' on the metadata key 'tags' cannot be sent to Qdrant`;
+    await expect(store.query('docs', [1, 0], { filter })).rejects.toThrow(error);
+    await expect(store.delete('docs', undefined, { filter })).rejects.toThrow(error);
+    expect(bodies).toEqual([]);
   });
 });

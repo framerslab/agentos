@@ -512,6 +512,10 @@ Set `persistHnswInAdapter: true` to store the binary HNSW index and its label ma
 
 [`QdrantVectorStore`](https://github.com/framerslab/agentos/blob/master/src/cognition/rag/vector_stores/QdrantVectorStore.ts) lets you point AgentOS at a Qdrant instance (local Docker or managed cloud) without changing any higher-level RAG code.
 
+[Qdrant datetime ranges](https://qdrant.tech/documentation/search/filtering/) require server version 1.8.0 or later. A string bound must be an ISO date or instant. The server's `is_empty` condition treats an empty list as absent for `$exists`. A scan checks returned rows again locally and counts an empty list as present.
+
+`$all` requires a match for each value. On a string, `$contains` requires an exact match. An empty `$in` returns no matches and sends no request. An empty `$all` or `$nin` adds no condition. The store refuses `$textSearch` and conditions it cannot send.
+
 Example `VectorStoreManager` provider config:
 
 ```ts
