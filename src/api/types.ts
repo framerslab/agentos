@@ -1755,13 +1755,12 @@ export interface BaseAgentConfig {
    */
   on?: AgencyCallbacks;
   /**
-   * Resource limits (tokens, cost, time). `agency()` and the full runtime
-   * enforce every field against the entire run. The lightweight `agent()`
-   * helper forwards two of them per call: `maxTotalTokens` caps each LLM
-   * call's completion output (mapped to `maxTokens` when no explicit
-   * `maxTokens` is set, NOT the prompt+completion run total) and
-   * `maxDurationMs` bounds each LLM request (mapped to `requestTimeout`).
-   * The remaining fields stay agency()-only.
+   * `agency()` checks tokens, cost, duration and agent calls when a run ends.
+   * Before the next run it checks cumulative tokens and cost. It does not read
+   * `maxStepsPerAgent` or `maxEmergentAgents`. The full runtime has no `controls` setting.
+   * `agent()` and `gmi()` use `maxTotalTokens` as a completion cap per call when
+   * `maxTokens` is unset, `maxDurationMs` as the request timeout and
+   * `maxValidationRetries` for response validation.
    */
   controls?: ResourceControls;
   /**

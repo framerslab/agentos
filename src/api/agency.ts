@@ -71,6 +71,7 @@ import { compileSequential, compileStrategy, isAgent } from './runtime/strategie
 import { setOwn } from '../core/utils/propertyPath.js';
 import { noSeatAnswered, seatMetadataOf } from './runtime/strategies/shared.js';
 import { callAgencyCallback } from './runtime/agencyLog.js';
+import { isMeaningfullyConfigured, setsPermissions } from './runtime/lightweightAgentDiagnostics.js';
 import { validatePoolOptions, hasPoolSurface } from './runtime/pool/validate.js';
 import { createSeatingState, seatRoster, type SeatingState, type SeatedRoster } from './runtime/pool/seating.js';
 import { guardPerCallOptions } from './runtime/pool/guard.js';
@@ -249,6 +250,15 @@ export function agency(opts: AgencyOptions): AgencyInstance {
     console.warn(
       '[AgentOS] agency() accepted an agencies config, but an agency launches no team itself and passes the config ' +
       "to none of its seats. Set agencies on a gmi() agent (gmi() or agent({ runtime: 'gmi' })) and seat that agent.",
+    );
+  }
+
+  const unapplied = (['guardrails', 'security', 'permissions'] as const)
+    .filter(key => key === 'permissions' ? setsPermissions(opts.permissions) : isMeaningfullyConfigured(opts[key]));
+  if (unapplied.length) {
+    console.warn(
+      `[AgentOS] agency() does not apply ${unapplied.join(', ')}. ` +
+      'Use hitl.approvals.beforeTool to gate tools and the full runtime for guardrails.',
     );
   }
 
