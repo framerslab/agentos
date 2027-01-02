@@ -1119,9 +1119,13 @@ describe('taking the next place in the session', () => {
   it('records no answer for a call whose message was cleared', async () => {
     const { runtime, model } = await boot([reply.tools([call]), reply.text('Fresh.')]);
     pauseOf(await collect(runtime.processRequest(input)));
-    (await runtime.getConversationHistory(input.sessionId, input.userId))!.clearHistory();
+    const context = (await runtime.getConversationHistory(input.sessionId, input.userId))!;
+    context.clearHistory();
     await collect(runtime.processRequest({ ...input, textInput: 'Start again.' }));
-    expect(answers(model, 1)).toEqual([]);
+    expect(context.getAllMessages().filter(message => message.role === 'tool')).toEqual([]);
+    // The prompt falls back to the history of the GMI, which still holds the call with its answer.
+    const asked = model.seen[1].messages.flatMap(message => message.tool_calls?.map(({ id }) => id) ?? []);
+    expect(answers(model, 1).map(message => message.tool_call_id)).toEqual(asked);
   });
 
   it('releases a live claim when the function throws', async () => {

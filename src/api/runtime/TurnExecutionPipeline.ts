@@ -811,14 +811,6 @@ export class TurnExecutionPipeline {
     });
     gmiInput.metadata.recalled = Boolean(longTermMemoryContextText);
     if (historyForPrompt) {
-      if (
-        !paused &&
-        this.config.enableConversationalPersistence &&
-        historyForPrompt.length === 0 &&
-        (gmi.getConversationHistory?.().length ?? 0) > 0
-      ) {
-        gmi.replaceHistory?.([]);
-      }
       gmiInput.metadata.conversationHistoryForPrompt = historyForPrompt;
     }
 
