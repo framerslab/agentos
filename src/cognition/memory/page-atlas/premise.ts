@@ -89,8 +89,11 @@ const CONTROL_ROLES_PATTERN =
 const PAGE_TARGETS_PATTERN =
   'page|screen|view|form|table|grid|list|dialog|dashboard|modal';
 const PAGE_TARGET_SET = new Set(PAGE_TARGETS_PATTERN.split('|'));
+// When an ambiguous role word such as "filter", "link", "switch", or "toggle" is followed by a direct
+// object determiner ("filter the list", "switch the view"), treat it as a verb rather than a trailing control role.
+const CONTROL_NOUN_ROLE_PATTERN = `(?:${CONTROL_ROLES_PATTERN})(?!\\s+(?:the|a|an|all|any|this|these|those|my|our|your|its)\\b)`;
 const PAGE_TARGET_AFTER_RE = new RegExp(
-  `^\\s*(?:${PAGE_TARGETS_PATTERN})\\b(?!\\s+(?:${CONTROL_ROLES_PATTERN})\\b)`,
+  `^\\s*(?:${PAGE_TARGETS_PATTERN})\\b(?!\\s+${CONTROL_NOUN_ROLE_PATTERN}\\b)`,
   'i',
 );
 const PAGE_TARGET_BEFORE_RE = new RegExp(
@@ -142,7 +145,7 @@ function extractPremiseCandidates(question: string): {
 
   const plain = question.replace(quotedRe, ' ');
   const suffixRe = new RegExp(
-    `\\b(?:the|The|click|Click|Select|Open) (\\p{Lu}[\\p{L}\\d_-]*(?: [\\p{L}\\d_-]+){0,4}?) (${CONTROL_ROLES_PATTERN}|(?:${PAGE_TARGETS_PATTERN})(?!\\s+(?:${CONTROL_ROLES_PATTERN})\\b))\\b`,
+    `\\b(?:the|The|click|Click|Select|Open) (\\p{Lu}[\\p{L}\\d_-]*(?: [\\p{L}\\d_-]+){0,4}?) (${CONTROL_NOUN_ROLE_PATTERN}|(?:${PAGE_TARGETS_PATTERN})(?!\\s+${CONTROL_NOUN_ROLE_PATTERN}\\b))\\b`,
     'gu',
   );
   for (const [, name, role] of plain.matchAll(suffixRe)) {

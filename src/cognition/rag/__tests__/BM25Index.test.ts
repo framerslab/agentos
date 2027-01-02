@@ -237,6 +237,15 @@ describe('BM25Index', () => {
       legacyIndex.addDocument('legacy-doc', '上海静安');
       const restored = BM25Index.fromJSON(legacyIndex.toJSON());
       expect(restored.search('上海静安').map((r) => r.id)).toContain('legacy-doc');
+
+      // Combining tone marks stay attached to their base Han character
+      const markedIndex = new BM25Index();
+      markedIndex.addDocuments([
+        { id: 'tone-a', text: '漢\u302A字' },
+        { id: 'tone-b', text: '漢\u302B字' },
+      ]);
+      expect(markedIndex.search('漢\u302A')[0]!.id).toBe('tone-a');
+      expect(markedIndex.search('漢\u302B')[0]!.id).toBe('tone-b');
     });
   });
 });

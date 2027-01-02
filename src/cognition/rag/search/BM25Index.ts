@@ -60,7 +60,8 @@ export interface BM25Config {
 let stopWords: ReadonlySet<string> | undefined;
 
 const HAN_CHAR_RE = /\p{Script=Han}/u;
-const HAN_OR_OTHER_RUN_RE = /\p{Script=Han}+|[^\p{Script=Han}]+/gu;
+const HAN_CLUSTER_RE = /\p{Script=Han}\p{M}*/gu;
+const HAN_OR_OTHER_RUN_RE = /(?:\p{Script=Han}\p{M}*)+|[^\p{Script=Han}]+/gu;
 const BASE_TOKEN_SPLIT_RE = /[\s\-_.,;:!?'"()[\]{}<>/\\|@#$%^&*~`+=]+/;
 // CJK & fullwidth punctuation delimiters (preserves Han ideographic zero U+3007, iteration marks U+3005..3006,
 // Hangzhou Han numerals U+3021..3029/U+3038..303B, fullwidth digits U+FF10..FF19, and fullwidth Latin letters)
@@ -99,7 +100,7 @@ function builtInTokenize(text: string): string[] {
       if (!chunk) continue;
       for (const run of chunk.match(HAN_OR_OTHER_RUN_RE) ?? []) {
         if (HAN_CHAR_RE.test(run)) {
-          const chars = Array.from(run);
+          const chars = run.match(HAN_CLUSTER_RE) ?? Array.from(run);
           for (let i = 0; i < chars.length; i += 1) {
             out.push(chars[i]!);
             if (i + 1 < chars.length) {

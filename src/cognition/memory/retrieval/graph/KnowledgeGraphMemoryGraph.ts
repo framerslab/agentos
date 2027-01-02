@@ -108,6 +108,7 @@ export class KnowledgeGraphMemoryGraph implements IMemoryGraph {
           seenRelationIds.add(rel.id);
         }
         if (
+          !isMemoryRelation(rel) ||
           !this.nodeCache.has(rel.sourceId) ||
           !this.nodeCache.has(rel.targetId) ||
           rel.sourceId === rel.targetId
