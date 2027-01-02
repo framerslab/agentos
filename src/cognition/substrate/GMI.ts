@@ -2215,10 +2215,8 @@ export class GMI implements IGMI {
     if (hasSatisfaction && !hasFrustration && !hasConfusion) {
       this.adaptationGeneration += 1;
       const clearGen = this.adaptationGeneration;
-      if (this.currentMetapromptAdaptation !== null) {
-        this.currentMetapromptAdaptation = null;
-        void this.enqueueAdaptationPersist(null, clearGen);
-      }
+      this.currentMetapromptAdaptation = null;
+      void this.enqueueAdaptationPersist(null, clearGen);
       return undefined;
     }
 
