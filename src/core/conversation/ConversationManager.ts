@@ -116,6 +116,7 @@ export class ConversationManager {
    * @type {Map<string, ConversationContext>}
    */
   private activeConversations: Map<string, ConversationContext>;
+  private readonly deletedConversationIds = new Set<string>();
 
   /**
    * Optional IUtilityAI service instance, passed to ConversationContexts.
@@ -293,6 +294,7 @@ export class ConversationManager {
   ): Promise<ConversationContext> {
     this.ensureInitialized();
     const effectiveConversationId = conversationId || `conv_${uuidv4()}`;
+    this.deletedConversationIds.delete(effectiveConversationId);
     if (userId !== undefined && !this.sharedConversationsAllowed) {
       await this.assertConversationAccess(effectiveConversationId, userId);
       this.assertCallerOwns(await this.owners.claim('conversation', effectiveConversationId, userId), userId);
@@ -469,6 +471,11 @@ export class ConversationManager {
       );
     }
     this.activeConversations.delete(conversationId);
+    this.deletedConversationIds.add(conversationId);
+    if (this.deletedConversationIds.size > 10_000) {
+      const oldestDeleted = this.deletedConversationIds.values().next().value;
+      if (oldestDeleted !== undefined) this.deletedConversationIds.delete(oldestDeleted);
+    }
 
     try {
       if (this.config.persistenceEnabled && this.storageAdapter) {
@@ -481,6 +488,11 @@ export class ConversationManager {
       console.error(`ConversationManager (ID: ${this.managerId}): Error deleting a conversation from DB:`, error);
       throw new GMIError('Failed to delete the conversation from the database.', GMIErrorCode.DATABASE_ERROR, { conversationId, underlyingError: error.message });
     }
+  }
+
+  /** Whether `deleteConversation()` explicitly removed `conversationId` since it was last opened. */
+  public isConversationDeleted(conversationId: string): boolean {
+    return this.deletedConversationIds.has(conversationId);
   }
 
   /**
@@ -573,13 +585,27 @@ export class ConversationManager {
 
     let oldestSessionId: string | undefined;
     let oldestTimestamp = Infinity;
+    let oldestPausedSessionId: string | undefined;
+    let oldestPausedTimestamp = Infinity;
 
     for (const [sessionId, context] of this.activeConversations.entries()) {
       const lastAccessed = (context.getMetadata('_lastAccessed') as number) || context.createdAt;
+      if (context.getMetadata('agentosPendingExternalToolRequest') !== undefined) {
+        if (lastAccessed < oldestPausedTimestamp) {
+          oldestPausedTimestamp = lastAccessed;
+          oldestPausedSessionId = sessionId;
+        }
+        continue;
+      }
       if (lastAccessed < oldestTimestamp) {
         oldestTimestamp = lastAccessed;
         oldestSessionId = sessionId;
       }
+    }
+
+    if (!oldestSessionId && oldestPausedSessionId) {
+      oldestSessionId = oldestPausedSessionId;
+      oldestTimestamp = oldestPausedTimestamp;
     }
 
     if (oldestSessionId) {
@@ -611,7 +637,7 @@ export class ConversationManager {
   private async saveConversationToDB(context: ConversationContext): Promise<void> {
     if (!this.storageAdapter || !this.config.persistenceEnabled) return;
     
-    const contextJSON = context.toJSON() as {
+    const contextJSON = context.toStored() as {
         sessionId: string;
         createdAt: number;
         messages: InternalConversationMessage[];

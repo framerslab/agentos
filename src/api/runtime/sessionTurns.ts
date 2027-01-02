@@ -9,10 +9,12 @@ const TURN_WAIT_MS = 30_000;
  */
 const READ_WAIT_MS = 10_000;
 
+type Admission = 'admit' | 'busy' | 'paused';
+
 /** A session in which a turn runs, and the requests in line behind it. */
 interface Session {
-  /** One for each request in line, in the order they came: called with whether it may run. */
-  waiting: Array<(admit: boolean) => void>;
+  /** One answer for each request in line, in arrival order. */
+  waiting: Array<{ conversationId: string; answer: (answer: Admission) => void }>;
   /** The metered operations that run or wait here. */
   operations: Set<string>;
   /** The place of the turn that came last. */
@@ -23,6 +25,7 @@ interface Session {
 interface Place {
   session: Session;
   holding: boolean;
+  pausedConversation?: string;
   outer: Place | undefined;
   /** The sessions that requests from the turn's code stand in line for. */
   waitsFor: Session[];
@@ -75,6 +78,12 @@ export async function* readAs<T>(request: object, stream: AsyncIterable<T>): Asy
   } finally {
     await asRequest(request, () => reader.return?.());
   }
+}
+
+/** Before an unguarded turn finishes, remember which conversation stopped. */
+export function pauseCurrentTurn(conversationId: string): void {
+  const place = frames.getStore()?.place;
+  if (place?.holding) place.pausedConversation = conversationId;
 }
 
 /** A request's turn on its session, until it gives its place to the next one. */
@@ -172,10 +181,23 @@ export class SessionTurn {
     this.gone = setTimeout(() => this.end(), READ_WAIT_MS);
   }
 
+  /** Record the outcome once the output guards have judged the request. */
+  pausedFor(conversationId: string | undefined): void {
+    this.place.pausedConversation = conversationId;
+  }
+
   private end(): void {
     clearTimeout(this.gone);
     if (!this.place.holding) return;
     this.place.holding = false;
+    const { session, pausedConversation } = this.place;
+    if (pausedConversation) {
+      for (const entry of [...session.waiting]) {
+        if (entry.conversationId !== pausedConversation) continue;
+        session.waiting.splice(session.waiting.indexOf(entry), 1);
+        entry.answer('paused');
+      }
+    }
     this.forgetOperation();
     this.leave();
   }
@@ -201,9 +223,10 @@ export class SessionTurns {
    * @param operationId - The metered operation the request runs under.
    * @returns The turn. Or `'in_flight'`, at once, when the session already runs or holds in line a request of the same
    *   operation. Or `'busy'`: 30 seconds have passed, `signal` has aborted, the runtime shut down, or the request comes
-   *   from the code of a turn that would wait for itself, in this session or through the turns this one waits for.
+   *   from the code of a turn that would wait for itself, in this session or through the turns this one waits for. Or
+   *   `'paused'`: the turn ahead stopped for the host.
    */
-  async enter(sessionId: string, signal?: AbortSignal, operationId?: string): Promise<SessionTurn | 'busy' | 'in_flight'> {
+  async enter(sessionId: string, signal?: AbortSignal, operationId?: string, conversationId = sessionId): Promise<SessionTurn | 'busy' | 'paused' | 'in_flight'> {
     const held = this.sessions.get(sessionId);
     const session: Session = held ?? { waiting: [], operations: new Set() };
     // A request that names no session has none to wait for.
@@ -215,17 +238,17 @@ export class SessionTurns {
     if (held) {
       const callers = callingTurns();
       for (const place of callers) place.waitsFor.push(held);
-      const admit = await admitted(held, signal, () => {
+      const answer = await admitted(held, conversationId, signal, () => {
         for (const place of callers) place.waitsFor.splice(place.waitsFor.indexOf(held), 1);
       });
-      if (!admit) {
+      if (answer !== 'admit') {
         if (operationId) session.operations.delete(operationId);
-        return 'busy';
+        return answer;
       }
     }
     const turn = new SessionTurn(session, held !== undefined, operationId, () => {
       const next = session.waiting.shift();
-      if (next) next(true);
+      if (next) next.answer('admit');
       // After a shutdown the map can hold a newer line under this id.
       else if (this.sessions.get(sessionId) === session) this.sessions.delete(sessionId);
     });
@@ -240,7 +263,7 @@ export class SessionTurns {
     const sessions = [...this.sessions.values()];
     this.sessions.clear();
     for (const { waiting } of sessions) {
-      for (const answer of waiting.splice(0)) answer(false);
+      for (const { answer } of waiting.splice(0)) answer('busy');
     }
   }
 }
@@ -269,20 +292,21 @@ function waitsForCaller(session: Session): boolean {
 }
 
 /** Waits in line. A request that gives up leaves the line at once, and `left` hears of either end right then. */
-function admitted({ waiting }: Session, signal: AbortSignal | undefined, left: () => void): Promise<boolean> {
+function admitted({ waiting }: Session, conversationId: string, signal: AbortSignal | undefined, left: () => void): Promise<Admission> {
   return new Promise((resolve) => {
-    const answer = (admit: boolean): void => {
+    const answer = (admit: Admission): void => {
       left();
       clearTimeout(timer);
       signal?.removeEventListener('abort', giveUp);
       resolve(admit);
     };
+    const entry = { conversationId, answer };
     const giveUp = (): void => {
-      waiting.splice(waiting.indexOf(answer), 1);
-      answer(false);
+      waiting.splice(waiting.indexOf(entry), 1);
+      answer('busy');
     };
     const timer = setTimeout(giveUp, TURN_WAIT_MS);
     signal?.addEventListener('abort', giveUp, { once: true });
-    waiting.push(answer);
+    waiting.push(entry);
   });
 }

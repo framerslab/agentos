@@ -1,10 +1,12 @@
 import type { ToolCallRequest } from '../../cognition/substrate/IGMI';
+import type { ProcessingOptions } from './AgentOSInput';
+import type { SavedTurnOptions } from '../runtime/externalToolPause';
 
 /**
- * Conversation-metadata snapshot describing an external tool pause that can be
- * recovered after process restart.
+ * The calls the host has to run, which it can resume after a restart. What the turn did before it stopped stays in the
+ * conversation's store: no answer or callback holds it, and a conversation is serialized without it.
  */
-export interface AgentOSPendingExternalToolRequest {
+export interface AgentOSPendingExternalToolRequest extends SavedTurnOptions {
   streamId: string;
   sessionId: string;
   conversationId: string;
@@ -27,6 +29,8 @@ export interface AgentOSResumeExternalToolRequestOptions {
   userApiKeys?: Record<string, string>;
   preferredModelId?: string;
   preferredProviderId?: string;
+  /** Supply the reply schema again after a restart. The saved request holds no schema. */
+  structuredReply?: ProcessingOptions['structuredReply'];
   /**
    * Trusted request-scoped organization context to re-apply after restart.
    *

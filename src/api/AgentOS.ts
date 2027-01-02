@@ -42,11 +42,12 @@
 import { IAgentOS } from './interfaces/IAgentOS';
 import { AgentOSInput, UserFeedbackPayload } from './types/AgentOSInput';
 import { inputFields, languageFields, processingFields, unappliedSettings } from './runtime/unappliedFields';
+import { requestOf, type RunPendingCalls } from './runtime/externalToolPause';
 import type {
   AgentOSPendingExternalToolRequest,
   AgentOSResumeExternalToolRequestOptions,
 } from './types/AgentOSExternalToolRequest';
-import { AGENTOS_PENDING_EXTERNAL_TOOL_REQUEST_METADATA_KEY } from './types/AgentOSExternalToolRequest';
+import { openPauseOf } from './runtime/ExternalToolResultHandler';
 import type { AgentOSToolResultInput } from './types/AgentOSToolResult';
 import {
   AgentOSResponse,
@@ -165,6 +166,7 @@ import {
   normalizeServices,
   wrapOutputGuardrails,
 } from '../safety/guardrails/guardrailDispatcher';
+import { turnContentText } from '../cognition/substrate/turnContent';
 import type { IPersonaLoader } from '../cognition/substrate/personas/IPersonaLoader';
 import {
   ExtensionManager,
@@ -571,10 +573,11 @@ export interface AgentOSConfig {
   /**
    * A persisted per-account allowance. With one set, every `processRequest` needs an `operationId` and reserves its
    * units before any provider is called: a refusal or a meter that cannot answer ends the request with an error chunk
-   * and no model call. The turn settles the reservation when it ends; a reply an output guardrail blocks is refunded.
+   * and no model call. A reply blocked by an output guardrail gives the units back. A turn that stopped for
+   * the host has already been counted, so blocking a later reply gives nothing back.
    * The request's stream ends after that settle or refund has answered, so the meter read after it counts the turn.
    * The meter does not count a workflow's model calls. Extra units reserved in `unitsOf(input)` for
-   * `input.workflowRequest` follow the chat turn. A blocked reply or a turn that fails before sending text
+   * `input.workflowRequest` follow the chat turn. Before a host pause, a block or a failure before sending text
    * returns those units even while its workflow continues. A failure after partial output still counts.
    * A failed workflow start alone does not return the units.
    */
@@ -695,7 +698,8 @@ export interface AgentOSConfig {
    *
    * These tools are normalized during initialization and registered into the
    * shared `ToolOrchestrator`, making them directly available to `processRequest()`
-   * and other full-runtime flows without helper wrappers.
+   * and other full-runtime flows without helper wrappers. Mark a definition
+   * with `runBy: 'host'` to stop for the host after the call passes its checks.
    *
    * Accepts:
    * - a named high-level tool map
@@ -1889,6 +1893,41 @@ export class AgentOS implements IAgentOS {
     });
   }
 
+  /** Check the structured reply after the guards have released it. */
+  private async *checkedOutput(
+    stream: AsyncIterable<AgentOSResponse>,
+    structuredSpec: ResolvedStructuredReply | null,
+  ): AsyncGenerator<AgentOSResponse, void, undefined> {
+    for await (let chunk of stream) {
+      // A structured turn's final chunk, after the output guardrails: a sanitizer that rewrote the text may have
+      // broken the shape the model matched, so the text is checked again as it stands. A refused reply is not: the
+      // model wrote no reply, so it stays refused whatever text the sanitizer left.
+      if (structuredSpec && chunk.type === AgentOSResponseChunkType.FINAL_RESPONSE) {
+        const finalChunk = chunk as AgentOSFinalResponseChunk;
+        const sanitized = Array.isArray(finalChunk.metadata?.guardrail?.output) && finalChunk.metadata.guardrail.output.some((e: { action?: unknown }) => String(e?.action).toLowerCase() === 'sanitize');
+        if (finalChunk.structured && sanitized && !isRefusedStructuredReply(finalChunk.structured)) {
+          const rechecked = recheckStructuredReply(finalChunk.finalResponseText, finalChunk.structured, structuredSpec);
+          if (!rechecked.meta.valid && structuredSpec.onExhausted === 'error') {
+            yield {
+              type: AgentOSResponseChunkType.ERROR,
+              streamId: finalChunk.streamId,
+              gmiInstanceId: finalChunk.gmiInstanceId,
+              personaId: finalChunk.personaId,
+              isFinal: true,
+              timestamp: new Date().toISOString(),
+              code: GMIErrorCode.STRUCTURED_OUTPUT_INVALID,
+              message: `The reply no longer matched the schema "${structuredSpec.name}" after an output guardrail rewrote it.`,
+              details: { schemaName: structuredSpec.name, stage: 'post_guardrail', issues: rechecked.meta.issues },
+            } as AgentOSErrorChunk;
+            break;
+          }
+          chunk = { ...finalChunk, structured: rechecked };
+        }
+      }
+      yield chunk;
+    }
+  }
+
   /**
    * The output guards' verdict on a stream. A block drops the pause the orchestrator saved for the stream, so neither
    * `getPendingExternalToolRequest()` nor the stream offers its calls again. A block that withheld actionable tool
@@ -1914,7 +1953,9 @@ export class AgentOS implements IAgentOS {
         await dropped;
       }
     }
-    await this.recordGuardedReply(conversationKey, verdict, premiseCoordinator?.getPreCommitCommittedText());
+    if (!verdict.toolCallIds?.length) {
+      await this.recordGuardedReply(conversationKey, verdict, premiseCoordinator?.getPreCommitCommittedText());
+    }
   }
 
   /**
@@ -1999,6 +2040,7 @@ export class AgentOS implements IAgentOS {
   private async snapshotGuardrailConversation(
     conversationKey: string,
     userId: string | undefined,
+    continuing = false,
   ): Promise<{ recentHistory: ReadonlyArray<{ role: string; content: string }>; lastUserMessage?: string }> {
     if (!this.conversationManager || !conversationKey) return { recentHistory: [] };
     try {
@@ -2007,7 +2049,9 @@ export class AgentOS implements IAgentOS {
       // Asked again here: another user can have opened the conversation since the request was let in.
       if (!this.conversationManager.sharedConversationsAllowed && !isOwner(ctx.userId, userId)) return { recentHistory: [] };
       const out: Array<{ role: string; content: string }> = [];
+      const turn = continuing ? openPauseOf(ctx)?.turn : undefined;
       for (const msg of ctx.getAllMessages()) {
+        if (turn && msg.id === turn.inputMessageId) break;
         if (msg.role !== MessageRole.USER && msg.role !== MessageRole.ASSISTANT) continue;
         let text = '';
         if (typeof msg.content === 'string') {
@@ -2023,6 +2067,7 @@ export class AgentOS implements IAgentOS {
         }
       }
       const recentHistory = out.length > 16 ? out.slice(-16) : out;
+      if (turn) return { recentHistory, lastUserMessage: turnContentText(turn.messages[0].content ?? '') };
       let lastUserMessage: string | undefined;
       for (let i = recentHistory.length - 1; i >= 0; i -= 1) {
         if (recentHistory[i].role === 'user') {
@@ -2504,30 +2549,49 @@ export class AgentOS implements IAgentOS {
 
     // One turn of a session at a time: what a turn reads (the stored conversation, the session's settings) is what the
     // turn before it left. Nothing of a request that is refused here is read by a guard, reserved or stored.
+    yield* this.inSession(input.sessionId, input.conversationId || input.sessionId, effectivePersonaId,
+      turn => this.runRequest(input, effectivePersonaId, turn), input);
+  }
+
+  /** Keep the session until the producer and the guarded read have both handed over the turn. */
+  private async *inSession(
+    sessionId: string,
+    conversationId: string,
+    personaId: string,
+    run: (turn: SessionTurn) => AsyncIterable<AgentOSResponse> | Promise<AsyncIterable<AgentOSResponse>>,
+    input?: AgentOSInput,
+    streamId = sessionId,
+  ): AsyncGenerator<AgentOSResponse, void, undefined> {
     const turn = await this.sessionTurns.enter(
-      input.sessionId,
-      asAbortSignal(input.options?.abortSignal),
-      this.config.spendMeter ? operationIdOf(input) : undefined,
+      sessionId,
+      asAbortSignal(input?.options?.abortSignal),
+      input && this.config.spendMeter ? operationIdOf(input) : undefined,
+      conversationId,
     );
     if (typeof turn === 'string') {
-      this.ensureInitialized();
+      if (input) this.ensureInitialized();
       yield turn === 'in_flight'
-        ? spendRefusal(input.sessionId, effectivePersonaId, SPEND_DENIAL_CODE.in_flight, spendDenialMessage('in_flight'), { reason: 'in_flight' })
+        ? spendRefusal(sessionId, personaId, SPEND_DENIAL_CODE.in_flight, spendDenialMessage('in_flight'), { reason: 'in_flight' })
         : {
             type: AgentOSResponseChunkType.ERROR,
-            streamId: input.sessionId,
+            streamId,
             gmiInstanceId: 'session_turns',
-            personaId: effectivePersonaId,
+            personaId,
             isFinal: true,
             timestamp: new Date().toISOString(),
             code: GMIErrorCode.INVALID_STATE,
-            message: "The session's previous turn is still running; this request was not stored.",
+            message: !input ? 'The session cannot continue this tool request.'
+              : turn === 'paused'
+              ? 'The session waits for a tool the host runs; this request was not stored.'
+              : "The session's previous turn is still running; this request was not stored.",
           } as AgentOSErrorChunk;
       return;
     }
     try {
-      for await (const chunk of this.runRequest(input, effectivePersonaId, turn)) {
+      for await (const chunk of await run(turn)) {
         // A turn that fails after some text sends its final response after the error, and the guards judge it then.
+        if (isActionableToolCallRequestChunk(chunk)) turn.pausedFor(conversationId);
+        if (isOutputGuardrailBlock(chunk)) turn.pausedFor(undefined);
         turn.handOver(
           chunk.type === AgentOSResponseChunkType.FINAL_RESPONSE || isOutputGuardrailBlock(chunk) || isActionableToolCallRequestChunk(chunk),
         );
@@ -2716,7 +2780,7 @@ export class AgentOS implements IAgentOS {
         languageNegotiation,
       } as any;
       const conversationKey = orchestratorInput.conversationId || orchestratorInput.sessionId;
-      const emitGuardrailMemory = guardrailServices.length > 0;
+      const emitGuardrailMemory = guardrailServices.some(hasEvaluateOutput);
       const holdUntilFinal = this.holdsOutputUntilFinal();
       const userMessage = typeof orchestratorInput.textInput === 'string' ? orchestratorInput.textInput : '';
       // Snapshot prior history BEFORE orchestration starts so it excludes the current turn and draft reply.
@@ -2801,41 +2865,19 @@ export class AgentOS implements IAgentOS {
           ...(priorSnapshot.recentHistory.length > 0 ? { recentHistory: priorSnapshot.recentHistory } : {}),
           holdUntilFinal,
           ...(premiseCoordinator ? { premiseCoordinator } : {}),
+          onToolPause: emitGuardrailMemory ? (id, text) => this.agentOSOrchestrator.clearForHost(id, text) : undefined,
           onVerdict: (verdict) => this.onOutputVerdict(conversationKey, verdict, premiseCoordinator),
         }
       );
       // Yield chunks from the guardrail-wrapped stream
-      for await (const guarded of turn.read(guardrailWrappedStream)) {
-        let chunk: AgentOSResponse = guarded;
+      for await (const chunk of turn.read(this.checkedOutput(guardrailWrappedStream, structuredSpec))) {
+        if (isActionableToolCallRequestChunk(chunk)) {
+          await this.agentOSOrchestrator.waitForTurnCompletion(streamIdToListen);
+        }
         if (meteredOperationId && isOutputGuardrailBlock(chunk)) {
           replacedByGuardrail = true;
           // The blocked turn runs on inside the runtime. The person may ask again under the same operation.
           turn.forgetOperation();
-        }
-        // A structured turn's final chunk, after the output guardrails: a sanitizer that rewrote the text may have
-        // broken the shape the model matched, so the text is checked again as it stands. A refused reply is not: the
-        // model wrote no reply, so it stays refused whatever text the sanitizer left.
-        if (structuredSpec && chunk.type === AgentOSResponseChunkType.FINAL_RESPONSE) {
-          const finalChunk = chunk as AgentOSFinalResponseChunk;
-          const sanitized = Array.isArray(finalChunk.metadata?.guardrail?.output) && finalChunk.metadata.guardrail.output.some((e: { action?: unknown }) => String(e?.action).toLowerCase() === 'sanitize');
-          if (finalChunk.structured && sanitized && !isRefusedStructuredReply(finalChunk.structured)) {
-            const rechecked = recheckStructuredReply(finalChunk.finalResponseText, finalChunk.structured, structuredSpec);
-            if (!rechecked.meta.valid && structuredSpec.onExhausted === 'error') {
-              yield {
-                type: AgentOSResponseChunkType.ERROR,
-                streamId: finalChunk.streamId,
-                gmiInstanceId: finalChunk.gmiInstanceId,
-                personaId: finalChunk.personaId,
-                isFinal: true,
-                timestamp: new Date().toISOString(),
-                code: GMIErrorCode.STRUCTURED_OUTPUT_INVALID,
-                message: `The reply no longer matched the schema "${structuredSpec.name}" after an output guardrail rewrote it.`,
-                details: { schemaName: structuredSpec.name, stage: 'post_guardrail', issues: rechecked.meta.issues },
-              } as AgentOSErrorChunk;
-              break;
-            }
-            chunk = { ...finalChunk, structured: rechecked };
-          }
         }
         if (languageNegotiation) {
           if (!chunk.metadata) chunk.metadata = {};
@@ -3036,133 +3078,193 @@ export class AgentOS implements IAgentOS {
       );
     }
 
-    // Create a new bridge client for this specific tool result handling phase
-    const bridge = new AsyncStreamClientBridge(
-      `client-toolRes-${streamId.substring(0, 8)}-${toolResults[0]!.toolCallId.substring(0, 8)}`
-    );
+    yield* this.continueTools(streamId, toolResults);
+  }
+
+  /** Claim a live pause before the host runs the checked calls. @internal */
+  public async *handleToolResultsWithHandler(
+    streamId: StreamId,
+    run: RunPendingCalls,
+  ): AsyncGenerator<AgentOSResponse, void, undefined> {
+    yield* this.continueTools(streamId, run);
+  }
+
+  private async *readContinuation(
+    turn: SessionTurn,
+    stream: AsyncIterable<AgentOSResponse>,
+    completion?: Promise<void>,
+    onBlocked?: () => void,
+  ): AsyncGenerator<AgentOSResponse, void, undefined> {
+    for await (const chunk of turn.read(stream)) {
+      const blockedChunk = isOutputGuardrailBlock(chunk);
+      if (blockedChunk) onBlocked?.();
+      const endsRead = isActionableToolCallRequestChunk(chunk) ||
+        (chunk.isFinal && chunk.type !== AgentOSResponseChunkType.ERROR);
+      if (endsRead && completion && !blockedChunk) await completion;
+      yield chunk;
+      if (endsRead) break;
+    }
+  }
+
+  /** The host runs outside the line. Taking its answers and releasing the reply belong to one session turn. */
+  private async *continueTools(
+    request: StreamId | AgentOSPendingExternalToolRequest,
+    results: AgentOSToolResultInput[] | RunPendingCalls,
+    options: AgentOSResumeExternalToolRequestOptions = {},
+  ): AsyncGenerator<AgentOSResponse, void, undefined> {
+    this.ensureInitialized();
+    if (options.userApiKeys != null) this.warnUnapplied('userApiKeys', inputFields.userApiKeys);
+    const pending = typeof request === 'string' ? undefined : request;
+    const originalId = typeof request === 'string' ? request : request.streamId;
+    const live = this.agentOSOrchestrator.getStreamIdentity(originalId);
+    const identity = pending ?? live;
+    const sessionId = identity?.sessionId ?? originalId;
+    const conversationId = identity?.conversationId || sessionId;
+    const personaId = identity?.personaId ?? 'unknown_persona';
+    let streamId = originalId;
+    let registered = false;
+    let releaseHostClaim: (() => void) | undefined;
     let releaseContinuation: (() => void) | undefined;
+    let completion: Promise<void> | undefined;
+    let blocked = false;
+    let dispatching = false;
+    const bridge = new AsyncStreamClientBridge(`client-toolRes-${uuidv4()}`);
 
     try {
-      console.log(
-        `AgentOS.handleToolResults: Stream '${streamId}', ${toolResults.length} tool result(s). Orchestrator will push new chunks to this stream.`
-      );
-
-      // Register the bridge client to listen for new chunks on the existing stream
-      await this.streamingManager.registerClient(streamId, bridge);
-      console.log(
-        `AgentOS.handleToolResults: Bridge client ${bridge.id} registered to stream ${streamId}.`
-      );
-
-      // The stream's identity and the required guards, before the continuation starts: a missing guard means no
-      // model call, and a continuation that ends the turn removes the stream's context when it finishes.
-      const identity = this.agentOSOrchestrator.getStreamIdentity(streamId);
-      const continuationContext: GuardrailContext = {
-        userId: identity?.userId ?? 'unknown_user',
-        sessionId: identity?.sessionId ?? streamId,
-        personaId: identity?.personaId,
-        conversationId: identity?.conversationId,
-      };
-      const continuationReport = this.requiredGuardrailReport();
-      if (continuationReport && !continuationReport.ok) {
-        yield this.requiredGuardrailMissingChunk(continuationReport, streamId, identity?.personaId ?? 'unknown_persona');
+      const report = this.requiredGuardrailReport();
+      if (report && !report.ok) {
+        yield this.requiredGuardrailMissingChunk(report, originalId, personaId);
         return;
       }
-      const continuationServices = this.getActiveGuardrailServices();
-      const continuationKey = identity?.conversationId || identity?.sessionId || streamId;
-      // Snapshot prior history BEFORE orchestrateToolResults runs so it excludes the reply being judged.
-      const continuationSnapshot = continuationServices.length > 0
-        ? await this.snapshotGuardrailConversation(continuationKey, identity?.userId)
-        : { recentHistory: [] };
-
-      // This call is `async Promise<void>`; it triggers the orchestrator to process the tool result(s)
-      // and push new chunks to the StreamingManager for the given streamId. The output guards that evaluate tool
-      // calls judge each call the continuation runs itself, before it runs.
-      const continuationHold = this.holdsOutputUntilFinal();
-      const continuationStructured =
-        identity?.structured ??
-        isTurnOrPersonaStructured(
-          undefined,
-          this.personaDefaultCompletionOptionsOf(identity?.personaId),
-        );
-      const continuationCoordinator = createPremiseTurnCoordinator({
-        services: continuationServices,
-        context: continuationContext,
-        ...(continuationSnapshot.lastUserMessage !== undefined
-          ? { userMessage: continuationSnapshot.lastUserMessage }
-          : {}),
-        ...(continuationSnapshot.recentHistory.length > 0
-          ? { recentHistory: continuationSnapshot.recentHistory }
-          : {}),
-        ...(continuationStructured ? { structured: true } : {}),
-        holdUntilFinal: continuationHold,
-        personaId: identity?.personaId,
-      });
-      continuationCoordinator?.bindStreamId(streamId);
-      const continuationGate = createToolCallGate(continuationServices, continuationContext);
-      await this.agentOSOrchestrator.orchestrateToolResults(streamId, toolResults, {
-        toolCallGate: continuationGate,
-        ...(continuationServices.length > 0 ? { emitGuardrailMemory: true } : {}),
-        ...(continuationCoordinator ? { premiseCoordinator: continuationCoordinator } : {}),
-        onContinuationTaken: (conversationId) => {
-          releaseContinuation = this.markContinuationRunning(conversationId);
-        },
-      }).finally(() => releaseContinuation?.());
-
-      // Yield new chunks received by our bridge client on the same stream, through the same output guards a turn has
-      const guardedContinuation = wrapOutputGuardrails(continuationServices, continuationContext, bridge.consume(), {
-        streamId,
-        personaId: identity?.personaId,
-        ...(continuationSnapshot.lastUserMessage !== undefined ? { userMessage: continuationSnapshot.lastUserMessage } : {}),
-        ...(continuationSnapshot.recentHistory.length > 0 ? { recentHistory: continuationSnapshot.recentHistory } : {}),
-        holdUntilFinal: continuationHold,
-        ...(continuationCoordinator ? { premiseCoordinator: continuationCoordinator } : {}),
-        onVerdict: (verdict) => this.onOutputVerdict(continuationKey, verdict, continuationCoordinator),
-      });
-      for await (const chunk of guardedContinuation) {
-        yield chunk;
-        if (isActionableToolCallRequestChunk(chunk)) {
-          break;
-        }
-        if (chunk.isFinal && chunk.type !== AgentOSResponseChunkType.ERROR) {
-          break;
+      if (pending) {
+        const refused = await this.refusedAccessChunk(pending.userId, sessionId, conversationId, originalId, personaId);
+        if (refused) {
+          yield refused;
+          return;
         }
       }
+      this.assertPersonaRefreshIdle(conversationId);
+      if (this.agentOSOrchestrator.isStreamBlocked(originalId)) {
+        throw new GMIError('The tool request has not been released.', GMIErrorCode.INVALID_STATE);
+      }
+      if (options.structuredReply) {
+        const spec = resolveStructuredReplySpec(options.structuredReply, this.config.structuredSchemas);
+        resolveStructuredReply(spec);
+        options = { ...options, structuredReply: spec };
+      }
+      const services = this.getActiveGuardrailServices();
+      const guarded = services.some(hasEvaluateOutput);
+      const context: GuardrailContext = { userId: identity?.userId ?? 'unknown_user', sessionId, personaId, conversationId };
+      const snapshot = services.length > 0
+        ? await this.snapshotGuardrailConversation(conversationId, identity?.userId, true)
+        : { recentHistory: [] };
+      let toolResults: AgentOSToolResultInput[];
+      if (typeof results === 'function') {
+        const claimed = await this.agentOSOrchestrator.runHostCalls(request, async held => {
+          dispatching = true;
+          const answers = await results(held);
+          dispatching = false;
+          return answers;
+        }, options);
+        releaseHostClaim = claimed.release;
+        toolResults = claimed.toolResults;
+      } else {
+        toolResults = results;
+      }
+
+      for await (const chunk of this.inSession(sessionId, conversationId, personaId, async turn => {
+        if (!pending && live && !this.agentOSOrchestrator.getStreamIdentity(originalId)) {
+          throw new GMIError('The stream no longer waits for these results.', GMIErrorCode.INVALID_STATE);
+        }
+        const structured = options.structuredReply || (pending?.structured ?? live?.structured ??
+          isTurnOrPersonaStructured(undefined, this.personaDefaultCompletionOptionsOf(personaId)));
+        const evidence = {
+          ...(snapshot.lastUserMessage !== undefined ? { userMessage: snapshot.lastUserMessage } : {}),
+          ...(snapshot.recentHistory.length > 0 ? { recentHistory: snapshot.recentHistory } : {}),
+          holdUntilFinal: this.holdsOutputUntilFinal(),
+          personaId,
+        };
+        const coordinator = createPremiseTurnCoordinator({
+          services, context, ...evidence, ...(structured ? { structured: true } : {}),
+        });
+        const guards = {
+          releaseHostClaim,
+          toolCallGate: createToolCallGate(services, context),
+          ...(guarded ? { emitGuardrailMemory: true } : {}),
+          ...(coordinator ? { premiseCoordinator: coordinator } : {}),
+          onContinuationTaken: (id: string) => { releaseContinuation = this.markContinuationRunning(id); },
+        };
+        if (pending) {
+          streamId = await turn.drive(() => this.agentOSOrchestrator.orchestrateResumedToolResults(
+            pending, toolResults, options, guards,
+          ));
+          coordinator?.bindStreamId(streamId);
+          completion = this.agentOSOrchestrator.waitForTurnCompletion(streamId).finally(() => releaseContinuation?.());
+          turn.follow(completion, guarded);
+          await this.streamingManager.registerClient(streamId, bridge);
+          registered = true;
+        } else {
+          coordinator?.bindStreamId(streamId);
+          await this.streamingManager.registerClient(streamId, bridge);
+          registered = true;
+          const producer = turn.drive(() => this.agentOSOrchestrator.orchestrateToolResults(streamId, toolResults, guards))
+            .finally(() => releaseContinuation?.());
+          turn.follow(producer, guarded);
+          await producer;
+        }
+
+        const output = wrapOutputGuardrails(services, context, bridge.consume(), {
+          streamId, ...evidence,
+          ...(coordinator ? { premiseCoordinator: coordinator } : {}),
+          onToolPause: guarded ? (id, text) => this.agentOSOrchestrator.clearForHost(id, text) : undefined,
+          onVerdict: verdict => this.onOutputVerdict(conversationId, verdict, coordinator),
+        });
+        const spec = resolveStructuredReply(options.structuredReply ?? live?.structuredReply);
+        return this.readContinuation(turn, this.checkedOutput(output, spec), completion, () => {
+          blocked = true;
+        });
+      }, undefined, originalId)) {
+        // The caller may not come back after the last chunk, which can be a refusal to enter the line.
+        if (chunk.isFinal) releaseHostClaim?.();
+        yield chunk;
+      }
     } catch (error: unknown) {
-      // results the stream does not wait on (its pause continued, resumed, ended by a newer turn or replaced, or its
-      // stream blocked) are refused before the GMI takes them, and keep their code, as a refused resume does
+      releaseHostClaim?.();
+      if (!completion) releaseContinuation?.();
+      if (dispatching) throw error;
       const refused = error instanceof GMIError && error.code === GMIErrorCode.INVALID_STATE;
       const serviceError = AgentOSServiceError.wrap(
         error,
-        refused ? GMIErrorCode.INVALID_STATE : GMIErrorCode.TOOL_ERROR, // Default code for facade-level tool result errors
-        `Error during AgentOS.handleToolResults for stream '${streamId}'`,
-        'AgentOS.handleToolResults'
+        refused ? GMIErrorCode.INVALID_STATE : GMIErrorCode.TOOL_ERROR,
+        pending ? 'Could not resume the pending tool request' : 'The stream could not continue with the tool results',
+        pending ? 'AgentOS.resumeExternalToolRequest' : 'AgentOS.handleToolResults'
       );
-      if (!refused) {
-        console.error('AgentOS.handleToolResults failed:', error);
-      }
-
-      const errorChunk: AgentOSErrorChunk = {
+      if (!refused) console.error('The tool results could not continue the turn.', error);
+      yield {
         type: AgentOSResponseChunkType.ERROR,
-        streamId: streamId,
-        gmiInstanceId: (serviceError.details as any)?.gmiInstanceId || 'agentos_facade_tool_error',
-        personaId: (serviceError.details as any)?.personaId || 'unknown_tool_persona',
+        streamId,
+        gmiInstanceId: serviceError.details?.gmiInstanceId || pending?.gmiInstanceId || 'agentos_facade_tool_error',
+        personaId: serviceError.details?.personaId || personaId,
         isFinal: true,
         timestamp: new Date().toISOString(),
         code: serviceError.code.toString(),
         message: serviceError.message,
         details: serviceError.details || { name: serviceError.name, stack: serviceError.stack },
-      };
-      yield errorChunk;
+      } as AgentOSErrorChunk;
     } finally {
+      releaseHostClaim?.();
       try {
-        const activeStreamIds = await this.streamingManager.getActiveStreamIds().catch(() => [] as string[]);
-        if (activeStreamIds.includes(streamId)) {
-          await this.streamingManager.deregisterClient(streamId, bridge.id).catch(() => {
-            this.logger.warn('Failed to deregister tool-result bridge client', { bridgeId: bridge.id, streamId });
-          });
+        if (registered) {
+          const active = await this.streamingManager.getActiveStreamIds().catch(() => [] as string[]);
+          if (active.includes(streamId)) {
+            await this.streamingManager.deregisterClient(streamId, bridge.id).catch(error => {
+              console.warn('The tool result bridge could not be removed.', error);
+            });
+          }
         }
       } finally {
         bridge.forceClose();
+        if (!blocked) await completion;
       }
     }
   }
@@ -3281,9 +3383,6 @@ export class AgentOS implements IAgentOS {
     userId: string
   ): Promise<ConversationContext | null> {
     this.ensureInitialized();
-    console.log(
-      `AgentOS.getConversationHistory: request received.`
-    );
 
     try {
       const context = await this.conversationManager.getConversation(conversationId);
@@ -3307,7 +3406,7 @@ export class AgentOS implements IAgentOS {
       throw AgentOSServiceError.wrap(
         error,
         GMIErrorCode.GMI_CONTEXT_ERROR,
-        `Failed to retrieve conversation history for ID '${conversationId}'`,
+        'Could not retrieve conversation history',
         'AgentOS.getConversationHistory'
       );
     }
@@ -3324,14 +3423,12 @@ export class AgentOS implements IAgentOS {
       return null;
     }
 
-    const pendingRequest = context.getMetadata(AGENTOS_PENDING_EXTERNAL_TOOL_REQUEST_METADATA_KEY) as
-      | AgentOSPendingExternalToolRequest
-      | undefined;
+    const pendingRequest = openPauseOf(context);
     // a pause a stream saves after an output guardrail blocked it is dropped once the turn ends, and never offered
     if (pendingRequest && this.agentOSOrchestrator.isStreamBlocked(pendingRequest.streamId)) {
       return null;
     }
-    return pendingRequest ?? null;
+    return pendingRequest ? requestOf(pendingRequest) : null;
   }
 
   public async *resumeExternalToolRequest(
@@ -3339,141 +3436,16 @@ export class AgentOS implements IAgentOS {
     toolResults: AgentOSToolResultInput[],
     options: AgentOSResumeExternalToolRequestOptions = {}
   ): AsyncGenerator<AgentOSResponse, void, undefined> {
-    this.ensureInitialized();
-    if (options.userApiKeys != null) this.warnUnapplied('userApiKeys', inputFields.userApiKeys);
+    yield* this.continueTools(pendingRequest, toolResults, options);
+  }
 
-    let streamIdToListen: StreamId | undefined;
-    let registeredBridge = false;
-    let releaseContinuation: (() => void) | undefined;
-    let producerCompletion: Promise<void> | undefined;
-    const bridge = new AsyncStreamClientBridge('client-resumeToolReq');
-
-    try {
-      // the required guards, before the resumed turn starts: a missing guard means no model call
-      const resumeReport = this.requiredGuardrailReport();
-      if (resumeReport && !resumeReport.ok) {
-        yield this.requiredGuardrailMissingChunk(resumeReport, pendingRequest.streamId, pendingRequest.personaId);
-        return;
-      }
-      const refusedAccess = await this.refusedAccessChunk(pendingRequest.userId, pendingRequest.sessionId, pendingRequest.conversationId, pendingRequest.streamId, pendingRequest.personaId);
-      if (refusedAccess) {
-        yield refusedAccess;
-        return;
-      }
-      const resumeContext: GuardrailContext = {
-        userId: pendingRequest.userId,
-        sessionId: pendingRequest.sessionId,
-        personaId: pendingRequest.personaId,
-        conversationId: pendingRequest.conversationId,
-      };
-      const resumeServices = this.getActiveGuardrailServices();
-      // Snapshot prior history BEFORE orchestrateResumedToolResults starts so it excludes the reply being judged.
-      const resumeSnapshot = resumeServices.length > 0
-        ? await this.snapshotGuardrailConversation(pendingRequest.conversationId, pendingRequest.userId)
-        : { recentHistory: [] };
-      // the output guards that evaluate tool calls judge each call the resumed turn runs itself, before it runs
-      const resumeHold = this.holdsOutputUntilFinal();
-      const pausedIdentity = this.agentOSOrchestrator.getStreamIdentity(pendingRequest.streamId);
-      const resumeStructured =
-        pendingRequest.structured ??
-        pausedIdentity?.structured ??
-        isTurnOrPersonaStructured(
-          undefined,
-          this.personaDefaultCompletionOptionsOf(pendingRequest.personaId),
-        );
-      const resumeCoordinator = createPremiseTurnCoordinator({
-        services: resumeServices,
-        context: resumeContext,
-        ...(resumeSnapshot.lastUserMessage !== undefined ? { userMessage: resumeSnapshot.lastUserMessage } : {}),
-        ...(resumeSnapshot.recentHistory.length > 0 ? { recentHistory: resumeSnapshot.recentHistory } : {}),
-        ...(resumeStructured ? { structured: true } : {}),
-        holdUntilFinal: resumeHold,
-        personaId: pendingRequest.personaId,
-      });
-      const resumeGate = createToolCallGate(resumeServices, resumeContext);
-      streamIdToListen = await this.agentOSOrchestrator.orchestrateResumedToolResults(
-        pendingRequest,
-        toolResults,
-        options,
-        {
-          toolCallGate: resumeGate,
-          ...(resumeServices.length > 0 ? { emitGuardrailMemory: true } : {}),
-          ...(resumeCoordinator ? { premiseCoordinator: resumeCoordinator } : {}),
-          onContinuationTaken: (conversationId) => {
-            releaseContinuation = this.markContinuationRunning(conversationId);
-          },
-        }
-      );
-      resumeCoordinator?.bindStreamId(streamIdToListen);
-      producerCompletion = this.agentOSOrchestrator.waitForTurnCompletion(streamIdToListen)
-        .finally(() => releaseContinuation?.());
-      await this.streamingManager.registerClient(streamIdToListen, bridge);
-      registeredBridge = true;
-
-      const guardedResume = wrapOutputGuardrails(resumeServices, resumeContext, bridge.consume(), {
-        streamId: streamIdToListen,
-        personaId: pendingRequest.personaId,
-        ...(resumeSnapshot.lastUserMessage !== undefined ? { userMessage: resumeSnapshot.lastUserMessage } : {}),
-        ...(resumeSnapshot.recentHistory.length > 0 ? { recentHistory: resumeSnapshot.recentHistory } : {}),
-        holdUntilFinal: resumeHold,
-        ...(resumeCoordinator ? { premiseCoordinator: resumeCoordinator } : {}),
-        onVerdict: (verdict) => this.onOutputVerdict(pendingRequest.conversationId, verdict, resumeCoordinator),
-      });
-      for await (const chunk of guardedResume) {
-        const endsRead = isActionableToolCallRequestChunk(chunk) ||
-          (chunk.isFinal && chunk.type !== AgentOSResponseChunkType.ERROR);
-        if (endsRead) await producerCompletion;
-        yield chunk;
-        if (endsRead) break;
-      }
-    } catch (error: unknown) {
-      if (!producerCompletion) releaseContinuation?.();
-      // a resume of a pause the conversation no longer holds is refused before its stream is made, and keeps its code
-      const refused = error instanceof GMIError && error.code === GMIErrorCode.INVALID_STATE;
-      const serviceError = AgentOSServiceError.wrap(
-        error,
-        refused ? GMIErrorCode.INVALID_STATE : GMIErrorCode.TOOL_ERROR,
-        `Error during AgentOS.resumeExternalToolRequest for conversation '${pendingRequest.conversationId}'`,
-        'AgentOS.resumeExternalToolRequest'
-      );
-      if (!refused) {
-        console.error('AgentOS.resumeExternalToolRequest failed:', error);
-      }
-
-      const errorChunk: AgentOSErrorChunk = {
-        type: AgentOSResponseChunkType.ERROR,
-        streamId: streamIdToListen || pendingRequest.streamId,
-        gmiInstanceId:
-          (serviceError.details as any)?.gmiInstanceId ||
-          pendingRequest.gmiInstanceId ||
-          'agentos_facade_resume_error',
-        personaId:
-          (serviceError.details as any)?.personaId || pendingRequest.personaId || 'unknown_persona',
-        isFinal: true,
-        timestamp: new Date().toISOString(),
-        code: serviceError.code.toString(),
-        message: serviceError.message,
-        details: serviceError.details || { name: serviceError.name, stack: serviceError.stack },
-      };
-      yield errorChunk;
-    } finally {
-      try {
-        if (streamIdToListen && registeredBridge) {
-          const activeStreamIds = await this.streamingManager.getActiveStreamIds().catch(() => [] as string[]);
-          if (activeStreamIds.includes(streamIdToListen)) {
-            await this.streamingManager.deregisterClient(streamIdToListen, bridge.id).catch(() => {
-              this.logger.warn('Failed to deregister resume bridge client', {
-                bridgeId: bridge.id,
-                streamId: streamIdToListen,
-              });
-            });
-          }
-        }
-      } finally {
-        bridge.forceClose();
-        await producerCompletion;
-      }
-    }
+  /** Claim the stored request before running registered host functions. @internal */
+  public async *resumeExternalToolRequestWithHandler(
+    pendingRequest: AgentOSPendingExternalToolRequest,
+    run: RunPendingCalls,
+    options: AgentOSResumeExternalToolRequestOptions = {},
+  ): AsyncGenerator<AgentOSResponse, void, undefined> {
+    yield* this.continueTools(pendingRequest, run, options);
   }
 
   /**

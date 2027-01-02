@@ -751,7 +751,7 @@ describe('External tool resume persistence e2e', () => {
 
     const toolCall = {
       id: 'tool-call-memory-search-org-persisted',
-      name: 'memory_search',
+      name: 'search_notes',
       arguments: {
         query: 'keyboard shortcuts',
         scope: 'organization',
@@ -848,10 +848,7 @@ describe('External tool resume persistence e2e', () => {
     await firstAgent.initialize(
       createConfig({
         storageAdapter: firstStorage,
-        standaloneMemory: {
-          memory,
-          tools: true,
-        },
+        tools: { search_notes: { description: 'Search organization notes.', runBy: 'host' } },
       })
     );
 
@@ -900,10 +897,7 @@ describe('External tool resume persistence e2e', () => {
     await secondAgent.initialize(
       createConfig({
         storageAdapter: secondStorage,
-        standaloneMemory: {
-          memory,
-          tools: true,
-        },
+        tools: { search_notes: { description: 'Search organization notes.', runBy: 'host' } },
       })
     );
 
@@ -914,12 +908,20 @@ describe('External tool resume persistence e2e', () => {
     expect(pendingRequest).toMatchObject({
       conversationId: 'conv-persisted-org-restart',
       userId: 'user-1',
-      toolCalls: [expect.objectContaining({ id: toolCall.id, name: 'memory_search' })],
+      toolCalls: [expect.objectContaining({ id: toolCall.id, name: 'search_notes' })],
     });
 
     const resumedChunks = await collectStream(
       resumeExternalToolRequestWithRegisteredTools(secondAgent, pendingRequest!, {
         organizationId: 'org-alpha',
+        externalTools: {
+          search_notes: async (args, context) => {
+            const hits = await memory.recall(args.query, {
+              scope: 'organization', scopeId: context.sessionData?.organizationId, limit: args.limit,
+            });
+            return { success: true, output: { results: hits.map(hit => hit.trace) } };
+          },
+        },
       })
     );
 

@@ -258,7 +258,7 @@ describe('Persona tool lists', () => {
     { toolIds: [], allowed: true },
     { toolIds: ['export_report-v1'], allowed: true },
     { toolIds: ['search_docs'], allowed: false },
-  ])('checks only the list for partial listings and registered calls with toolIds $toolIds', async ({ toolIds, allowed }) => {
+  ])('checks the list before refusing runtime calls in the helpers with toolIds $toolIds', async ({ toolIds, allowed }) => {
     const report = { ...echoTool('export_report'), requiredCapabilities: ['reading'] };
     const execute = vi.spyOn(report, 'execute');
     await start(toolIds, [], { tools: { export_report: report } });
@@ -271,10 +271,12 @@ describe('Persona tool lists', () => {
     const { host, pending, handleToolResult, resumeExternalToolRequest } = registeredCall();
     await consume(processRequestWithRegisteredTools(host, { ...pending, textInput: 'Please help.' }));
     await consume(resumeExternalToolRequestWithRegisteredTools(host, pending));
-    expect(handleToolResult).toHaveBeenCalledWith('stream', 'call', 'export_report',
-      allowed ? { text: 'report' } : null, allowed, allowed ? undefined : expect.stringContaining('toolIds'));
-    expect(resumeExternalToolRequest).toHaveBeenCalledWith(pending, [expect.objectContaining({ isSuccess: allowed })], {});
-    expect(execute).toHaveBeenCalledTimes(allowed ? 2 : 0);
+    const reason = expect.stringContaining(allowed ? 'runs inside the turn' : 'toolIds');
+    expect(handleToolResult).toHaveBeenCalledWith('stream', 'call', 'export_report', null, false, reason);
+    expect(resumeExternalToolRequest).toHaveBeenCalledWith(pending, [
+      expect.objectContaining({ isSuccess: false, errorMessage: reason }),
+    ], {});
+    expect(execute).not.toHaveBeenCalled();
   });
 
   it('returns refusals to both live and resumed registered tool calls under the current policy', async () => {
@@ -320,7 +322,10 @@ describe('Persona tool lists', () => {
     expect(external).toHaveBeenCalledTimes(1);
     allowed = ['export_report'];
     await consume(resumeExternalToolRequestWithRegisteredTools(host, pending));
-    expect(exportReport).toHaveBeenCalledTimes(1);
+    expect(exportReport).not.toHaveBeenCalled();
+    expect(resumeExternalToolRequest).toHaveBeenLastCalledWith(pending, [
+      expect.objectContaining({ isSuccess: false, errorMessage: expect.stringContaining('runs inside the turn') }),
+    ], {});
     expect(getUserSubscription).not.toHaveBeenCalled();
   });
 

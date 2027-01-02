@@ -820,7 +820,7 @@ export class GraphRAGEngine implements IGraphRAGEngine {
 
   async initialize(config: GraphRAGConfig): Promise<void> {
     if (this.isInitialized) {
-      console.warn(`[GraphRAGEngine:${config.engineId}] Re-initializing.`);
+      console.warn('[GraphRAGEngine] Re-initializing.');
       await this.clear();
     }
     this.disposed = false;

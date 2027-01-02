@@ -11,6 +11,7 @@
  */
 
 import { ConversationMessage, MessageRole, createConversationMessage, MessageMetadata } from './ConversationMessage';
+import { AGENTOS_PENDING_EXTERNAL_TOOL_REQUEST_METADATA_KEY as requestKey } from '../../api/types/AgentOSExternalToolRequest';
 import { toolRoundBounds, type ToolRoundBounds } from './toolRounds';
 import { IUtilityAI, SummarizationOptions } from '../../cognition/nlp/ai_utilities/IUtilityAI';
 import { uuidv4 } from '../utils/uuid.js';
@@ -212,6 +213,8 @@ export interface ConversationContextConfig {
   activePersonaId?: string;
 }
 
+const turnRecordKey = '__agentosPausedTurn';
+
 /**
  * @class ConversationContext
  * @description Manages the messages, metadata, and operational state for a single conversation.
@@ -256,6 +259,9 @@ export class ConversationContext {
    * @type {Record<string, any>}
    */
   private sessionMetadata: Record<string, any>;
+
+  // The conversation uses the undefined key. An append-only message uses its own id.
+  #turnRecords = new Map<string | undefined, { live: unknown; stored?: unknown }>();
 
   /**
    * Optional instance of a utility AI service for tasks like summarization.
@@ -337,6 +343,13 @@ export class ConversationContext {
 
     this.utilityAI = this.config.utilityAI; // Use the one from the fully merged config
     this.sessionMetadata = { ...initialMetadata };
+    this.restoreRecord(this.sessionMetadata);
+    for (const message of this.messages) {
+      if (message.metadata && turnRecordKey in message.metadata) {
+        message.metadata = { ...message.metadata };
+        this.restoreRecord(message.metadata, message.id);
+      }
+    }
 
     // Set well-known metadata from config if present
     if (this.config.userId) this.sessionMetadata.userId = this.config.userId;
@@ -353,6 +366,47 @@ export class ConversationContext {
       // Update the effective configuration for this instance
       (this.config as { -readonly [K in keyof Required<ConversationContextConfig>]: Required<ConversationContextConfig>[K] }).enableAutomaticSummarization = false;
     }
+  }
+
+  private restoreRecord(metadata: Record<string, unknown>, messageId?: string): void {
+    const record = metadata[turnRecordKey];
+    if (record !== undefined) this.setTurnRecord(record, record, messageId);
+    delete metadata[turnRecordKey];
+  }
+
+  /** The record to continue in this process. @internal */
+  getTurnRecord(messageId?: string): unknown {
+    return this.#turnRecords.get(messageId)?.live;
+  }
+
+  /** Keep the live record and, when persistence is enabled, the copy for the store. @internal */
+  setTurnRecord(live: unknown, stored?: unknown, messageId?: string): void {
+    // With the conversation's pause over, no message waits for its record either. An append-only row keeps its own.
+    if (live === undefined && messageId === undefined) this.#turnRecords.clear();
+    else if (live === undefined) this.#turnRecords.delete(messageId);
+    else if (messageId === undefined || this.messages.some(message => message.id === messageId)) {
+      this.#turnRecords.set(messageId, { live, stored });
+    }
+  }
+
+  private discardRemovedRecords(): void {
+    if (!this.#turnRecords.size) return;
+    const kept = new Set(this.messages.map(message => message.id));
+    for (const id of this.#turnRecords.keys()) {
+      if (id !== undefined && !kept.has(id)) this.#turnRecords.delete(id);
+    }
+  }
+
+  /** Restore the messages and metadata if a single conversation write fails. @internal */
+  checkpoint(): () => void {
+    const messages = this.messages.map(message => ({ ...message }));
+    const metadata = { ...this.sessionMetadata };
+    const records = new Map(this.#turnRecords);
+    return () => {
+      this.#turnRecords = records;
+      this.messages = messages;
+      this.sessionMetadata = metadata;
+    };
   }
 
   /**
@@ -524,7 +578,9 @@ export class ConversationContext {
     this.messages = [...new Map(preservedMessages.map(item => [item.id, item])).values()];
     this.messages.sort((a,b) => a.timestamp - b.timestamp); // Ensure messages remain sorted
 
+    this.discardRemovedRecords();
     if (!keepMetadata) {
+      this.#turnRecords.delete(undefined);
       const essentialMetadataKeys = ['userId', 'gmiInstanceId', 'activePersonaId', 'currentLanguage', '_lastAccessed'];
       const newMetadata: Record<string, any> = {};
       for(const key of essentialMetadataKeys) {
@@ -574,10 +630,10 @@ export class ConversationContext {
   }
 
   /**
-   * Retrieves all session metadata as a readonly object.
+   * Retrieves the session metadata as a readonly object, without what belongs to the runtime alone.
    *
    * @public
-   * @returns {Readonly<Record<string, any>>} A readonly copy of all session metadata.
+   * @returns {Readonly<Record<string, any>>} A readonly copy of the session metadata.
    */
   public getAllMetadata(): Readonly<Record<string, any>> {
     return Object.freeze({ ...this.sessionMetadata });
@@ -695,6 +751,7 @@ export class ConversationContext {
           // The summary takes the chunk's place. While it was made the history could only grow, so the messages after
           // the chunk, with any recorded meanwhile, stay as they are.
           this.messages = [...messages.slice(0, middleSectionStartIndex), summaryMessage, ...messages.slice(chunkEndIndex)];
+          this.discardRemovedRecords();
           console.log(`ConversationContext: History summarized. New length: ${this.messages.length}.`);
 
           if (this.messages.length > this.config.maxHistoryLengthMessages) {
@@ -800,6 +857,7 @@ export class ConversationContext {
     const cuts = this.trimCuts(this.messages, targetMessageCount);
     if (cuts.headEnd < cuts.tailStart) {
       this.messages = keptByTrim(this.messages, cuts);
+      this.discardRemovedRecords();
     }
 
     console.log(`ConversationContext: History truncated simply. New length: ${this.messages.length}. Target: ${targetMessageCount}.`);
@@ -808,11 +866,31 @@ export class ConversationContext {
   /**
    * Serializes the ConversationContext instance to a JSON-compatible object.
    * The `utilityAI` instance itself is not serialized; its ID might be stored if needed for rehydration.
+   * Metadata that belongs to the runtime alone, such as the record of a paused turn, is left out.
    *
    * @public
    * @returns {object} A plain JavaScript object representing the conversation context.
    */
   public toJSON(): object {
+    return this.snapshot(false);
+  }
+
+  /** Include only the records meant for the conversation store. @internal */
+  public toStored() {
+    return this.snapshot(true);
+  }
+
+  private snapshot(forStore: boolean) {
+    const copy = (metadata: Record<string, any>, messageId?: string) => {
+      const result = { ...metadata };
+      const record = forStore && this.#turnRecords.get(messageId);
+      if (record) {
+        if (record.stored !== undefined) result[turnRecordKey] = record.stored;
+        // A local request can carry the draft in its rationale. It ends with this process.
+        else delete result[requestKey];
+      }
+      return result;
+    };
     // Create a copy of config for serialization, excluding the utilityAI instance
     const serializableConfig = { ...this.config };
     delete (serializableConfig as Partial<ConversationContextConfig>).utilityAI; // Remove instance before stringification
@@ -823,9 +901,13 @@ export class ConversationContext {
     return {
       sessionId: this.sessionId,
       createdAt: this.createdAt,
-      messages: this.messages, // Messages are already plain objects
+      messages: this.messages.map(message => ({
+        ...message,
+        ...((message.metadata || (forStore && this.#turnRecords.has(message.id))) &&
+          { metadata: copy(message.metadata ?? {}, message.id) }),
+      })),
       config: serializableConfig,
-      sessionMetadata: this.sessionMetadata,
+      sessionMetadata: copy(this.sessionMetadata),
     };
   }
 

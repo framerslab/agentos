@@ -17,6 +17,7 @@
  * @module backend/agentos/api/TurnExecutionPipeline
  */
 
+import type { ActiveStreamContext as PipelineStreamContext } from './ExternalToolResultHandler';
 import type { StreamId } from '../../core/streaming/StreamingManager';
 import type { StreamChunkEmitter } from './StreamChunkEmitter';
 import type { AgentOSOrchestratorDependencies } from '../types/OrchestratorConfig';
@@ -33,9 +34,9 @@ import type {
   GMITurnInput,
 } from '../../cognition/substrate/IGMI';
 import { GMIInteractionType } from '../../cognition/substrate/IGMI';
+import { optionalTimeLimitMs } from '../../core/utils/timeLimit.js';
 import { GMIError, GMIErrorCode } from '../../core/utils/errors.js';
 import { withAgentOSSpan } from '../../safety/evaluation/observability/otel';
-import type { GuardrailToolCallGate } from '../../safety/guardrails/guardrailDispatcher';
 import type { TurnPlan } from '../../orchestration/turn-planner/TurnPlanner';
 import {
   executeRollingSummaryPhase,
@@ -43,6 +44,7 @@ import {
 } from './turn-phases/rolling-summary';
 import { executePromptProfilePhase } from './turn-phases/prompt-profile';
 import { executeLongTermMemoryPhase } from './turn-phases/long-term-memory';
+import { wholeTurnText } from './stepText.js';
 import { hostApplicationNote } from './applicationNote';
 import { assembleConversationHistory } from './turn-phases/conversation-history';
 import type { RollingSummaryCompactionConfig, RollingSummaryCompactionResult } from '../../core/conversation/RollingSummaryCompactor';
@@ -73,6 +75,17 @@ import { createContentSafeConsole } from '../../core/logging/contentSafeConsole.
 /** This module's fixed diagnostic origin; no runtime name enters telemetry. */
 const console = createContentSafeConsole('runtime');
 
+/** A turn and each continuation have their own deadline. The clock stops while the host handles the request. */
+export function startTurnTimer(timeoutMs?: number, caller?: AbortSignal) {
+  const delay = optionalTimeLimitMs(timeoutMs);
+  const expiry = new AbortController();
+  const signal = delay === undefined ? caller : caller ? AbortSignal.any([caller, expiry.signal]) : expiry.signal;
+  const timer = delay === undefined ? undefined : setTimeout(() => {
+    expiry.abort(new GMIError(`The turn did not finish within ${timeoutMs} ms.`, GMIErrorCode.TIMEOUT, { timeoutMs }));
+  }, delay);
+  return { signal, expiry, clear: () => clearTimeout(timer) };
+}
+
 /** The conversation metadata key that keeps the explicit users a conversation's compactions summarized. */
 const ROLLING_SUMMARY_CONTRIBUTORS_KEY = 'rollingSummaryContributors';
 
@@ -96,36 +109,8 @@ function rollingSummaryContributors(context: ConversationContext, uptoTimestamp:
   return contributors;
 }
 
-/**
- * Minimal stream context shape, matching the ActiveStreamContext used by
- * the orchestrator and other extracted classes.
- */
-export interface PipelineStreamContext {
-  gmi: IGMI;
-  userId: string;
-  sessionId: string;
-  personaId: string;
-  conversationId: string;
-  organizationId?: string;
-  conversationContext: ConversationContext;
-  userApiKeys?: Record<string, string>;
-  processingOptions?: { preferredModelId?: string; preferredProviderId?: string };
-  languageNegotiation?: any;
-  /**
-   * The output guardrails' tool-call gate the stream's turn runs with, when a guardrail evaluates tool calls; a
-   * continuation of the stream given no gate of its own is judged with it.
-   */
-  toolCallGate?: GuardrailToolCallGate;
-  /** The recall capture the stream announced for its turn; the turn's FINAL_RESPONSE (or its continuation's) carries it. */
-  streamedMemoryRecall?: import('../../cognition/memory/retrieval/recall/capture.js').MemoryRecallCapture;
-  /**
-   * The host's note for the stream's turn (`AgentOSInput.applicationNote`), trimmed; unset when the turn has none. The
-   * stream keeps it, not the GMI, so a continuation of the turn sends it on whatever GMI it runs.
-   */
-  applicationNote?: string;
-  /** Emit internal-only `__guardrailMemoryContext` updates when output guardrails are active on this stream. */
-  emitGuardrailMemory?: boolean;
-}
+/** State shared with the continuation on this stream. */
+export type { PipelineStreamContext };
 
 /**
  * Result of the pre-LLM turn preparation pipeline.
@@ -152,12 +137,6 @@ export interface PreparedTurnContext {
   longTermMemoryPolicy: ResolvedLongTermMemoryPolicy | null;
   /** Whether the turn was planned with a degraded/fallback path. */
   lifecycleDegraded: boolean;
-  /** Long-term memory feedback payload (for recording feedback after the turn). */
-  longTermMemoryFeedbackPayload: any;
-  /** Long-term memory retrieval diagnostics. */
-  longTermMemoryRetrievalDiagnostics: any;
-  /** The user query text used for long-term memory retrieval. */
-  longTermMemoryQueryText: string | undefined;
 }
 
 /**
@@ -482,7 +461,6 @@ export class TurnExecutionPipeline {
     }
 
     (gmiInput.metadata ??= {} as any).organizationId = organizationIdForMemory ?? null;
-    (gmiInput.metadata as any).longTermMemoryPolicy = longTermMemoryPolicy;
 
     // -------------------------------------------------------------------
     // Phase 8: Inbound message persistence
@@ -543,99 +521,15 @@ export class TurnExecutionPipeline {
         ? input.options.customFlags.mode.trim()
         : currentPersonaId;
 
-    const rollingSummaryPhase = await executeRollingSummaryPhase({
-      conversationContext,
-      modeForRouting,
-      streamId: agentOSStreamId,
-      rollingSummaryCompactionConfig: this.config.rollingSummaryCompactionConfig,
-      rollingSummaryCompactionProfilesConfig: this.config.rollingSummaryCompactionProfilesConfig,
-      rollingSummarySystemPrompt: this.config.rollingSummarySystemPrompt,
-      rollingSummaryStateKey: this.config.rollingSummaryStateKey,
-      modelProviderManager: this.dependencies.modelProviderManager,
-      signal,
-    });
+    const metadata: NonNullable<GMITurnInput['metadata']> = gmiInput.metadata ??= {};
+    metadata.mode = modeForRouting;
+    if (this.config.enableConversationalPersistence) metadata.inputMessageId = conversationContext?.getLastMessage?.()?.id;
+    streamContext.preparedInput = gmiInput;
     const {
-      result: rollingSummaryResult,
-      profileId: rollingSummaryProfileId,
-      configForTurn: rollingSummaryConfigForTurn,
-    } = rollingSummaryPhase;
-    const rollingSummaryEnabled = rollingSummaryPhase.enabled;
-    const rollingSummaryText = rollingSummaryPhase.summaryText;
-
-    if (!gmiInput.metadata) {
-      gmiInput.metadata = {};
-    }
-    (gmiInput.metadata as any).rollingSummary =
-      rollingSummaryEnabled && rollingSummaryText
-        ? { text: rollingSummaryText, json: rollingSummaryResult?.summaryJson ?? undefined }
-        : null;
-
-    // -------------------------------------------------------------------
-    // Phase 10: Prompt-profile routing
-    // -------------------------------------------------------------------
-    const promptProfileSelection = executePromptProfilePhase({
-      conversationContext,
-      promptProfileConfig: this.config.promptProfileConfig,
-      modeForRouting,
-      gmiInput,
-      didCompact: Boolean(rollingSummaryResult?.didCompact),
-    });
-
-    (gmiInput.metadata as any).promptProfile = promptProfileSelection
-      ? {
-          id: promptProfileSelection.presetId,
-          systemInstructions: promptProfileSelection.systemInstructions,
-          reason: promptProfileSelection.reason,
-        }
-      : null;
-
-    // The turn's scope ids and recorder for the standalone retriever and the rolling-summary sink, from the GMI's
-    // learner session, asked once and before the GMI prepares the turn, by the session's own rule, so a turn of another
-    // user or organization reads the same here and in the GMI. Undefined on a GMI with no learner session, or one that
-    // names no scope ids: the retriever and the sink then read and file under the plain ids, as with no learning layer.
-    const turnLearning = this.turnLearningOf(gmi, input, gmiInput, organizationIdForMemory, streamContext.conversationId);
-
-    // -------------------------------------------------------------------
-    // Phase 11: Long-term memory retrieval
-    // -------------------------------------------------------------------
-    const longTermMemoryPhase = await executeLongTermMemoryPhase({
-      conversationContext,
-      longTermMemoryRetriever: this.dependencies.longTermMemoryRetriever,
-      longTermMemoryPolicy,
-      gmiInput,
-      streamId: agentOSStreamId,
-      userId: streamContext.userId,
-      organizationId: organizationIdForMemory,
-      conversationId: streamContext.conversationId,
-      personaId: currentPersonaId,
-      modeForRouting,
-      recallConfig: this.config.longTermMemoryRecall,
-      didCompact: Boolean(rollingSummaryResult?.didCompact),
-      turnScopes: turnLearning?.scopes,
-    });
-    const longTermMemoryContextText = longTermMemoryPhase.contextText;
-    const longTermMemoryRetrievalDiagnostics = longTermMemoryPhase.diagnostics;
-    const longTermMemoryFeedbackPayload = longTermMemoryPhase.feedbackPayload;
-    const longTermMemoryShouldReview = longTermMemoryPhase.shouldReview;
-    const longTermMemoryReviewReason = longTermMemoryPhase.reviewReason;
-
-    (gmiInput.metadata as any).longTermMemoryContext =
-      typeof longTermMemoryContextText === 'string' && longTermMemoryContextText.length > 0
-        ? longTermMemoryContextText
-        : null;
-
-    // --- Conversation history assembly ---
-    const historyForPrompt = assembleConversationHistory({
-      conversationContext,
-      gmiInput,
-      rollingSummaryEnabled,
-      rollingSummaryResult,
-      rollingSummaryText,
-      rollingSummaryConfigForTurn,
-    });
-    if (historyForPrompt) {
-      (gmiInput.metadata as any).conversationHistoryForPrompt = historyForPrompt;
-    }
+      rollingSummaryEnabled, rollingSummaryResult, rollingSummaryProfileId, promptProfileSelection,
+      turnLearning, longTermMemoryContextText, longTermMemoryRetrievalDiagnostics,
+      longTermMemoryShouldReview, longTermMemoryReviewReason,
+    } = await this.preparePrompt(agentOSStreamId, streamContext, gmiInput, longTermMemoryPolicy, signal);
 
     // -------------------------------------------------------------------
     // Phase 12: Metadata persistence, memory sink, metadata chunk emission
@@ -784,14 +678,146 @@ export class TurnExecutionPipeline {
       organizationIdForMemory,
       longTermMemoryPolicy,
       lifecycleDegraded,
-      longTermMemoryFeedbackPayload,
-      longTermMemoryRetrievalDiagnostics,
-      // The text the retrieval read when the retriever reports none: a
-      // multimodal turn as its text, with no image data.
-      longTermMemoryQueryText:
-        typeof (longTermMemoryRetrievalDiagnostics as any)?.queryText === 'string'
-          ? ((longTermMemoryRetrievalDiagnostics as any).queryText as string)
-          : turnContentText(gmiInput.content),
+    };
+  }
+
+  /** Record one answer for the retrieval that supplied the completed turn. */
+  async recordRetrievalFeedback(stream: PipelineStreamContext, reply: string | null | undefined): Promise<void> {
+    const retriever = this.dependencies.longTermMemoryRetriever;
+    if (!stream.retrievalFeedback || !retriever?.recordRetrievalFeedback) return;
+    const responseText = wholeTurnText(stream.preparedInput?.metadata?.pausedTurn, reply ?? '');
+    if (!responseText.trim()) return;
+    try {
+      await retriever.recordRetrievalFeedback({ ...stream.retrievalFeedback, responseText });
+    } catch (error) {
+      console.warn('Retrieval feedback could not be recorded.', error);
+    }
+  }
+
+  /** Builds the prompt for a new turn or a recovered turn. A recovery reads the existing summary. */
+  async preparePrompt(
+    agentOSStreamId: StreamId,
+    streamContext: PipelineStreamContext,
+    gmiInput: GMITurnInput,
+    longTermMemoryPolicy: ResolvedLongTermMemoryPolicy | null =
+      streamContext.conversationContext.getMetadata(LONG_TERM_MEMORY_POLICY_METADATA_KEY) ?? DEFAULT_LONG_TERM_MEMORY_POLICY,
+    signal?: AbortSignal,
+  ) {
+    const { conversationContext, gmi, personaId: currentPersonaId, organizationId: organizationIdForMemory } = streamContext;
+    const modeForRouting = gmiInput.metadata?.mode ?? currentPersonaId;
+    gmiInput.metadata ??= {};
+    const paused = gmiInput.metadata.pausedTurn;
+    if (paused?.appendOnlyPrompt) longTermMemoryPolicy = paused.appendOnlyPrompt.policy;
+    gmiInput.metadata.longTermMemoryPolicy = longTermMemoryPolicy;
+    const rollingSummaryPhase = await executeRollingSummaryPhase({
+      conversationContext,
+      modeForRouting,
+      streamId: agentOSStreamId,
+      rollingSummaryCompactionConfig: this.config.rollingSummaryCompactionConfig,
+      rollingSummaryCompactionProfilesConfig: this.config.rollingSummaryCompactionProfilesConfig,
+      rollingSummarySystemPrompt: this.config.rollingSummarySystemPrompt,
+      rollingSummaryStateKey: this.config.rollingSummaryStateKey,
+      modelProviderManager: this.dependencies.modelProviderManager,
+      signal,
+      resume: paused,
+    });
+    if (!paused && this.dependencies.conversationManager.appendOnlyPersistence) {
+      gmiInput.metadata.appendOnlyPrompt = {
+        policy: longTermMemoryPolicy,
+        summaryState: conversationContext?.getMetadata(this.config.rollingSummaryStateKey),
+      };
+    }
+    const {
+      result: rollingSummaryResult,
+      profileId: rollingSummaryProfileId,
+      configForTurn: rollingSummaryConfigForTurn,
+    } = rollingSummaryPhase;
+    const rollingSummaryEnabled = rollingSummaryPhase.enabled;
+    const rollingSummaryText = rollingSummaryPhase.summaryText;
+
+    gmiInput.metadata.rollingSummary =
+      rollingSummaryEnabled && rollingSummaryText
+        ? { text: rollingSummaryText, json: rollingSummaryResult?.summaryJson ?? undefined }
+        : null;
+
+    // -------------------------------------------------------------------
+    // Phase 10: Prompt-profile routing
+    // -------------------------------------------------------------------
+    // The turn already advanced the router when it first chose its prompt.
+    const promptProfileSelection = paused ? null : executePromptProfilePhase({
+      conversationContext,
+      promptProfileConfig: this.config.promptProfileConfig,
+      modeForRouting,
+      gmiInput,
+      didCompact: Boolean(rollingSummaryResult?.didCompact),
+    });
+
+    gmiInput.metadata.promptProfile = paused ? paused.promptProfile : promptProfileSelection
+      ? {
+          id: promptProfileSelection.presetId,
+          systemInstructions: promptProfileSelection.systemInstructions,
+          reason: promptProfileSelection.reason,
+        }
+      : null;
+
+    // The turn's scope ids and recorder for the standalone retriever and the rolling-summary sink, from the GMI's
+    // learner session, asked once and before the GMI prepares the turn, by the session's own rule, so a turn of another
+    // user or organization reads the same here and in the GMI. Undefined on a GMI with no learner session, or one that
+    // names no scope ids: the retriever and the sink then read and file under the plain ids, as with no learning layer.
+    const turnLearning = this.turnLearningOf(gmi, streamContext, gmiInput, organizationIdForMemory, streamContext.conversationId);
+
+    // -------------------------------------------------------------------
+    // Phase 11: Long-term memory retrieval
+    // -------------------------------------------------------------------
+    const longTermMemoryPhase = await executeLongTermMemoryPhase({
+      conversationContext,
+      longTermMemoryRetriever: this.dependencies.longTermMemoryRetriever,
+      longTermMemoryPolicy,
+      gmiInput,
+      streamId: agentOSStreamId,
+      userId: streamContext.userId,
+      organizationId: organizationIdForMemory,
+      conversationId: streamContext.conversationId,
+      personaId: currentPersonaId,
+      modeForRouting,
+      recallConfig: this.config.longTermMemoryRecall,
+      didCompact: Boolean(rollingSummaryResult?.didCompact),
+      turnScopes: turnLearning?.scopes,
+    });
+    const longTermMemoryContextText = longTermMemoryPhase.contextText;
+    const longTermMemoryRetrievalDiagnostics = longTermMemoryPhase.diagnostics;
+    const { feedbackPayload } = longTermMemoryPhase;
+    streamContext.retrievalFeedback = feedbackPayload === undefined ? undefined : {
+      feedbackPayload,
+      queryText: typeof longTermMemoryRetrievalDiagnostics?.queryText === 'string'
+        ? longTermMemoryRetrievalDiagnostics.queryText : turnContentText(gmiInput.content),
+    };
+    const longTermMemoryShouldReview = longTermMemoryPhase.shouldReview;
+    const longTermMemoryReviewReason = longTermMemoryPhase.reviewReason;
+
+    gmiInput.metadata.longTermMemoryContext =
+      typeof longTermMemoryContextText === 'string' && longTermMemoryContextText.length > 0
+        ? longTermMemoryContextText
+        : null;
+
+    // --- Conversation history assembly ---
+    const historyForPrompt = assembleConversationHistory({
+      conversationContext,
+      gmiInput,
+      rollingSummaryEnabled,
+      rollingSummaryResult,
+      rollingSummaryText,
+      rollingSummaryConfigForTurn,
+    });
+    gmiInput.metadata.recalled = Boolean(longTermMemoryContextText);
+    if (historyForPrompt) {
+      gmiInput.metadata.conversationHistoryForPrompt = historyForPrompt;
+    }
+
+    return {
+      rollingSummaryEnabled, rollingSummaryResult, rollingSummaryProfileId, promptProfileSelection,
+      turnLearning, longTermMemoryContextText, longTermMemoryRetrievalDiagnostics,
+      longTermMemoryShouldReview, longTermMemoryReviewReason,
     };
   }
 
@@ -802,7 +828,7 @@ export class TurnExecutionPipeline {
    */
   private turnLearningOf(
     gmi: IGMI,
-    input: AgentOSInput,
+    input: Pick<AgentOSInput, 'userId'>,
     gmiInput: GMITurnInput,
     organizationId: string | undefined,
     conversationId: string,

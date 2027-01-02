@@ -752,8 +752,8 @@ export class ParallelGuardrailDispatcher {
    * A SANITIZE is applied as a BLOCK, since a tool call cannot be rewritten; a
    * BLOCK ends the stream with the verdict in place of the chunk. Services
    * without the flag never receive a tool-call chunk. A block that withholds
-   * an actionable call (`executionMode: 'external'`), on its chunk or, in hold
-   * mode, on the text before it, names the call ids in the verdict's
+   * an actionable call (`executionMode: 'external'`), on its chunk or on
+   * the text before it, names the call ids in the verdict's
    * `toolCallIds`.
    *
    * A BLOCK in either phase terminates the stream immediately with an error
@@ -1812,7 +1812,7 @@ export class ParallelGuardrailDispatcher {
         }
 
         // Actionable TOOL_CALL_REQUEST chunks always judge the full preceding draft (independently of `held`) before forwarding.
-        if (hold && isActionableToolCallRequestChunk(chunk)) {
+        if ((activeOutputServices.length || options.onToolPause) && isActionableToolCallRequestChunk(chunk)) {
           if (bufferState === 'MicroBuffering' || bufferState === 'PreflightPending') {
             bufferState = 'HoldingForFinal';
           }
@@ -1849,16 +1849,16 @@ export class ParallelGuardrailDispatcher {
               yield* blockedOutput(context, verdict.evaluation, options);
               return;
             }
+            const released = verdict.sanitized ? finalTextOf(verdict.chunk) ?? '' : text;
             if (verdict.sanitized && !currentDraftStreamed && held.length > 0) {
-              held = [{ ...(held[0] as any), textDelta: finalTextOf(verdict.chunk) ?? '' }];
+              held = [{ ...(held[0] as any), textDelta: released }];
             }
             if (held.length > 0) {
               markStreamed(false);
               for (const h of held) yield h;
             }
-            priorStreamedPreambleText += verdict.sanitized && !currentDraftStreamed
-              ? (finalTextOf(verdict.chunk) ?? '')
-              : text;
+            await options.onToolPause?.(chunk.streamId, released);
+            priorStreamedPreambleText += currentDraftStreamed ? text : released;
             toolBoundaryResetOccurred = true;
             held = [];
             stepDraftText = '';
@@ -1869,6 +1869,7 @@ export class ParallelGuardrailDispatcher {
             yield currentChunk;
             continue;
           }
+          await options.onToolPause?.(chunk.streamId, '');
           toolBoundaryResetOccurred = true;
           currentDraftStreamed = false;
           currentDraftMicroBufferExceeded = false;

@@ -95,6 +95,10 @@ class StubOrchestrator {
 
   public async waitForTurnCompletion(): Promise<void> {}
 
+  public isStreamBlocked(): boolean { return false; }
+
+  public async clearForHost(): Promise<void> {}
+
   /** The continuation after an external tool: the test prepares the stream's chunks itself, as the fake sends them at registration. */
   public async orchestrateToolResults(): Promise<void> {
     this.callCount += 1;
@@ -618,7 +622,7 @@ describe('AgentOS.processRequest output guards and tool calls', () => {
     const guard = toolCallGuard({ action: GuardrailAction.FLAG, reason: 'a shell command', reasonCode: 'SHELL' });
     const execute = vi.fn();
     const responses = await runAsHost(turnThatCallsATool('stream-tool-flag', guard), execute);
-    expect(guard.seen.map((c) => c.type)).toEqual([AgentOSResponseChunkType.TOOL_CALL_REQUEST]);
+    expect(guard.seen.map((c) => c.type)).toEqual([AgentOSResponseChunkType.TOOL_CALL_REQUEST, AgentOSResponseChunkType.FINAL_RESPONSE]);
     expect((guard.seen[0] as AgentOSToolCallRequestChunk).toolCalls).toEqual([SHELL_CALL]);
     expect(execute).toHaveBeenCalledTimes(1);
     expect(execute).toHaveBeenCalledWith(SHELL_CALL);
@@ -683,7 +687,7 @@ describe('AgentOS.processRequest output guards and tool calls', () => {
     const guard = textOnlyGuard();
     const execute = vi.fn();
     const responses = await runAsHost(turnThatCallsATool('stream-tool-text-guard', guard), execute);
-    expect(guard.seen.map((c) => c.type)).toEqual([AgentOSResponseChunkType.TEXT_DELTA]);
+    expect(guard.seen.map((c) => c.type)).toEqual([AgentOSResponseChunkType.TEXT_DELTA, AgentOSResponseChunkType.FINAL_RESPONSE]);
     expect(execute).toHaveBeenCalledTimes(1);
     expect(responses.map((r) => r.type)).toEqual([AgentOSResponseChunkType.TEXT_DELTA, AgentOSResponseChunkType.TOOL_CALL_REQUEST]);
   });
@@ -699,8 +703,8 @@ describe('AgentOS.processRequest output guards and tool calls', () => {
     const out: AgentOSResponse[] = [];
     const context = { userId: 'user-1', sessionId: 'session-1' };
     for await (const chunk of wrapOutputGuardrails([text, tools], context, turn(), { streamId })) out.push(chunk);
-    expect(text.seen.map((c) => c.type)).toEqual([AgentOSResponseChunkType.TEXT_DELTA]);
-    expect(tools.seen.map((c) => c.type)).toEqual([AgentOSResponseChunkType.TOOL_CALL_REQUEST]);
+    expect(text.seen.map((c) => c.type)).toEqual([AgentOSResponseChunkType.TEXT_DELTA, AgentOSResponseChunkType.FINAL_RESPONSE]);
+    expect(tools.seen.map((c) => c.type)).toEqual([AgentOSResponseChunkType.TOOL_CALL_REQUEST, AgentOSResponseChunkType.FINAL_RESPONSE]);
     expect(out.map((r) => r.type)).toEqual([AgentOSResponseChunkType.TEXT_DELTA, AgentOSResponseChunkType.TOOL_CALL_REQUEST]);
   });
 });

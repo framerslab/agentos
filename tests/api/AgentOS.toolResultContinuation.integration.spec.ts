@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { SessionTurns } from '../../src/api/runtime/sessionTurns';
 import { AgentOS, type AgentOSConfig } from '../../src/api/AgentOS';
 import type { AgentOSInput } from '../../src/api/types/AgentOSInput';
 import { AGENTOS_PENDING_EXTERNAL_TOOL_REQUEST_METADATA_KEY } from '../../src/api/types/AgentOSExternalToolRequest';
@@ -1888,29 +1889,10 @@ describe('AgentOS tool-result continuations', () => {
   });
 
   it.each(['stream setup', 'GMI acquisition'] as const)(
-    'refuses the turn if a continuation takes the pause while the turn waits for %s',
+    'keeps the turn ahead of a continuation that arrives during %s',
     async (stage) => {
-      const store = { loadWindows: vi.fn(async () => ({})), saveWindow: vi.fn(async () => undefined) };
-      const rt = await runtime(`conv-continuation-wins-${stage}`, {
-        taskOutcomeTelemetryStore: store,
-        orchestratorConfig: {
-          taskOutcomeTelemetry: { enabled: true, scope: 'global', alertMinSamples: 1 },
-          adaptiveExecution: { enabled: true, minSamples: 1 },
-        },
-      });
-      rt.useGmi(replyGmi({ isFinal: true, responseText: TEXTS.reply4 }));
-      await collect(rt.agentos.processRequest(rt.input));
-      const kpi = (rt.agentos as any).agentOSOrchestrator.telemetry;
-      const before = kpi.getCurrentKpi({});
-      expect(before).toMatchObject({ sampleCount: 1 });
-      const writes = store.saveWindow.mock.calls.length;
-
+      const rt = await runtime(`conv-turn-first-${stage}`);
       const host = hostToolGmi();
-      const producer = operationBarrier();
-      host.handleToolResult.mockImplementationOnce(async () => {
-        await producer.wait();
-        return { isFinal: true, responseText: TEXTS.done };
-      });
       const { request } = await rt.pauseOnRead(host);
       rt.useGmi(replyGmi({ isFinal: true, responseText: TEXTS.reply4 }));
       const barrier = operationBarrier();
@@ -1938,28 +1920,18 @@ describe('AgentOS tool-result continuations', () => {
         await Promise.race([barrier.entered, next.then(() => {
           throw new Error('The turn ended before reaching the test barrier.');
         })]);
-        const reading = collectWithin(rt.agentos.handleToolResults(request.streamId, [READ_RESULT]), 'the held continuation');
-        continuation = reading;
-        await Promise.race([producer.entered, reading.then(() => {
-          throw new Error('The continuation ended before reaching the test barrier.');
-        })]);
-        const acquisitions = acquisition.mock.calls.length;
+        const enter = vi.spyOn(SessionTurns.prototype, 'enter');
+        continuation = collectWithin(rt.agentos.handleToolResults(request.streamId, [READ_RESULT]), 'the held continuation');
+        await vi.waitFor(() => expect(enter).toHaveBeenCalledOnce());
         barrier.release();
-        if (stage === 'stream setup') {
-          await expect(next).rejects.toMatchObject({ code: 'SYS_INVALID_STATE' });
-          expect(acquisition).toHaveBeenCalledTimes(acquisitions);
-        } else {
-          const chunks = await next;
-          expect(chunks.at(-1)).toMatchObject({ type: AgentOSResponseChunkType.ERROR, code: 'SYS_INVALID_STATE' });
-        }
-        expect(kpi.getCurrentKpi({})).toEqual({ ...before, timestamp: expect.any(String) });
-        expect(store.saveWindow).toHaveBeenCalledTimes(writes);
+        expect((await next).at(-1)).toMatchObject({ finalResponseText: TEXTS.reply4 });
+        expect(await continuation).toMatchObject([{ code: 'SYS_INVALID_STATE' }]);
+        expect(host.handleToolResult).not.toHaveBeenCalled();
         expect(rt.context.getAllMessages().filter((message) => message.role === 'user').map((message) => message.content))
-          .toEqual([rt.input.textInput, rt.input.textInput]);
+          .toEqual([rt.input.textInput, TEXTS.question4]);
       } finally {
         barrier.release();
         await next.catch(() => undefined);
-        producer.release();
         await continuation;
       }
     },
@@ -2182,7 +2154,7 @@ describe('AgentOS tool-result continuations', () => {
     },
   );
 
-  it("a continuation whose next pause the store refuses to save ends its stream and answers that pause's calls as not run", async () => {
+  it("a continuation rolls back its next pause when the store refuses the save", async () => {
     const host = hostToolGmi({ isFinal: false, responseText: 'Now I write the file.', toolCalls: [WRITE_CALL] });
     const rt = await runtime('conv-unsaved-next-pause');
     const { request } = await rt.pauseOnRead(host);
@@ -2210,9 +2182,8 @@ describe('AgentOS tool-result continuations', () => {
     const streamingManager = (rt.agentos as any).streamingManager;
     expect(await streamingManager.getActiveStreamIds()).not.toContain(request.streamId);
     expect(await rt.pending()).toBeNull();
-    const writeAnswers = answersOf(rt.context, WRITE_CALL.id);
-    expect(writeAnswers).toHaveLength(1);
-    expect(String(writeAnswers[0]?.content)).toContain('EXTERNAL_TOOL_NOT_RUN');
+    expect(answersOf(rt.context, WRITE_CALL.id)).toHaveLength(0);
+    expect(rt.context.getAllMessages().some(m => m.tool_calls?.some(call => call.id === WRITE_CALL.id))).toBe(false);
 
     // the store is back for the next turn, which sends the model no call without its result
     storeDown = false;
@@ -2223,7 +2194,7 @@ describe('AgentOS tool-result continuations', () => {
     expect(unansweredToolCallIds(promptCalls[0] ?? [])).toEqual([]);
   });
 
-  it("a turn whose pause the store refuses to save answers the pause's calls as not run, so the next turn sends no call without its result", async () => {
+  it("a turn rolls back an unsaved pause before the next turn reads the history", async () => {
     const rt = await runtime('conv-unsaved-turn-pause');
     rt.useGmi(hostToolGmi());
     // the store goes down when it is asked to keep the turn's pause for READ_CALL, and stays down until the next turn
@@ -2242,13 +2213,12 @@ describe('AgentOS tool-result continuations', () => {
 
     const turn = await collect(rt.agentos.processRequest(rt.input));
 
-    // the turn ends with an error before the host is asked for the call, and the conversation answers the call
+    // the turn ends with an error before the host is asked for the call
     expect(turn.some((r) => r.type === AgentOSResponseChunkType.ERROR)).toBe(true);
     expect(turn.some((r) => isActionableToolCallRequestChunk(r))).toBe(false);
     expect(await rt.pending()).toBeNull();
-    const readAnswers = answersOf(rt.context, READ_CALL.id);
-    expect(readAnswers).toHaveLength(1);
-    expect(String(readAnswers[0]?.content)).toContain('EXTERNAL_TOOL_NOT_RUN');
+    expect(answersOf(rt.context, READ_CALL.id)).toHaveLength(0);
+    expect(rt.context.getAllMessages().some(m => m.tool_calls?.some(call => call.id === READ_CALL.id))).toBe(false);
 
     // the store is back for the next turn, which sends the model no call without its result
     storeDown = false;
@@ -2523,30 +2493,19 @@ describe('AgentOS tool-result continuations', () => {
     }
 
     it.each([NOTES_PERSONA.id, TRAVEL_PERSONA.id])(
-      'keeps the paused GMI and its conversation metadata when %s access resolves during a continuation',
+      'finishes the turn checking %s access before the old pause can continue',
       async (selectedPersonaId) => {
         const rt = await sharedSessionRuntime({ orchestratorConfig: { enableConversationalPersistence: false } }, [
           REPLIES[0]!,
-          { text: NOTES_REPLY },
+          { text: TRAVEL_REPLY },
         ]);
-        const { request, saved } = await rt.pauseNotesTurn();
-        const gmi = rt.manager.getGMIByInstanceId(saved.gmiInstanceId);
-        expect(gmi).toBeDefined();
-        const context = await rt.agentos.getConversationHistory(NOTES_CONVERSATION, 'user-1');
-        expect(context).not.toBeNull();
+        const { request } = await rt.pauseNotesTurn();
         const access = operationBarrier();
         vi.spyOn(rt.manager as unknown as { userMeetsPersonaTier(): Promise<boolean> }, 'userMeetsPersonaTier')
           .mockImplementationOnce(async () => {
             await access.wait();
             return true;
           });
-        const deactivation = vi.spyOn(rt.manager, 'deactivateGMIForSession');
-        const producer = operationBarrier();
-        const handleResults = GMI.prototype.handleToolResults;
-        vi.spyOn(GMI.prototype, 'handleToolResults').mockImplementationOnce(async function (this: GMI, ...args) {
-          await producer.wait();
-          return handleResults.apply(this, args);
-        });
         const next = collectWithin(rt.agentos.processRequest({
           userId: 'user-1',
           sessionId: 'session-shared',
@@ -2560,33 +2519,18 @@ describe('AgentOS tool-result continuations', () => {
           await Promise.race([access.entered, next.then(() => {
             throw new Error('The turn ended before checking persona access.');
           })]);
-          const reading = collectWithin(
-            rt.agentos.handleToolResults(request.streamId, [READ_RESULT]),
-            'the continuation producing its reply',
-          );
-          continuing = reading;
-          await Promise.race([producer.entered, reading.then(() => {
-            throw new Error('The continuation ended before taking the tool results.');
-          })]);
-
+          const enter = vi.spyOn(SessionTurns.prototype, 'enter');
+          continuing = collectWithin(rt.agentos.handleToolResults(request.streamId, [READ_RESULT]), 'the late continuation');
+          await vi.waitFor(() => expect(enter).toHaveBeenCalledOnce());
           access.release();
-          const refused = await next;
-          expect(refused.at(-1)).toMatchObject({ type: AgentOSResponseChunkType.ERROR, code: 'SYS_INVALID_STATE' });
-          expect(deactivation).not.toHaveBeenCalled();
-          expect(rt.manager.getGMIByInstanceId(saved.gmiInstanceId)).toBe(gmi);
-          expect(context?.getMetadata('preferredModelId')).toBeUndefined();
+          expect((await next).find(isActionableToolCallRequestChunk)).toMatchObject({ personaId: selectedPersonaId });
+          expect(await continuing).toMatchObject([{ code: 'SYS_INVALID_STATE' }]);
+          expect(rt.promptCalls).toHaveLength(2);
         } finally {
           access.release();
           await next.catch(() => undefined);
-          producer.release();
           await continuing;
         }
-        const continued = await continuing;
-        expect(continued?.at(-1)).toMatchObject({
-          type: AgentOSResponseChunkType.FINAL_RESPONSE,
-          finalResponseText: NOTES_REPLY,
-          gmiInstanceId: saved.gmiInstanceId,
-        });
       },
     );
 

@@ -682,6 +682,16 @@ export class SqlSpendMeter implements ISpendMeter {
         );
         if (!row) return { status: 'not_found' };
         if (stale(row)) return { status: 'already_settled', state: 'released' };
+        if (req.continuationTotal) {
+          if (row.state === 'consumed' && req.outcome === 'consumed') {
+            const targetAttempt = named ?? num(row.attempts);
+            await trx.run(
+              `UPDATE ${reservations} SET usage_json = ? WHERE operation_id = ? AND state = 'consumed' AND attempts = ?`,
+              [JSON.stringify(req.continuationTotal), req.operationId, targetAttempt],
+            );
+          }
+          return { status: 'already_settled', state: row.state };
+        }
         const move = transition(row.state, req.outcome);
         if (!move) return { status: 'already_settled', state: row.state };
         const reservation = num(row.units);
