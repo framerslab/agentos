@@ -162,6 +162,7 @@ async function readMatchingSseReply(response, method, expectedId) {
   const decoder = new TextDecoder();
   let totalBytes = 0;
   let buffer = '';
+  let pendingCr = false;
   const extractFromEvent = (rawEvent) => {
     const data = rawEvent
       .split('\n')
@@ -184,7 +185,17 @@ async function readMatchingSseReply(response, method, expectedId) {
           `battle.training MCP ${method} response exceeded ${MAX_RESPONSE_BYTES} bytes`,
         );
       }
-      buffer += decoder.decode(value, { stream: true }).replace(/\r\n?/g, '\n');
+      let chunk = decoder.decode(value, { stream: true });
+      if (pendingCr) {
+        if (chunk.startsWith('\n')) chunk = chunk.slice(1);
+        buffer += '\n';
+        pendingCr = false;
+      }
+      if (chunk.endsWith('\r')) {
+        pendingCr = true;
+        chunk = chunk.slice(0, -1);
+      }
+      buffer += chunk.replace(/\r\n?/g, '\n');
       let sep;
       while ((sep = buffer.indexOf('\n\n')) !== -1) {
         const rawEvent = buffer.slice(0, sep);
@@ -196,7 +207,13 @@ async function readMatchingSseReply(response, method, expectedId) {
         }
       }
     }
-    buffer += decoder.decode().replace(/\r\n?/g, '\n');
+    let tail = decoder.decode();
+    if (pendingCr) {
+      if (tail.startsWith('\n')) tail = tail.slice(1);
+      buffer += '\n';
+      pendingCr = false;
+    }
+    buffer += tail.replace(/\r\n?/g, '\n');
     if (buffer.trim()) {
       const matched = extractFromEvent(buffer);
       if (matched) return matched;
