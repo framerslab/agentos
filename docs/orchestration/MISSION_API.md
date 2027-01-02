@@ -198,6 +198,19 @@ const outer = new AgentGraph({ input: z.object({ city: z.string() }), scratch: z
   .compile({ deps });
 ```
 
+## Moving from PlanningEngine
+
+`PlanningEngine` was deprecated in 0.27.1 and has been removed.
+
+| Before | Now |
+|---|---|
+| `generatePlan(goal)` | `.planner({ style: 'llm' })`, then `explain()` for the steps |
+| `runAutonomousLoop(goal)` | `.planner({ style: 'llm' })`, then `stream()` |
+| `executeStep(step)` | [`workflow()`](./WORKFLOW_DSL.md) for steps you write yourself, or `.planner({ plan })` |
+| `requireApprovalFor`, `onApprovalRequired` | A `humanNode` placed with [`.anchor()`](#anchorid-node-constraints) |
+| `saveCheckpoint()`, `restoreCheckpoint()` | The mission's `checkpointStore` and [`resume()`](#resuming-a-run) |
+| `refinePlan()`, `reflect()` | [`MissionPlanner`](./MISSION_PLANNER.md), which scores several graphs and refines the one it picks before it runs |
+
 ## See Also
 
 - [MissionPlanner](./MISSION_PLANNER.md) — a standalone planner for candidate graphs

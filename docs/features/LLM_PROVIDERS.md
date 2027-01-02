@@ -495,7 +495,7 @@ AGENTOS_KEY_POOL_STRATEGY_OPENAI=ordered
 | `gpt-6.3-astra` | 1.05M | Yes | Yes | $8.00 / $0.40 / $40.00 | Default OpenAI text model and judge. The fallback chain also uses it on OpenAI and OpenRouter. |
 | `gpt-6.3-astra-healthcare` | 1.05M | Yes | Yes | $8.00 / $0.40 / $40.00 | Select explicitly with `model: 'gpt-6.3-astra-healthcare'`. |
 | `gpt-6.2-astra` | 1.05M | Yes | Yes | $8.00 / $0.40 / $40.00 | Previous Astra generation |
-| `gpt-6.2-sol` | 1.05M | Yes | Yes | $2.00 / $0.10 / $10.00 | The default for general work through Requesty and Opper, and in the deprecated `PlanningEngine` and `StructuredOutputManager`. Always reasons. |
+| `gpt-6.2-sol` | 1.05M | Yes | Yes | $2.00 / $0.10 / $10.00 | The default for general work through Requesty and Opper. Always reasons. |
 | `gpt-6.1-terra` | 1.05M | Yes | Yes | $1.00 / $0.05 / $5.00 | |
 | `gpt-6-luna` | 1.05M | Yes | Yes | $0.10 / $0.01 / $0.50 | The cheapest current model, for small, high-volume jobs, and AgentOS's cheap default. Answers a simple prompt without a setting; on a harder one it reasons, and its reasoning counts against `maxTokens`: a call with a small cap passes `effort: 'low'` and leaves room. |
 | `gpt-6-astra` | 1.05M | Yes | Yes | $10.00 / $1.00 / $50.00 | Original Astra generation |
@@ -1122,8 +1122,7 @@ as a tool. On a streamed call the text is the input as the model wrote it
 (`streamCompletions: false`) receives the input already parsed by the API, which
 has kept only a repeated key's last value, and its text is that input written
 out with `JSON.stringify`. A call to the tool a request forces by name (a
-caller's `toolChoice: { type: 'function', function: { name } }`, as
-`StructuredOutputManager`'s `function_calling` strategy sends) keeps its
+caller's `toolChoice: { type: 'function', function: { name } }`) keeps its
 arguments as the stream delivered them, for the same reason; every other call's
 arguments are its parsed input written out.
 A passthrough `customModelParams.tools` array replaces the schema

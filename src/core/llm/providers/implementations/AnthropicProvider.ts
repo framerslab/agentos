@@ -3713,7 +3713,7 @@ export class AnthropicProvider implements IProvider {
 
     // Collect the other tool_use blocks and convert to OpenAI-style tool_calls.
     // A call the request forced by name is the caller's answer (a schema sent
-    // as a tool and forced, as StructuredOutputManager's function_calling does):
+    // as a tool and forced with `toolChoice`):
     // its arguments are the input as the model wrote it, so a key it repeated
     // reaches the caller's parse, which JSON.stringify of the parsed input
     // would hide. A single-shot response carries the input already parsed.

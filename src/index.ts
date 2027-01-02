@@ -62,12 +62,8 @@ export type {
   HandoffContext,
   HandoffResult,
 } from './agents/agency/IAgentCommunicationBus';
-// Planning Engine
-export * from './orchestration/planner';
 // Human-in-the-Loop (HITL)
 export * from './orchestration/hitl';
-// Structured Outputs (JSON Schema, Function Calling)
-export * from './api/structured/output';
 // Code Execution Sandbox
 export * from './safety/sandbox/executor';
 // Observability & Tracing

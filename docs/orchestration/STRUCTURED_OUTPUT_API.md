@@ -8,7 +8,7 @@ Three functions exported from `@framers/agentos` turn a model call into data:
 | [`streamObject()`](https://github.com/framerslab/agentos/blob/master/src/api/streamObject.ts) | Unchecked partial values and a checked final value. Zod also supports streaming individual array elements |
 | [`embedText()`](https://github.com/framerslab/agentos/blob/master/src/api/embedText.ts) | One embedding vector per input text |
 
-For a schema inside a session, see [structured replies](../features/STRUCTURED_REPLY.md). Existing [`StructuredOutputManager`](./STRUCTURED_OUTPUT.md) imports still work and are deprecated.
+For a schema inside a session, see [structured replies](../features/STRUCTURED_REPLY.md).
 
 ---
 
@@ -289,22 +289,53 @@ Errors created by `generateObject()` include `usage` with the token counts and a
 
 ---
 
-## Compared with StructuredOutputManager
+## Checking tool arguments
 
-| | `generateObject()` / `streamObject()` | [`StructuredOutputManager`](./STRUCTURED_OUTPUT.md) |
-|---|---|---|
-| **Schema** | Zod 4 or JSON Schema | JSON Schema |
-| **Result type** | Inferred for Zod, `unknown` for JSON Schema | The type argument you pass |
-| **Streaming** | `streamObject()` | None |
-| **Calls** | Functions; provider and model per call | A class built with an `AIModelProviderManager` |
-| **Function calls** | Use `generateText({ tools })` and [check arguments in the handler](./STRUCTURED_OUTPUT.md#checking-tool-arguments) | `generateFunctionCalls()`, handlers run one after another |
-| **Entity extraction** | `generateObject()` with an array schema | `extractEntities()` |
+`generateText({ tools })` runs a tool with the arguments the model wrote and does not check them against the tool's `parameters`. Check them at the start of `execute`, so a wrong argument never reaches the operation. What `execute` throws goes back to the model as the tool's error.
+
+```typescript
+import { generateText } from '@framers/agentos';
+import { z } from 'zod';
+
+const orders = new Map([['123', { state: 'paid' }]]);
+const parameters = z.object({ id: z.string().min(1) });
+await generateText({
+  provider: 'openai',
+  prompt: 'Look up order 123.',
+  tools: {
+    lookupOrder: {
+      description: 'Look up an order by ID',
+      parameters,
+      execute: async (args: unknown) => {
+        const { id } = parameters.parse(args);
+        return orders.get(id) ?? 'No such order.';
+      },
+    },
+  },
+});
+```
+
+---
+
+## Moving from StructuredOutputManager
+
+`StructuredOutputManager` was deprecated in 0.27.1 and has been removed, together with the `@framers/agentos/api/structured` entry that exported it.
+
+| Before | Now |
+|---|---|
+| `generate({ prompt, schema })` | `generateObject({ prompt, schema })`, with the same JSON Schema or a Zod one |
+| `generateFunctionCalls({ functions })` | `generateText({ tools })`, with the [arguments checked in each tool](#checking-tool-arguments) |
+| `extractEntities({ text, entitySchema })` | `generateObject()` with a schema whose field is a list of the entity |
+| `strategy`, `recommendStrategy()` | Nothing to set: the format is chosen for the provider and model |
+| `registerSchema()`, `getSchema()` | Keep the schema in a variable of your own |
+| `getStatistics()` | `usage` on the result, and on the error |
+| `JSONSchema` | `JsonSchemaObject` |
+| `StructuredOutputError` | `ObjectGenerationError` |
 
 ---
 
 ## Related Documentation
 
-- [Structured Output Manager](./STRUCTURED_OUTPUT.md): JSON Schema generation, function calls and entity extraction
 - [Structured Reply](../features/STRUCTURED_REPLY.md): schema answers in `agent()` sessions and GMI turns
 - [LLM Providers](../features/LLM_PROVIDERS.md): provider configuration, fallback and structured-output support
 - [High-Level API](../getting-started/HIGH_LEVEL_API.md): every high-level function
