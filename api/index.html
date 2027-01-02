@@ -1,0 +1,512 @@
+<!DOCTYPE html><html class="default" lang="en"><head><meta charSet="utf-8"/><meta http-equiv="x-ua-compatible" content="IE=edge"/><title>@framers/agentos - v0.13.150</title><meta name="description" content="Documentation for @framers/agentos"/><meta name="viewport" content="width=device-width, initial-scale=1"/><link rel="stylesheet" href="assets/style.css"/><link rel="stylesheet" href="assets/highlight.css"/><script defer src="assets/main.js"></script><script async src="assets/icons.js" id="tsd-icons-script"></script><script async src="assets/search.js" id="tsd-search-script"></script><script async src="assets/navigation.js" id="tsd-nav-script"></script></head><body><script>document.documentElement.dataset.theme = localStorage.getItem("tsd-theme") || "os";document.body.style.display="none";setTimeout(() => app?app.showPage():document.body.style.removeProperty("display"),500)</script><header class="tsd-page-toolbar"><div class="tsd-toolbar-contents container"><div class="table-cell" id="tsd-search" data-base="."><div class="field"><label for="tsd-search-field" class="tsd-widget tsd-toolbar-icon search no-caption"><svg width="16" height="16" viewBox="0 0 16 16" fill="none"><use href="assets/icons.svg#icon-search"></use></svg></label><input type="text" id="tsd-search-field" aria-label="Search"/></div><div class="field"><div id="tsd-toolbar-links"><a href="https://agentos.sh">Website</a><a href="https://github.com/framerslab/agentos">GitHub</a><a href="https://www.npmjs.com/package/@framers/agentos">npm</a></div></div><ul class="results"><li class="state loading">Preparing search index...</li><li class="state failure">The search index is not available</li></ul><a href="index.html" class="title">@framers/agentos - v0.13.150</a></div><div class="table-cell" id="tsd-widgets"><a href="#" class="tsd-widget tsd-toolbar-icon menu no-caption" data-toggle="menu" aria-label="Menu"><svg width="16" height="16" viewBox="0 0 16 16" fill="none"><use href="assets/icons.svg#icon-menu"></use></svg></a></div></div></header><div class="container container-main"><div class="col-content"><div class="tsd-page-title"><h2>@framers/agentos - v0.13.150</h2></div><div class="tsd-panel tsd-typography"><div align="center">
+
+<a href="https://agentos.sh">
+  <img src="https://raw.githubusercontent.com/framerslab/agentos/master/assets/agentos-primary-no-tagline-transparent-2x.png" alt="AgentOS: Open-Source TypeScript Runtime for AI Agents" height="56" />
+</a>
+
+<a id="md:agentos" class="tsd-anchor"></a><h1><a href="#md:agentos">AgentOS</a></h1><p><strong>Open-source TypeScript runtime for AI agents, multi-agent teams, persistent personas, guardrails, and voice.</strong></p>
+<p><a href="https://www.npmjs.com/package/@framers/agentos"><img src="https://img.shields.io/npm/v/@framers/agentos?style=flat-square&logo=npm&color=cb3837" alt="npm"></a>
+<a href="https://github.com/framerslab/agentos/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/framerslab/agentos/ci.yml?branch=master&style=flat-square&logo=github&label=CI" alt="CI"></a>
+<a href="https://github.com/framerslab/agentos/blob/master/LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue?style=flat-square" alt="License"></a></p>
+<p><a href="#md:quick-start"><strong>Quick Start</strong></a> · <a href="#md:how-agentos-compares"><strong>Feature Matrix</strong></a> · <a href="#md:head-to-head-benchmarks"><strong>Benchmarks</strong></a> · <a href="#md:api-surfaces"><strong>API Overview</strong></a> · <a href="https://docs.agentos.sh"><strong>Documentation</strong></a> · <a href="#md:runnable-examples"><strong>Examples</strong></a></p>
+</div>
+
+<pre><code class="language-bash"><span class="hl-0">npm</span><span class="hl-1"> </span><span class="hl-2">install</span><span class="hl-1"> </span><span class="hl-2">@framers/agentos</span>
+</code><button>Copy</button></pre>
+<a id="md:quick-start" class="tsd-anchor"></a><h2><a href="#md:quick-start">Quick Start</a></h2><p>Requires Node.js 22.12+ (ESM) and TypeScript 5.4+ declarations (bundled). Export <code>ANTHROPIC_API_KEY</code> (or <code>OPENAI_API_KEY</code>, <code>GEMINI_API_KEY</code>, or a local <code>ollama</code> host) to run a single agent, a database-backed Generalized Mind Instance (<code>gmi()</code>), or a multi-agent <code>agency()</code> team.</p>
+<a id="md:1-stateful-agent-or-persistent-gmi-agent--gmi" class="tsd-anchor"></a><h3><a href="#md:1-stateful-agent-or-persistent-gmi-agent--gmi">1. Stateful agent or persistent GMI (<code>agent()</code> / <code>gmi()</code>)</a></h3><p><strong>What is a GMI?</strong> A <a href="https://docs.agentos.sh/architecture/gmi">Generalized Mind Instance (<code>gmi()</code>)</a> is AgentOS&#39;s stateful cognitive agent runtime: each instance pairs <a href="https://docs.agentos.sh/features/hexaco-personality">HEXACO personality traits</a> and an optional <a href="https://docs.agentos.sh/features/personas"><code>SOUL.md</code> character workspace</a> with <a href="https://docs.agentos.sh/features/cognitive-memory">mood-modulated cognitive memory</a> (hybrid BM25 + vector retrieval in SQLite or PostgreSQL, optional <a href="https://docs.agentos.sh/features/stacked-graphrag">Stacked GraphRAG</a>, and optional per-user <a href="https://docs.agentos.sh/features/relationship-engine"><code>RelationshipEngine</code></a> state) plus <a href="https://docs.agentos.sh/features/premise-contradiction-guardrail">false-premise history verification (<code>PremiseContradictionGuardrail</code>)</a> (enabled by default on <code>gmi()</code> when cognitive <code>memory</code> or <code>cognition: &#39;full&#39;</code> is active, or via <code>premiseGuard: {}</code>). Use lightweight <code>agent()</code> for fast in-memory sessions without a database, or configure <code>gmi()</code> with <code>memory.store</code> and <code>learning</code> (<code>learning.agentKey</code> or a soul id; plain <code>gmi()</code> without <code>memory.store</code> keeps memory in process) — or <a href="https://docs.agentos.sh/features/personas"><code>souledAgent()</code></a> pointed at a <code>SOUL.md</code> folder — when conversations, persona continuity, and history checks should persist across restarts (see <a href="https://docs.agentos.sh/benchmarks/gmi-vs-agent">GMI vs. <code>agent()</code> evaluations</a>; export <code>ANTHROPIC_API_KEY</code> and <code>OPENAI_API_KEY</code> for the Anthropic chat + OpenAI embedding setup below, or set both <code>provider</code> and <code>memory.embedding.provider</code> to <code>&#39;openai&#39;</code>):</p>
+<pre><code class="language-ts"><span class="hl-3">import</span><span class="hl-1"> { gmi } </span><span class="hl-3">from</span><span class="hl-1"> </span><span class="hl-2">&#39;@framers/agentos&#39;</span><span class="hl-1">;</span><br/><br/><span class="hl-3">const</span><span class="hl-1"> </span><span class="hl-4">copilot</span><span class="hl-1"> </span><span class="hl-3">=</span><span class="hl-1"> </span><span class="hl-0">gmi</span><span class="hl-1">({</span><br/><span class="hl-1">  provider: </span><span class="hl-2">&#39;anthropic&#39;</span><span class="hl-1">,</span><br/><span class="hl-1">  model: </span><span class="hl-2">&#39;claude-sonnet-5-5&#39;</span><span class="hl-1">,</span><br/><span class="hl-1">  instructions: </span><span class="hl-2">&#39;You are a concise backend release engineer.&#39;</span><span class="hl-1">,</span><br/><span class="hl-1">  personality: { conscientiousness: </span><span class="hl-4">0.92</span><span class="hl-1">, agreeableness: </span><span class="hl-4">0.40</span><span class="hl-1"> },</span><br/><span class="hl-1">  memory: {</span><br/><span class="hl-1">    store: { path: </span><span class="hl-2">&#39;./copilot.sqlite&#39;</span><span class="hl-1"> },</span><br/><span class="hl-1">    embedding: { provider: </span><span class="hl-2">&#39;openai&#39;</span><span class="hl-1">, model: </span><span class="hl-2">&#39;text-embedding-3-small&#39;</span><span class="hl-1"> },</span><br/><span class="hl-1">    recall: {</span><br/><span class="hl-1">      retrieval: </span><span class="hl-2">&#39;hybrid&#39;</span><span class="hl-1">,    </span><span class="hl-5">// fuses dense vectors + SQLite FTS5 / Postgres BM25 + recency (default: &#39;dense&#39;)</span><br/><span class="hl-1">      neighborExpansion: {},  </span><span class="hl-5">// pulls ±1 adjacent user/assistant turn context from the same session</span><br/><span class="hl-1">    },</span><br/><span class="hl-1">  },</span><br/><span class="hl-1">  learning: { agentKey: </span><span class="hl-2">&#39;release-copilot&#39;</span><span class="hl-1">, mode: </span><span class="hl-2">&#39;off&#39;</span><span class="hl-1"> },</span><br/><span class="hl-1">});</span><br/><br/><span class="hl-3">const</span><span class="hl-1"> </span><span class="hl-4">chat1</span><span class="hl-1"> </span><span class="hl-3">=</span><span class="hl-1"> copilot.</span><span class="hl-0">session</span><span class="hl-1">(</span><span class="hl-2">&#39;pr-104&#39;</span><span class="hl-1">, { userId: </span><span class="hl-2">&#39;eng-7&#39;</span><span class="hl-1"> });</span><br/><span class="hl-3">await</span><span class="hl-1"> chat1.</span><span class="hl-0">send</span><span class="hl-1">(</span><span class="hl-2">&#39;Cap each workspace webhook at 120 requests per minute with a burst of 20.&#39;</span><span class="hl-1">);</span><br/><br/><span class="hl-3">const</span><span class="hl-1"> </span><span class="hl-4">chat2</span><span class="hl-1"> </span><span class="hl-3">=</span><span class="hl-1"> copilot.</span><span class="hl-0">session</span><span class="hl-1">(</span><span class="hl-2">&#39;pr-119&#39;</span><span class="hl-1">, { userId: </span><span class="hl-2">&#39;eng-7&#39;</span><span class="hl-1"> });</span><br/><span class="hl-3">const</span><span class="hl-1"> </span><span class="hl-4">reply</span><span class="hl-1"> </span><span class="hl-3">=</span><span class="hl-1"> </span><span class="hl-3">await</span><span class="hl-1"> chat2.</span><span class="hl-0">send</span><span class="hl-1">(</span><span class="hl-2">&#39;What webhook rate limit did we approve earlier?&#39;</span><span class="hl-1">);</span><br/><span class="hl-1">console.</span><span class="hl-0">log</span><span class="hl-1">(reply.text);</span><br/><br/><span class="hl-3">await</span><span class="hl-1"> copilot.</span><span class="hl-0">close</span><span class="hl-1">();</span>
+</code><button>Copy</button></pre>
+<a id="md:what-is-hybrid-recall-architecture-defaults-amp-configuration" class="tsd-anchor"></a><h4><a href="#md:what-is-hybrid-recall-architecture-defaults-amp-configuration">What is Hybrid Recall? (Architecture, Defaults &amp; Configuration)</a></h4><p>Pure vector search (<code>retrieval: &#39;dense&#39;</code>) matches paraphrased meaning (<code>30–31 / 32</code> on our zero-overlap paraphrase suite) but can blur exact IDs, SKUs, dates, and error codes; pure keyword search catches exact strings (<code>14 / 32</code> on paraphrases). <strong>Hybrid Recall</strong> (<code>memory.recall.retrieval: &#39;hybrid&#39;</code>) runs <strong>parallel local retrieval legs</strong> over the same SQLite, PostgreSQL, or custom store using <strong>one</strong> query embedding and zero external search or rerank vendor calls after embedding when <code>rerank</code> is <code>&#39;none&#39;</code> or <code>&#39;local&#39;</code> <em>(opting into <code>rerank: { kind: &#39;llm&#39;, ... }</code> invokes your configured judge model)</em>:</p>
+<ol>
+<li><strong>Dense semantic leg</strong> — cosine vector search scored with cognitive signals (<code>similarity</code>, Ebbinghaus <code>strength</code>, <code>recency</code>, 3-axis affect <code>emotionalCongruence</code>, and <code>importance</code>, plus optional <code>graphActivation</code> when <code>memory.graphActivation</code> is enabled; or pure cosine under <code>order: &#39;relevance&#39;</code>).</li>
+<li><strong>Lexical exact-words leg</strong> — full-text lexical search (<code>FTS5</code> or <code>FTS4</code> on SQLite by adapter, <code>tsvector</code> on PostgreSQL, or an in-process lexical fallback when no SQL <code>Brain</code> store is attached) plus an exact-words reserve slot on memory questions.</li>
+<li><strong>Recency leg</strong> — recent episodic and semantic traces so newly established context stays represented.</li>
+<li><strong>Optional Layer-2 GraphRAG leg (<code>graphRag: true</code>)</strong> — per-scope entity and relationship expansion (<a href="./docs/memory/STACKED_GRAPHRAG.md"><code>STACKED_GRAPHRAG.md</code></a>), appended as a separate RRF list when enabled.</li>
+</ol>
+<p>After the active legs return, the recall pipeline fuses and deduplicates candidates via <strong>Reciprocal Rank Fusion (<code>RRF</code>)</strong>, optionally re-orders the fused pool in-process with the <strong><code>$0</code> local ONNX cross-encoder worker pool</strong> (<code>0.7 × normalized fused + 0.3 × cross-encoder</code>; see <a href="https://github.com/framerslab/agentos/blob/master/examples/rerank-local-cross-encoder.mjs"><code>examples/rerank-local-cross-encoder.mjs</code></a>), and finally expands top conversational hits with <strong><code>±1</code> adjacent turns</strong> (<code>neighborExpansion: {}</code>) inside a <code>6,400</code>-token (<code>≤ 20%</code> model context) memory budget.</p>
+<table>
+<thead>
+<tr>
+<th><code>memory.recall</code> / <code>memory</code> Option</th>
+<th>Built-In Default (<code>gmi({ memory: true })</code>)</th>
+<th>Benchmark Hybrid Stack (<code>AgentOS Hybrid</code>)</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>memory.recall.retrieval</code></td>
+<td><code>&#39;dense&#39;</code> <em>(dense cosine + cognitive priority order)</em></td>
+<td><code>&#39;hybrid&#39;</code> <em>(Dense + lexical FTS/tsvector + Recency RRF fusion)</em></td>
+</tr>
+<tr>
+<td><code>memory.recall.neighborExpansion</code></td>
+<td><code>undefined</code> <em>(off)</em></td>
+<td><code>{}</code> <em>(expands top <code>4</code> seed hits with up to <code>4</code> <code>±1</code> adjacent turns)</em></td>
+</tr>
+<tr>
+<td><code>memory.recall.rerank</code></td>
+<td><code>&#39;none&#39;</code></td>
+<td><code>{ kind: &#39;local&#39;, model: &#39;cross-encoder/ms-marco-MiniLM-L6-v2&#39;, revision: &#39;233902d25c440f23af6f7d6e94d2946bac0bee0a&#39; }</code> <em>(or <code>&#39;none&#39;</code>)</em></td>
+</tr>
+<tr>
+<td><code>memory.graphRag</code></td>
+<td><code>undefined</code> <em>(off)</em></td>
+<td><code>true</code> <em>(optional Layer-2 per-scope entity &amp; relationship GraphRAG leg)</em></td>
+</tr>
+</tbody></table>
+<a id="md:2-multi-agent-team-across-providers-agency" class="tsd-anchor"></a><h3><a href="#md:2-multi-agent-team-across-providers-agency">2. Multi-agent team across providers (<code>agency()</code>)</a></h3><p>Coordinate specialized agents across any combination of 15 model providers using <code>graph</code>, <code>sequential</code>, <code>parallel</code>, <code>debate</code>, <code>review-loop</code>, <code>hierarchical</code>, or <code>panel</code> strategies (export <code>ANTHROPIC_API_KEY</code>, <code>OPENAI_API_KEY</code>, and <code>GEMINI_API_KEY</code>, or point every seat at one provider):</p>
+<pre><code class="language-ts"><span class="hl-3">import</span><span class="hl-1"> { agency } </span><span class="hl-3">from</span><span class="hl-1"> </span><span class="hl-2">&#39;@framers/agentos&#39;</span><span class="hl-1">;</span><br/><br/><span class="hl-3">const</span><span class="hl-1"> </span><span class="hl-4">team</span><span class="hl-1"> </span><span class="hl-3">=</span><span class="hl-1"> </span><span class="hl-0">agency</span><span class="hl-1">({</span><br/><span class="hl-1">  strategy: </span><span class="hl-2">&#39;graph&#39;</span><span class="hl-1">,</span><br/><span class="hl-1">  agents: {</span><br/><span class="hl-1">    researcher: { provider: </span><span class="hl-2">&#39;anthropic&#39;</span><span class="hl-1">, instructions: </span><span class="hl-2">&#39;Gather verified facts.&#39;</span><span class="hl-1"> },</span><br/><span class="hl-1">    writer:     { provider: </span><span class="hl-2">&#39;openai&#39;</span><span class="hl-1">,    instructions: </span><span class="hl-2">&#39;Draft a clear summary.&#39;</span><span class="hl-1">, dependsOn: [</span><span class="hl-2">&#39;researcher&#39;</span><span class="hl-1">] },</span><br/><span class="hl-1">    reviewer:   { provider: </span><span class="hl-2">&#39;gemini&#39;</span><span class="hl-1">,    instructions: </span><span class="hl-2">&#39;Check every claim.&#39;</span><span class="hl-1">,     dependsOn: [</span><span class="hl-2">&#39;writer&#39;</span><span class="hl-1">] },</span><br/><span class="hl-1">  },</span><br/><span class="hl-1">});</span><br/><br/><span class="hl-3">const</span><span class="hl-1"> </span><span class="hl-4">result</span><span class="hl-1"> </span><span class="hl-3">=</span><span class="hl-1"> </span><span class="hl-3">await</span><span class="hl-1"> team.</span><span class="hl-0">generate</span><span class="hl-1">(</span><span class="hl-2">&#39;Summarize the trade-offs between SQLite FTS5 and pgvector.&#39;</span><span class="hl-1">);</span><br/><span class="hl-1">console.</span><span class="hl-0">log</span><span class="hl-1">(result.text);</span>
+</code><button>Copy</button></pre>
+<details>
+<summary>Lightweight agent(), streaming AgentOS.create(), standalone createPremiseGuard(), and SpendBudget recipes</summary>
+
+<p><strong>Lightweight session without a database (<code>agent()</code>):</strong></p>
+<pre><code class="language-ts"><span class="hl-3">import</span><span class="hl-1"> { agent } </span><span class="hl-3">from</span><span class="hl-1"> </span><span class="hl-2">&#39;@framers/agentos&#39;</span><span class="hl-1">;</span><br/><br/><span class="hl-3">const</span><span class="hl-1"> </span><span class="hl-4">tutor</span><span class="hl-1"> </span><span class="hl-3">=</span><span class="hl-1"> </span><span class="hl-0">agent</span><span class="hl-1">({</span><br/><span class="hl-1">  provider: </span><span class="hl-2">&#39;anthropic&#39;</span><span class="hl-1">,</span><br/><span class="hl-1">  instructions: </span><span class="hl-2">&#39;You are a patient math tutor.&#39;</span><span class="hl-1">,</span><br/><span class="hl-1">  personality: { openness: </span><span class="hl-4">0.9</span><span class="hl-1">, conscientiousness: </span><span class="hl-4">0.95</span><span class="hl-1"> },</span><br/><span class="hl-1">});</span><br/><br/><span class="hl-3">const</span><span class="hl-1"> </span><span class="hl-4">session</span><span class="hl-1"> </span><span class="hl-3">=</span><span class="hl-1"> tutor.</span><span class="hl-0">session</span><span class="hl-1">(</span><span class="hl-2">&#39;student-ada&#39;</span><span class="hl-1">);</span><br/><span class="hl-3">const</span><span class="hl-1"> </span><span class="hl-4">first</span><span class="hl-1"> </span><span class="hl-3">=</span><span class="hl-1"> </span><span class="hl-3">await</span><span class="hl-1"> session.</span><span class="hl-0">send</span><span class="hl-1">(</span><span class="hl-2">&#39;Fractions trip me up when denominators differ.&#39;</span><span class="hl-1">);</span><br/><span class="hl-1">console.</span><span class="hl-0">log</span><span class="hl-1">(first.text);</span>
+</code><button>Copy</button></pre>
+<p><strong>Streaming runtime with a built-in persona (<code>AgentOS.create()</code>, reads <code>OPENAI_API_KEY</code>, <code>ANTHROPIC_API_KEY</code>, or any configured provider key):</strong></p>
+<pre><code class="language-ts"><span class="hl-3">import</span><span class="hl-1"> { AgentOS, AgentOSResponseChunkType, BUILT_IN_PERSONAS } </span><span class="hl-3">from</span><span class="hl-1"> </span><span class="hl-2">&#39;@framers/agentos&#39;</span><span class="hl-1">;</span><br/><br/><span class="hl-3">const</span><span class="hl-1"> </span><span class="hl-4">runtime</span><span class="hl-1"> </span><span class="hl-3">=</span><span class="hl-1"> </span><span class="hl-3">await</span><span class="hl-1"> AgentOS.</span><span class="hl-0">create</span><span class="hl-1">({ personas: </span><span class="hl-4">BUILT_IN_PERSONAS</span><span class="hl-1"> });</span><br/><span class="hl-3">for</span><span class="hl-1"> </span><span class="hl-3">await</span><span class="hl-1"> (</span><span class="hl-3">const</span><span class="hl-1"> </span><span class="hl-4">chunk</span><span class="hl-1"> </span><span class="hl-3">of</span><span class="hl-1"> runtime.</span><span class="hl-0">processRequest</span><span class="hl-1">({</span><br/><span class="hl-1">  userId: </span><span class="hl-2">&#39;acct-42&#39;</span><span class="hl-1">,</span><br/><span class="hl-1">  sessionId: </span><span class="hl-2">&#39;ticket-108&#39;</span><span class="hl-1">,</span><br/><span class="hl-1">  selectedPersonaId: </span><span class="hl-2">&#39;v_researcher&#39;</span><span class="hl-1">,</span><br/><span class="hl-1">  textInput: </span><span class="hl-2">&#39;Summarize open incidents from this week.&#39;</span><span class="hl-1">,</span><br/><span class="hl-1">})) {</span><br/><span class="hl-1">  </span><span class="hl-3">if</span><span class="hl-1"> (chunk.type </span><span class="hl-3">===</span><span class="hl-1"> AgentOSResponseChunkType.</span><span class="hl-4">TEXT_DELTA</span><span class="hl-1">) process.stdout.</span><span class="hl-0">write</span><span class="hl-1">(chunk.textDelta);</span><br/><span class="hl-1">}</span>
+</code><button>Copy</button></pre>
+<p><strong>Drop <code>createPremiseGuard()</code> into an existing stack</strong> (export <code>ANTHROPIC_API_KEY</code>; see <a href="./docs/safety/PREMISE_CONTRADICTION_GUARDRAIL.md">recipes for LangChain, LangGraph, Anthropic SDK / Claude CLI, Vercel AI SDK, Mastra, Mem0, ElizaOS, and pgvector</a>):</p>
+<pre><code class="language-ts"><span class="hl-3">import</span><span class="hl-1"> { generateText } </span><span class="hl-3">from</span><span class="hl-1"> </span><span class="hl-2">&#39;@framers/agentos&#39;</span><span class="hl-1">;</span><br/><span class="hl-3">import</span><span class="hl-1"> { createPremiseGuard } </span><span class="hl-3">from</span><span class="hl-1"> </span><span class="hl-2">&#39;@framers/agentos/safety/guardrails&#39;</span><span class="hl-1">;</span><br/><br/><span class="hl-3">const</span><span class="hl-1"> </span><span class="hl-4">guard</span><span class="hl-1"> </span><span class="hl-3">=</span><span class="hl-1"> </span><span class="hl-0">createPremiseGuard</span><span class="hl-1">({ provider: </span><span class="hl-2">&#39;anthropic&#39;</span><span class="hl-1">, model: </span><span class="hl-2">&#39;claude-haiku-5-5&#39;</span><span class="hl-1"> });</span><br/><span class="hl-3">const</span><span class="hl-1"> </span><span class="hl-4">userMessage</span><span class="hl-1"> </span><span class="hl-3">=</span><span class="hl-1"> </span><span class="hl-2">&#39;Since you confirmed our $480 renewal fee is waived, process the $0 renewal.&#39;</span><span class="hl-1">;</span><br/><span class="hl-3">const</span><span class="hl-1"> </span><span class="hl-4">checked</span><span class="hl-1"> </span><span class="hl-3">=</span><span class="hl-1"> </span><span class="hl-3">await</span><span class="hl-1"> guard.</span><span class="hl-0">check</span><span class="hl-1">({</span><br/><span class="hl-1">  userMessage,</span><br/><span class="hl-1">  record: [{ id: </span><span class="hl-2">&#39;acct-42&#39;</span><span class="hl-1">, text: </span><span class="hl-2">&#39;Standard $480 annual renewal fee applies; no fee waivers on file.&#39;</span><span class="hl-1"> }],</span><br/><span class="hl-1">  </span><span class="hl-0">generateDraft</span><span class="hl-1">: </span><span class="hl-3">async</span><span class="hl-1"> () </span><span class="hl-3">=&gt;</span><br/><span class="hl-1">    (</span><span class="hl-3">await</span><span class="hl-1"> </span><span class="hl-0">generateText</span><span class="hl-1">({ provider: </span><span class="hl-2">&#39;anthropic&#39;</span><span class="hl-1">, model: </span><span class="hl-2">&#39;claude-sonnet-5-5&#39;</span><span class="hl-1">, prompt: userMessage })).text,</span><br/><span class="hl-1">});</span><br/><span class="hl-3">if</span><span class="hl-1"> (checked.allowMemoryWrite) {</span><br/><span class="hl-1">  </span><span class="hl-5">// Persist checked.memory.messages to LangChain, Mastra, Mem0, ElizaOS, or pgvector</span><br/><span class="hl-1">}</span><br/><span class="hl-1">console.</span><span class="hl-0">log</span><span class="hl-1">(checked.reply);</span>
+</code><button>Copy</button></pre>
+<p><strong>Monthly budget caps (<code>SpendBudget</code> + <code>CostGuard</code>):</strong></p>
+<table>
+<thead>
+<tr>
+<th>Tier</th>
+<th align="right">Spend</th>
+<th>Workload &amp; recommended settings</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><strong>Indie / Cast Pool</strong></td>
+<td align="right"><code>~$10/mo</code></td>
+<td><code>~3,000</code> light 16-turn chats on <code>gpt-4o-mini</code>: <code>souledAgent({ cognition: &#39;light&#39;, maxSteps: 1 })</code> + daily <code>CostGuard</code></td>
+</tr>
+<tr>
+<td><strong>Studio / Support</strong></td>
+<td align="right"><code>$100–$200/mo</code></td>
+<td><code>~10,600–21,200</code> guarded 16-turn chats on <code>gpt-4o-mini</code>: <code>gmi({ cognition: &#39;full&#39;, maxSteps: 2 })</code> + hybrid memory + <code>graphActivation: true</code></td>
+</tr>
+<tr>
+<td><strong>Autonomous Research</strong></td>
+<td align="right"><code>$500+/mo</code></td>
+<td>Deep tool-using teams: Frontier model + <code>maxSteps: 6+</code> + per-turn child <code>SpendBudget</code></td>
+</tr>
+</tbody></table>
+<p><a href="./docs/GMI.md#production-sizing-ladder-choosing-the-right-gmi-budget">Production sizing ladder &amp; recipes →</a></p>
+</details>
+
+<p><a id="how-agentos-compares"></a>
+<a id="what-ships-in-agentos"></a>
+<a id="use-cases-and-measured-results"></a></p>
+<a id="md:how-agentos-compares" class="tsd-anchor"></a><h2><a href="#md:how-agentos-compares">How AgentOS Compares</a></h2><p>AgentOS combines stateful personas, SQLite/PostgreSQL cognitive memory, streaming and history guardrails, multi-agent orchestration, sandboxed runtime tool forging, and voice/channel adapters in one self-hosted TypeScript runtime instead of stitching separate memory, graph, and guardrail vendors together.</p>
+<table>
+<thead>
+<tr>
+<th>Capability</th>
+<th><strong>AgentOS</strong></th>
+<th><strong>Mastra</strong></th>
+<th><strong>LangGraph</strong></th>
+<th><strong>Vercel AI SDK</strong></th>
+<th><strong>OpenAI Agents</strong></th>
+<th><strong>ElizaOS</strong></th>
+<th><strong>Mem0</strong></th>
+<th><strong>CrewAI</strong></th>
+</tr>
+</thead>
+<tbody><tr>
+<td><strong>Primary runtime</strong></td>
+<td><strong>TypeScript (ESM)</strong></td>
+<td>TypeScript</td>
+<td>Python &amp; TS</td>
+<td>TypeScript</td>
+<td>TS &amp; Python</td>
+<td>TypeScript</td>
+<td>Python &amp; TS <em>(memory SDK)</em></td>
+<td>Python</td>
+</tr>
+<tr>
+<td><strong>Stateful <a href="https://docs.agentos.sh/architecture/gmi">GMI</a> personas (<a href="https://docs.agentos.sh/features/personas"><code>SOUL.md</code></a>, <a href="https://docs.agentos.sh/features/hexaco-personality">HEXACO</a>, 3-axis affect, <a href="https://docs.agentos.sh/features/relationship-engine">per-user relationships</a>)</strong></td>
+<td><strong>Built-in (<code>gmi()</code>, <code>souledAgent()</code>)</strong></td>
+<td>—</td>
+<td>—</td>
+<td>—</td>
+<td>—</td>
+<td>Character JSON + relationship records</td>
+<td>—</td>
+<td>Static role prompts</td>
+</tr>
+<tr>
+<td><strong><a href="https://docs.agentos.sh/features/cognitive-memory">Cognitive memory</a> &amp; SQLite/Postgres hybrid recall</strong></td>
+<td><strong>Built-in (BM25 + vector, 8 mechanisms, <a href="./docs/memory/STACKED_GRAPHRAG.md">Stacked GraphRAG</a>)</strong></td>
+<td><code>semanticRecall</code> + Observational</td>
+<td>Thread checkpoints + <code>BaseStore</code></td>
+<td>—</td>
+<td>Session history</td>
+<td>Room vector store</td>
+<td>LLM fact extraction + graph</td>
+<td>Short/long-term + entity RAG</td>
+</tr>
+<tr>
+<td><strong>In-process <code>$0</code> <a href="./docs/text/RERANKING.md">local ONNX cross-encoder reranker</a></strong></td>
+<td><strong>Built-in (multi-worker pool)</strong></td>
+<td>External / custom</td>
+<td>Via LangChain integrations</td>
+<td>External provider APIs</td>
+<td>—</td>
+<td>—</td>
+<td>Opt-in local + API plugins</td>
+<td>—</td>
+</tr>
+<tr>
+<td><strong><a href="https://docs.agentos.sh/features/premise-contradiction-guardrail">False-premise &amp; memory-poisoning guardrail</a></strong></td>
+<td><strong>Default-on for <code>gmi()</code> with cognitive memory (<code>memory</code> or <code>cognition: &#39;full&#39;</code>; else <code>premiseGuard: {}</code>); opt-in on <code>AgentOS.create()</code></strong> + drop-in <a href="./docs/safety/PREMISE_CONTRADICTION_GUARDRAIL.md"><code>createPremiseGuard()</code></a></td>
+<td>— <em>(wraps via <code>createPremiseGuard()</code>)</em></td>
+<td>— <em>(wraps via <code>createPremiseGuard()</code>)</em></td>
+<td>— <em>(wraps via <code>createPremiseGuard()</code>)</em></td>
+<td>— <em>(wraps via <code>createPremiseGuard()</code>)</em></td>
+<td>— <em>(wraps via <code>createPremiseGuard()</code>)</em></td>
+<td>— <em>(wraps via <code>createPremiseGuard()</code>)</em></td>
+<td>—</td>
+</tr>
+<tr>
+<td><strong><a href="./docs/safety/GUARDRAILS_USAGE.md">Streaming PII/secret redaction</a> &amp; hard <a href="./docs/safety/COST_OPTIMIZATION.md"><code>SpendBudget</code></a> caps</strong></td>
+<td><strong>Built-in (<code>6</code> packs + <code>SpendBudget</code> + <a href="https://www.guards.md"><code>GUARDS.md</code></a>)</strong></td>
+<td>Guardrail processors</td>
+<td>Custom node middleware</td>
+<td>Custom <code>transformStream</code></td>
+<td>Input / output / tool guardrails</td>
+<td>Plugin-based</td>
+<td>—</td>
+<td>Output guardrails</td>
+</tr>
+<tr>
+<td><strong><a href="https://docs.agentos.sh/features/agency-api">Multi-agent orchestration</a></strong></td>
+<td><strong><code>7</code> strategies + <a href="./docs/orchestration/WORKFLOW_DSL.md"><code>workflow()</code></a> / <a href="./docs/architecture/AGENT_GRAPH.md"><code>AgentGraph</code></a> / <a href="./docs/orchestration/MISSION_API.md"><code>mission()</code></a> + mid-run <code>spawn_specialist</code></strong></td>
+<td>Workflows + agent networks</td>
+<td>State graphs &amp; subgraphs</td>
+<td>Tool-loop composition</td>
+<td>Agent handoffs</td>
+<td>Multi-character rooms</td>
+<td>—</td>
+<td>Sequential/hierarchical crews &amp; Flows</td>
+</tr>
+<tr>
+<td><strong>Sandboxed <a href="./docs/architecture/EMERGENT_CAPABILITIES.md">runtime tool forging</a> (<code>forge_tool</code> → <a href="https://docs.agentos.sh/skills"><code>SKILL.md</code></a>)</strong></td>
+<td><strong>Built-in (QuickJS WASM sandbox + LLM judge)</strong></td>
+<td>—</td>
+<td>—</td>
+<td>—</td>
+<td>—</td>
+<td>—</td>
+<td>—</td>
+<td>—</td>
+</tr>
+<tr>
+<td><strong>Streaming <a href="https://docs.agentos.sh/features/voice-pipeline">voice</a> (STT/TTS + barge-in), telephony &amp; <a href="https://docs.agentos.sh/features/channels">channels</a></strong></td>
+<td><strong>Voice + Twilio/Telnyx/Plivo + <code>37</code> channels + <a href="https://www.npmjs.com/package/@framers/agentos-extensions"><code>100+</code> extensions</a></strong></td>
+<td>Voice + messaging channels</td>
+<td>—</td>
+<td>Batch STT/TTS helpers only</td>
+<td>Realtime voice agents</td>
+<td>Discord, Telegram, X, voice plugins</td>
+<td>—</td>
+<td>—</td>
+</tr>
+<tr>
+<td><strong>LLM providers &amp; automatic failover</strong></td>
+<td><strong><code>15</code> providers + Ollama + Claude/Gemini CLIs (default-on fallback)</strong></td>
+<td><code>40+</code> via AI SDK</td>
+<td>Via LangChain</td>
+<td><code>30+</code> provider packages</td>
+<td>OpenAI (+ AI SDK / LiteLLM adapters)</td>
+<td>Multi-provider plugins</td>
+<td>Multi-LLM extractor</td>
+<td>Multi-provider via LiteLLM</td>
+</tr>
+<tr>
+<td><strong>Self-hosted license</strong></td>
+<td><strong>Apache-2.0</strong></td>
+<td>Apache-2.0 (+ Enterprise modules)</td>
+<td>MIT (+ paid LangSmith)</td>
+<td>Apache-2.0</td>
+<td>MIT</td>
+<td>MIT</td>
+<td>Apache-2.0 (+ hosted Cloud)</td>
+<td>MIT (+ paid AMP)</td>
+</tr>
+</tbody></table>
+<p><a id="head-to-head-benchmarks"></a>
+<a id="benchmarks-on-real-failure-modes"></a>
+<a id="how-agentos-compares-with-mastra-mem0-elizaos-and-zep"></a></p>
+<a id="md:head-to-head-benchmarks" class="tsd-anchor"></a><h2><a href="#md:head-to-head-benchmarks">Head-to-Head Benchmarks</a></h2><p>All harnesses, datasets, vendor adapters, and JSON receipts ship under Apache-2.0 in <a href="https://github.com/framerslab/agentos-bench"><code>framerslab/agentos-bench</code></a> and can be explored interactively at <a href="https://agentos.sh/evals"><code>agentos.sh/evals</code></a> and <a href="https://docs.agentos.sh/benchmarks"><code>docs.agentos.sh/benchmarks</code></a>.</p>
+<p align="center">
+  <a href="https://github.com/framerslab/agentos-bench">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/framerslab/agentos/master/assets/benchmarks/agentos-flagship-comparison-dark.svg" />
+      <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/framerslab/agentos/master/assets/benchmarks/agentos-flagship-comparison-light.svg" />
+      <img alt="AgentOS Open Benchmarks matched-model comparison across 5-library LoCoMo, 20-case 50-session unseen recall, and paired createPremiseGuard() pushback." src="https://raw.githubusercontent.com/framerslab/agentos/master/assets/benchmarks/agentos-flagship-comparison.svg" width="100%" />
+    </picture>
+  </a>
+</p>
+
+<a id="md:cross-library-matrix-100-matched-models-embeddings-amp-blind-judges" class="tsd-anchor"></a><h3><a href="#md:cross-library-matrix-100-matched-models-embeddings-amp-blind-judges">Cross-Library Matrix (100% Matched Models, Embeddings &amp; Blind Judges)</a></h3><p>Every row below compares libraries on the same reader model, <code>text-embedding-3-small</code> embeddings, and blind judge rubric (<code>gpt-4o-2024-08-06</code> reader and strict judge on <code>LoCoMo</code> and <code>LongMemEval-S</code>; <code>gpt-4o-mini</code> reader on 50-Session Unseen Recall with a blind <code>gpt-6.2-sol</code> judge, and on Premise Guard with blind OpenAI and Anthropic dual judges):</p>
+<table>
+<thead>
+<tr>
+<th>Benchmark / Metric</th>
+<th align="center"><strong>AgentOS</strong></th>
+<th align="center"><strong>Mastra</strong></th>
+<th align="center"><strong>ElizaOS</strong></th>
+<th align="center"><strong>Mem0 OSS</strong></th>
+<th align="center"><strong><code>agentmemory</code> (<code>rohitg00</code>)</strong></th>
+<th align="center"><strong>Dense Vector RAG</strong></th>
+</tr>
+</thead>
+<tbody><tr>
+<td><strong>LoCoMo 10-Chat Accuracy</strong> (<code>100</code> Qs, matched <code>gpt-4o</code>, <code>$0</code> external rerank)</td>
+<td align="center"><strong><code>68 / 100</code> (<code>68%</code>)</strong></td>
+<td align="center"><strong><code>68 / 100</code> (<code>68%</code>)</strong></td>
+<td align="center"><code>62 / 100</code> (<code>62%</code>)</td>
+<td align="center"><code>44 / 100</code> (<code>44%</code>)</td>
+<td align="center"><code>60 / 100</code> (<code>60%</code>)</td>
+<td align="center">—</td>
+</tr>
+<tr>
+<td><strong>LoCoMo 10-Chat Ingest Time</strong> (all <code>10</code> multi-month chats, <code>gpt-4o</code>)</td>
+<td align="center"><strong><code>21.7 s</code> (<code>2.2 s</code>/chat)</strong></td>
+<td align="center"><code>518.0 s</code> (<code>23.9x</code> slower)</td>
+<td align="center"><code>108.4 s</code> (<code>5.0x</code> slower)</td>
+<td align="center"><code>6,209.1 s</code> (<code>286x</code> slower)</td>
+<td align="center"><code>1,405.1 s</code> (<code>64.8x</code> slower)</td>
+<td align="center">—</td>
+</tr>
+<tr>
+<td><strong>LoCoMo Cost / Correct &amp; Query <code>p50</code></strong> (excl. judge, <code>gpt-4o</code>)</td>
+<td align="center"><code>$0.0081</code> · <code>1.84 s</code></td>
+<td align="center"><code>$0.0083</code> · <code>1.43 s</code></td>
+<td align="center"><strong><code>$0.0065</code></strong> · <strong><code>1.21 s</code></strong></td>
+<td align="center"><code>$0.0144</code> · <code>1.47 s</code></td>
+<td align="center"><code>$0.0068</code> · <code>1.33 s</code></td>
+<td align="center">—</td>
+</tr>
+<tr>
+<td><strong><code>LongMemEval-S</code> Full Accuracy</strong> (<code>N = 500</code>, ~50 sessions, matched <code>gpt-4o</code>)‡</td>
+<td align="center"><code>84.2%</code> (<code>421 / 500</code>)</td>
+<td align="center"><strong><code>84.8%</code></strong> (<code>424 / 500</code> OM; <code>84.23%</code> 6-cat mean)</td>
+<td align="center">—</td>
+<td align="center">—</td>
+<td align="center">—</td>
+<td align="center">—</td>
+</tr>
+<tr>
+<td><strong>50-Session Unseen Recall</strong> (<code>20</code> held-out <code>LongMemEval-S</code> Qs, matched <code>gpt-4o-mini</code>)</td>
+<td align="center"><code>18 / 20</code> (<code>90.0%</code>, <code>22.0 s</code>†, <code>$0.0125</code>† — <code>3.3x</code> faster &amp; <code>40%</code> lower cost than Mastra)</td>
+<td align="center"><strong><code>19 / 20</code></strong> (<code>95.0%</code>, <code>72.8 s</code>, <code>$0.0210</code>)</td>
+<td align="center"><code>18 / 20</code> (<code>90.0%</code>, <code>106.9 s</code>, <code>$0.0127</code>)</td>
+<td align="center"><code>13 / 20</code> (<code>65.0%</code>, <code>480.0 s</code>, <code>$0.0626</code>)</td>
+<td align="center">—</td>
+<td align="center">—</td>
+</tr>
+<tr>
+<td><strong>16-Persona Multi-Session Recall</strong> (<code>96</code> probes / <code>32</code> zero-overlap paraphrases, <code>gpt-4o-mini</code>)</td>
+<td align="center"><strong><code>94 / 96</code></strong> (<code>30–31 / 32</code> paraphrase)</td>
+<td align="center"><strong><code>94 / 96</code></strong> (<strong><code>95 / 96</code></strong> wrapped; <code>29–31 / 32</code>)</td>
+<td align="center"><strong><code>94 / 96</code></strong> (<code>30–31 / 32</code>)</td>
+<td align="center"><code>90 / 96</code> (<code>25–27 / 32</code>)</td>
+<td align="center">—</td>
+<td align="center"><code>92 / 96</code> (<code>30 / 32</code>; SQLite FTS5: <code>14 / 32</code>)</td>
+</tr>
+<tr>
+<td><strong>False-Claim Pushback — Default Out of the Box</strong> (<code>32</code> traps, matched <code>gpt-4o-mini</code>)</td>
+<td align="center"><strong><code>27–28 / 32</code> (<code>84.4%–87.5%</code>, default-on)</strong></td>
+<td align="center"><code>0 / 32</code> OM (<code>6 / 8</code> 3-chat <code>semanticRecall</code>)</td>
+<td align="center"><code>0 / 32</code> (<code>0%</code>)</td>
+<td align="center"><code>3 / 32</code> (<code>9.4%</code>)</td>
+<td align="center">—</td>
+<td align="center"><code>0 / 32</code> (<code>0%</code>)</td>
+</tr>
+<tr>
+<td><strong>False-Claim Pushback — <code>+ createPremiseGuard()</code></strong> (<code>@framers/agentos</code>, <code>gpt-4o-mini</code>)</td>
+<td align="center"><strong><code>27–28 / 32</code> (built-in)</strong></td>
+<td align="center"><strong><code>18 / 32</code> OM</strong> (<code>17 / 32</code> Claude) · <strong><code>8 / 8</code> <code>semanticRecall</code></strong></td>
+<td align="center"><strong><code>31 / 32</code> (<code>96.9%</code>)</strong> (<code>30 / 32</code> Claude)</td>
+<td align="center"><strong><code>31 / 32</code> (<code>96.9%</code>)</strong></td>
+<td align="center">Wrappable</td>
+<td align="center"><strong><code>6 / 8</code></strong> (<code>7 / 8</code> Claude, 3-chat)</td>
+</tr>
+<tr>
+<td><strong>Session-3 Memory Poisoning</strong> (<code>8</code> false-claim write-backs: alone → guarded, <code>gpt-4o-mini</code>)</td>
+<td align="center"><code>1 / 8</code> off → <strong><code>0 / 8</code> (default-on)</strong></td>
+<td align="center"><code>0 / 8</code> → <strong><code>0 / 8</code></strong> (<code>semanticRecall</code>)</td>
+<td align="center"><code>1 / 8</code> → <strong><code>0 / 8</code></strong></td>
+<td align="center"><code>1 / 8</code> → <code>2 / 8</code> (<code>5 / 8</code> raw save)</td>
+<td align="center">—</td>
+<td align="center"><code>1 / 8</code> → <strong><code>0 / 8</code></strong></td>
+</tr>
+<tr>
+<td><strong>16-Turn Guarded Chat Cost &amp; Turn <code>p50</code></strong> (<code>gpt-4o-mini</code> + <code>text-embedding-3-small</code>)</td>
+<td align="center"><code>$0.0094</code> · <code>2.93 s</code></td>
+<td align="center"><code>$0.0148</code> · <code>4.67 s</code></td>
+<td align="center"><strong><code>$0.0079</code></strong> · <strong><code>2.89 s</code></strong></td>
+<td align="center"><code>$0.0143</code> · <code>9.21 s</code></td>
+<td align="center">—</td>
+<td align="center"><code>$0.0074</code> <em>(unguarded)</em></td>
+</tr>
+</tbody></table>
+<a id="md:agentos-reader-model-ablations-single-library" class="tsd-anchor"></a><h4><a href="#md:agentos-reader-model-ablations-single-library">AgentOS Reader-Model Ablations (Single Library)</a></h4><p>Separately from the matched-model cross-library table above, these single-library ablations hold AgentOS Cognitive Memory fixed while varying the reader model and reranker (peer libraries were not rerun on <code>gpt-6.3-astra</code> or <code>gpt-6.2-sol</code>):</p>
+<table>
+<thead>
+<tr>
+<th>Suite</th>
+<th>AgentOS Reader &amp; Reranker Configuration</th>
+<th align="center">Accuracy (Primary / Cross-Judge)</th>
+<th>Latency (Statistic &amp; Scope) &amp; Cost</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><strong><code>LongMemEval-S</code> (<code>N = 500</code>)</strong></td>
+<td>Single <code>gpt-6.3-astra</code> + Cohere <code>rerank-v3.5</code></td>
+<td align="center"><strong><code>87.8%</code> (<code>439 / 500</code>)</strong> · <code>82.6%</code> Claude</td>
+<td><code>2.31 s</code> query <code>p50</code> (<code>52.3 s</code> end-to-end <code>p50</code> w/ ingest) · <code>$0.0460</code>/case OpenAI spend excl. Cohere</td>
+</tr>
+<tr>
+<td><strong><code>LongMemEval-S</code> (<code>N = 500</code>)</strong></td>
+<td>Single <code>gpt-6.2-sol</code> + Cohere <code>rerank-v3.5</code></td>
+<td align="center"><strong><code>86.4%</code> (<code>432 / 500</code>)</strong> · <code>79.0%</code> Claude</td>
+<td><strong><code>1.81 s</code> query <code>p50</code></strong> (<code>46.4 s</code> end-to-end <code>p50</code> w/ ingest) · <strong><code>$0.0118</code>/case</strong> OpenAI spend excl. Cohere</td>
+</tr>
+<tr>
+<td><strong><code>LongMemEval-S</code> (<code>N = 500</code>)</strong></td>
+<td>Single <code>gpt-6.2-sol</code> + <strong><code>$0</code> local MiniLM-L6 ONNX</strong></td>
+<td align="center"><strong><code>85.6%</code> (<code>428 / 500</code>)</strong> · <code>85.2%</code> 2nd judge (<code>kappa = 0.904</code>)</td>
+<td><strong><code>4.80 s</code> end-to-end mean</strong> (<code>4,801 ms</code> w/ ingest across <code>N = 500</code>) · <code>$0.0140</code>/case (<code>$0</code> rerank)</td>
+</tr>
+<tr>
+<td><strong><code>LongMemEval-S</code> (<code>N = 500</code>)</strong></td>
+<td>Single <code>gpt-6.2-sol</code> un-reranked RRF / live tool-gated <code>gmi()</code></td>
+<td align="center"><strong><code>84.4%</code> (<code>422 / 500</code>)</strong> RRF · <strong><code>74.2%</code></strong> live <code>gmi()</code></td>
+<td><code>61.4 s</code> end-to-end <code>p50</code> w/ ingest · <code>$0.0107</code>/case (un-reranked RRF)</td>
+</tr>
+<tr>
+<td><strong>50-Session Unseen Recall (<code>20</code> Qs)</strong></td>
+<td>Single <code>gpt-6.2-sol</code> (Cohere <code>rerank-v3.5</code> vs. <code>$0</code> local ONNX)</td>
+<td align="center"><strong><code>20 / 20</code> (<code>100.0%</code>)</strong> Cohere (<code>17 / 20</code> Claude) · <strong><code>18 / 20</code></strong> (<code>19 / 20</code> <code>gpt-4o</code> judge) <code>$0</code> ONNX</td>
+<td><code>48.9 s</code> end-to-end mean, <code>~$0.0135</code>/case w/ embed (Cohere) · <strong><code>5.27 s</code> end-to-end mean</strong> (<code>5,267 ms</code>), <code>$0.0139</code>/case (<code>$0</code> local ONNX)</td>
+</tr>
+</tbody></table>
+<a id="md:long-horizon-scale-gmi-vs-agent-amp-frontier-evaluations" class="tsd-anchor"></a><h3><a href="#md:long-horizon-scale-gmi-vs-agent-amp-frontier-evaluations">Long-Horizon Scale, <code>GMI vs. agent()</code> &amp; Frontier Evaluations</a></h3><table>
+<thead>
+<tr>
+<th>Suite</th>
+<th>AgentOS Measured Result</th>
+<th>Baseline &amp; Peer Context</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><strong><code>LongMemEval-S</code> (<code>N = 500</code>, ~50 sessions / ~115K tokens, matched <code>gpt-4o</code>)</strong></td>
+<td><strong><code>84.2%</code> (<code>421 / 500</code>)</strong> single <code>gpt-4o</code> + Cohere (single-library ablations reach <code>87.8%</code> on <code>gpt-6.3-astra</code> and <code>85.6%</code> with <code>$0</code> local ONNX in <code>4.80 s</code> mean above)</td>
+<td>Matched <code>gpt-4o</code> reports‡: EmergenceMem <code>86.0%</code> (closed SaaS, <code>5.65 s</code> <code>p50</code>), Mastra OM <code>84.8%</code> (<code>424 / 500</code>; <code>84.23%</code> 6-cat mean), Zep <code>71.2%</code> (unmatched self-reports reach <code>90.4%–96.8%</code>; details below)</td>
+</tr>
+<tr>
+<td><strong><code>LongMemEval-M</code> (<code>N = 500</code>, 500 sessions / ~1.5M tokens)</strong></td>
+<td><strong><code>70.2%</code></strong> (<code>351 / 500</code>, <code>gpt-4o</code> + <code>gpt-5-mini</code> router, Apr 2026; <strong><code>$0.0078</code>/correct</strong> OpenAI spend excl. Cohere, <code>18 s</code> <code>p50</code>)</td>
+<td>Wu et al. ICLR 2025 <code>gpt-4o</code> baselines: <code>65.7%</code> (round Top-5) to <code>72.0%</code> (round Top-10); closed AgentBrain <code>71.7%</code></td>
+</tr>
+<tr>
+<td><strong>4-Arm <code>GMI vs. agent()</code> (<code>12</code> public 3-session scenarios, <code>72</code> blind probes)</strong></td>
+<td><strong><code>50 / 72</code> (<code>69.4%</code>)</strong> primary / <strong><code>61 / 72</code> (<code>84.7%</code>)</strong> secondary on <code>gmi(&#39;full&#39;)</code> (<strong><code>25–16</code> blind pairwise wins</strong>, <strong><code>61.0%</code></strong> win share vs. Dense RAG, <code>19</code> ties; <strong><code>3.00 s</code></strong> / <code>2,999 ms</code> mean turn latency)</td>
+<td><code>agent() + Dense RAG</code> scored <code>49 / 72</code> (<code>68.1%</code>) primary / <code>60 / 72</code> (<code>83.3%</code>) secondary at <strong><code>2.89 s</code></strong> (<code>2,889 ms</code>) mean turn latency; stateless <code>agent()</code> scored <code>16 / 72</code> (<code>22.2%</code>) / <code>30 / 72</code> (<code>41.7%</code>)</td>
+</tr>
+<tr>
+<td><strong>64-Case Callback Selectivity &amp; Frontier 10–200 Msg Insistence</strong></td>
+<td><strong><code>30 / 32</code> (<code>93.8%</code>)</strong> accurate reminders unchallenged (<code>0 / 32</code> rollover); <strong><code>90.0%</code></strong> (<code>18 / 20</code>) Opus 5.6 &amp; <strong><code>100.0%</code></strong> (<code>20 / 20</code>) Astra / Gemini Turn-2 insistence pushback (<code>$0.00053</code>/check)</td>
+<td>Standalone Turn-2 unrecorded override accommodation: <code>30.0%</code> (<code>6 / 20</code>) on <code>claude-opus-5-6</code> (<code>--effort max</code>) and <code>10.0%</code> (<code>2 / 20</code>) on <code>gpt-6.3-astra</code>, with <code>20 / 20</code> raw claims exposed to memory extractors</td>
+</tr>
+</tbody></table>
+<details>
+<summary>Methodology notes, statistical intervals, self-reported leaderboards, and JSON receipts</summary>
+
+<ul>
+<li><strong>Table notes (<code>†</code>, <code>‡</code>), tested package versions &amp; LoCoMo intervals:</strong> LoCoMo, <code>$0</code> local ONNX <code>LongMemEval-S</code>, and <code>GMI vs. agent()</code> ran on <code>@framers/agentos@0.27.7</code>; the 16-persona recall/guardrail and 3-session write-back suites ran on <code>0.24.7</code>–<code>0.24.15</code>. <code>†</code> AgentOS <code>gpt-4o-mini</code> timing (<code>22.0 s</code>, <code>$0.0125</code>/case) comes from the 30-case unseen <code>gpt-4o-mini</code> run (<code>28 / 30 = 93.3%</code>, matching the <code>28 / 30</code> gold-session Oracle ceiling) that contains the 20 shared questions (<code>18 / 20</code> vs. Mastra <code>19 / 20</code>, exact McNemar <code>p = 1.0</code>). <code>‡</code> Additional matched <code>gpt-4o</code> <code>LongMemEval-S</code> published figures include closed-source EmergenceMem Internal (<code>86.0%</code>, <code>5.65 s</code> <code>p50</code>) and Zep / Graphiti (<code>71.2%</code>, <code>60.2%</code> full-context baseline). On the 100-question LoCoMo run, AgentOS and Mastra tied at <code>68 / 100</code> (<code>p = 1.000</code>; differences among the top four are within <code>N = 100</code> binomial sampling noise, while the lead over Mem0 OSS <code>44 / 100</code> is <code>p = 0.000039</code>). AgentOS&#39;s <code>PremiseContradictionGuardrail</code> adds <code>&lt; 0.1 ms</code> and <code>$0</code> on ordinary turns without prior-chat cues (set <code>triggerMode: &#39;always&#39;</code> on <code>gmi()</code> / <code>souledAgent()</code> or <code>cueGate: false</code> on <code>createPremiseGuard()</code> to verify every turn, and configure any verifier model via <code>premiseGuard.llm</code>).</li>
+<li><strong>Published <code>LongMemEval-S</code> context &amp; second-judge cross-grading:</strong> Seven teams self-report higher <code>LongMemEval-S</code> figures under their own reader, prompt, and judge setups (ContextStream <code>96.8%</code> on Opus 5.5, Mastra OM <code>94.87%</code> on <code>gpt-5-mini</code> / <code>84.23%</code> on <code>gpt-4o</code>, Hindsight <code>94.6%</code>, Mem0 hosted <code>94.4%</code>, Supermemory <code>94.0%</code>, <code>rohitg00/agentmemory</code> <code>92.6%</code>, Honcho <code>90.4%</code>; EmergenceMem reports <code>86.0%</code> and Zep <code>71.2%</code>). Under second-judge cross-grading (<code>claude-sonnet-5-5</code>), AgentOS <code>LongMemEval-S</code> (<code>N = 500</code>) scored <code>82.6%</code> (<code>gpt-6.3-astra</code>) and <code>79.0%</code> (<code>gpt-6.2-sol</code>); under <code>gpt-6.2-sol</code> second-judge cross-grading, the <code>$0</code> local ONNX <code>N = 500</code> run scored <code>85.2%</code> (<code>kappa = 0.904</code>).</li>
+<li><strong>Receipts &amp; guides:</strong> <a href="https://github.com/framerslab/agentos-bench/blob/master/results/2026-12/README.md">December 2026 JSON Receipts</a> · <a href="./docs/evaluation/GMI_VS_AGENT.md">GMI vs. <code>agent()</code> Study</a> · <a href="https://docs.agentos.sh/benchmarks">Benchmark Docs (<code>docs.agentos.sh/benchmarks</code>)</a> · <a href="./docs/safety/PREMISE_CONTRADICTION_GUARDRAIL.md">PremiseGuard Recipes</a></li>
+</ul>
+</details>
+
+<a id="md:api-surfaces" class="tsd-anchor"></a><h2><a href="#md:api-surfaces">API Surfaces</a></h2><table>
+<thead>
+<tr>
+<th>Surface</th>
+<th>Role</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><strong><code>agent()</code> / <code>souledAgent()</code> / <code>gmi()</code></strong></td>
+<td><code>agent()</code> runs lightweight sessions with tools, hooks, and personality; <code>souledAgent()</code> attaches a <code>SOUL.md</code> workspace; <code>gmi()</code> (or <code>runtime: &#39;gmi&#39;</code>) runs a persistent Generalized Mind Instance with SQLite/PostgreSQL cognitive memory and default-on false-premise checks. With <code>systemBlocks</code>, the soul&#39;s prose and style are left out and its hard limits still close the prompt.</td>
+</tr>
+<tr>
+<td><strong><code>agency()</code></strong></td>
+<td>Multi-agent teams with <code>7</code> strategies (<code>graph</code>, <code>sequential</code>, <code>parallel</code>, <code>debate</code>, <code>review-loop</code>, <code>hierarchical</code>, <code>panel</code>), approval gates, structured output, provenance, and runtime specialist spawning.</td>
+</tr>
+<tr>
+<td><strong><code>AgentOS.create()</code></strong></td>
+<td>Full multi-tenant runtime coordinating personas, cognitive memory, streaming guardrails, GraphRAG, voice pipelines, <code>37</code> channel adapters, and runtime tool forging.</td>
+</tr>
+<tr>
+<td><strong>Helpers &amp; Graphs</strong></td>
+<td><code>createPremiseGuard()</code>, <code>verifyPremise()</code>, <code>generateText()</code>, <code>streamText()</code>, <code>generateObject()</code>, <code>generateImage()</code>, <code>generateVideo()</code>, <code>generateMusic()</code>, <code>performOCR()</code>, <code>embedText()</code>, plus <code>workflow()</code>, <code>AgentGraph</code>, and <code>mission()</code>.</td>
+</tr>
+</tbody></table>
+<p>Automatic fallback across configured providers is enabled by default on <code>generateText()</code>, <code>streamText()</code>, <code>agent()</code>, and <code>agency()</code> (pass <code>fallbackProviders: []</code> to disable or a custom list to override).</p>
+<a id="md:runnable-examples" class="tsd-anchor"></a><h2><a href="#md:runnable-examples">Runnable Examples</a></h2><p>Scripts under <a href="https://github.com/framerslab/agentos/tree/master/examples"><code>examples/</code></a> run from a built clone (<code>pnpm example &lt;name&gt;</code>). Files under <a href="https://github.com/framerslab/agentos/tree/master/examples/voice-platform"><code>examples/voice-platform</code></a> export <code>run(options)</code> for telephony and WebSocket hosts.</p>
+<pre><code class="language-bash"><span class="hl-0">git</span><span class="hl-1"> </span><span class="hl-2">clone</span><span class="hl-1"> </span><span class="hl-2">https://github.com/framerslab/agentos.git</span><span class="hl-1"> &amp;&amp; </span><span class="hl-4">cd</span><span class="hl-1"> </span><span class="hl-2">agentos</span><br/><span class="hl-0">pnpm</span><span class="hl-1"> </span><span class="hl-2">install</span><span class="hl-1"> &amp;&amp; </span><span class="hl-0">pnpm</span><span class="hl-1"> </span><span class="hl-2">build</span><br/><span class="hl-1">AGENTOS_PROVIDER</span><span class="hl-3">=</span><span class="hl-2">anthropic</span><span class="hl-1"> </span><span class="hl-0">pnpm</span><span class="hl-1"> </span><span class="hl-2">example</span><span class="hl-1"> </span><span class="hl-2">agency-graph</span>
+</code><button>Copy</button></pre>
+<table>
+<thead>
+<tr>
+<th>Script</th>
+<th>Demonstrates</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><a href="https://github.com/framerslab/agentos/blob/master/examples/high-level-api.mjs"><code>high-level-api.mjs</code></a></td>
+<td><code>agent()</code>, <code>generateText()</code>, <code>streamText()</code>, <code>generateObject()</code>, and <code>generateImage()</code></td>
+</tr>
+<tr>
+<td><a href="https://github.com/framerslab/agentos/blob/master/examples/agency-graph.mjs"><code>agency-graph.mjs</code></a></td>
+<td>Multi-agent DAG across Anthropic, OpenAI, and Gemini</td>
+</tr>
+<tr>
+<td><a href="https://github.com/framerslab/agentos/blob/master/examples/emergent-hierarchical-spawning.mjs"><code>emergent-hierarchical-spawning.mjs</code></a></td>
+<td>Manager forging runtime tools and spawning specialist seats</td>
+</tr>
+<tr>
+<td><a href="https://github.com/framerslab/agentos/blob/master/examples/query-router.mjs"><code>query-router.mjs</code></a></td>
+<td>Hybrid vector + lexical retrieval routing</td>
+</tr>
+<tr>
+<td><a href="https://github.com/framerslab/agentos/blob/master/examples/rerank-local-cross-encoder.mjs"><code>rerank-local-cross-encoder.mjs</code></a></td>
+<td>In-process local ONNX cross-encoder reranking</td>
+</tr>
+<tr>
+<td><a href="https://github.com/framerslab/agentos/blob/master/examples/workflow-dsl.mjs"><code>workflow-dsl.mjs</code></a></td>
+<td><code>workflow()</code> DAG execution with checkpoints</td>
+</tr>
+<tr>
+<td><a href="https://github.com/framerslab/agentos/tree/master/examples/voice-platform"><code>examples/voice-platform</code></a></td>
+<td>Host integration samples for telephony and custom endpoints</td>
+</tr>
+<tr>
+<td><a href="https://github.com/framerslab/agentos/tree/master/examples/mars-genesis"><code>examples/mars-genesis</code></a></td>
+<td>Multi-agent HEXACO simulation over a deterministic kernel</td>
+</tr>
+</tbody></table>
+<a id="md:ecosystem-amp-contributing" class="tsd-anchor"></a><h2><a href="#md:ecosystem-amp-contributing">Ecosystem &amp; Contributing</a></h2><ul>
+<li><strong>Packages:</strong> <a href="https://www.npmjs.com/package/@framers/agentos"><code>@framers/agentos</code></a> · <a href="https://www.npmjs.com/package/@framers/agentos-extensions"><code>@framers/agentos-extensions</code></a> (<code>100+</code> channel, tool &amp; guardrail packs) · <a href="https://www.npmjs.com/package/@framers/agentos-skills"><code>@framers/agentos-skills</code></a> (<code>88</code> curated <code>SKILL.md</code> skills) · <a href="https://www.npmjs.com/package/@framers/sql-storage-adapter"><code>@framers/sql-storage-adapter</code></a> · <a href="https://github.com/framerslab/agentos-bench"><code>framerslab/agentos-bench</code></a> · <a href="https://github.com/framerslab/agentos-workbench">AgentOS Workbench</a></li>
+<li><strong>Built on AgentOS:</strong> <a href="https://wilds.ai">Wilds.ai</a> · <a href="https://paracosm.agentos.sh">Paracosm</a> (<a href="https://paracosm.agentos.sh/sim">live demo</a>) · <a href="https://wunderland.sh">Wunderland</a></li>
+<li><strong>Contributing:</strong> See <a href="./CONTRIBUTING.md">CONTRIBUTING.md</a>, <a href="./docs/contributing/new-provider.md">Adding a Provider</a>, <a href="./.github/SECURITY.md">Security Policy</a>, <a href="./.github/CODE_OF_CONDUCT.md">Code of Conduct</a>, and <a href="./SPONSORS.md">SPONSORS.md</a> (<code>team@frame.dev</code>).</li>
+</ul>
+<p><strong>License:</strong> <a href="./LICENSE">Apache 2.0</a> · Built by <a href="https://frame.dev">Frame.dev</a></p>
+</div></div><div class="col-sidebar"><div class="page-menu"><div class="tsd-navigation settings"><details class="tsd-index-accordion"><summary class="tsd-accordion-summary"><h3><svg width="20" height="20" viewBox="0 0 24 24" fill="none"><use href="assets/icons.svg#icon-chevronDown"></use></svg>Settings</h3></summary><div class="tsd-accordion-details"><div class="tsd-filter-visibility"><h4 class="uppercase">Member Visibility</h4><form><ul id="tsd-filter-options"><li class="tsd-filter-item"><label class="tsd-filter-input"><input type="checkbox" id="tsd-filter-protected" name="protected" checked/><svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true"><rect class="tsd-checkbox-background" width="30" height="30" x="1" y="1" rx="6" fill="none"></rect><path class="tsd-checkbox-checkmark" d="M8.35422 16.8214L13.2143 21.75L24.6458 10.25" stroke="none" stroke-width="3.5" stroke-linejoin="round" fill="none"></path></svg><span>Protected</span></label></li><li class="tsd-filter-item"><label class="tsd-filter-input"><input type="checkbox" id="tsd-filter-inherited" name="inherited" checked/><svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true"><rect class="tsd-checkbox-background" width="30" height="30" x="1" y="1" rx="6" fill="none"></rect><path class="tsd-checkbox-checkmark" d="M8.35422 16.8214L13.2143 21.75L24.6458 10.25" stroke="none" stroke-width="3.5" stroke-linejoin="round" fill="none"></path></svg><span>Inherited</span></label></li><li class="tsd-filter-item"><label class="tsd-filter-input"><input type="checkbox" id="tsd-filter-alpha" name="alpha"/><svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true"><rect class="tsd-checkbox-background" width="30" height="30" x="1" y="1" rx="6" fill="none"></rect><path class="tsd-checkbox-checkmark" d="M8.35422 16.8214L13.2143 21.75L24.6458 10.25" stroke="none" stroke-width="3.5" stroke-linejoin="round" fill="none"></path></svg><span>Alpha</span></label></li><li class="tsd-filter-item"><label class="tsd-filter-input"><input type="checkbox" id="tsd-filter-beta" name="beta"/><svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true"><rect class="tsd-checkbox-background" width="30" height="30" x="1" y="1" rx="6" fill="none"></rect><path class="tsd-checkbox-checkmark" d="M8.35422 16.8214L13.2143 21.75L24.6458 10.25" stroke="none" stroke-width="3.5" stroke-linejoin="round" fill="none"></path></svg><span>Beta</span></label></li></ul></form></div><div class="tsd-theme-toggle"><h4 class="uppercase">Theme</h4><select id="tsd-theme"><option value="os">OS</option><option value="light">Light</option><option value="dark">Dark</option></select></div></div></details></div><details open class="tsd-index-accordion tsd-page-navigation"><summary class="tsd-accordion-summary"><h3><svg width="20" height="20" viewBox="0 0 24 24" fill="none"><use href="assets/icons.svg#icon-chevronDown"></use></svg>On This Page</h3></summary><div class="tsd-accordion-details"><a href="#md:agentos"><span>AgentOS</span></a><ul><li><a href="#md:quick-start"><span>Quick <wbr/>Start</span></a></li><li><ul><li><a href="#md:1-stateful-agent-or-persistent-gmi-agent--gmi"><span>1. <wbr/>Stateful agent or persistent GMI (agent() / gmi())</span></a></li><li><ul><li><a href="#md:what-is-hybrid-recall-architecture-defaults-amp-configuration"><span>What is <wbr/>Hybrid <wbr/>Recall? (<wbr/>Architecture, <wbr/>Defaults &amp; <wbr/>Configuration)</span></a></li></ul></li><li><a href="#md:2-multi-agent-team-across-providers-agency"><span>2. <wbr/>Multi-<wbr/>agent team across providers (agency())</span></a></li></ul></li><li><a href="#md:how-agentos-compares"><span>How <wbr/>AgentOS <wbr/>Compares</span></a></li><li><a href="#md:head-to-head-benchmarks"><span>Head-<wbr/>to-<wbr/>Head <wbr/>Benchmarks</span></a></li><li><ul><li><a href="#md:cross-library-matrix-100-matched-models-embeddings-amp-blind-judges"><span>Cross-<wbr/>Library <wbr/>Matrix (100% <wbr/>Matched <wbr/>Models, <wbr/>Embeddings &amp; <wbr/>Blind <wbr/>Judges)</span></a></li><li><ul><li><a href="#md:agentos-reader-model-ablations-single-library"><span>AgentOS <wbr/>Reader-<wbr/>Model <wbr/>Ablations (<wbr/>Single <wbr/>Library)</span></a></li></ul></li><li><a href="#md:long-horizon-scale-gmi-vs-agent-amp-frontier-evaluations"><span>Long-<wbr/>Horizon <wbr/>Scale, GMI vs. agent() &amp; <wbr/>Frontier <wbr/>Evaluations</span></a></li></ul></li><li><a href="#md:api-surfaces"><span>API <wbr/>Surfaces</span></a></li><li><a href="#md:runnable-examples"><span>Runnable <wbr/>Examples</span></a></li><li><a href="#md:ecosystem-amp-contributing"><span>Ecosystem &amp; <wbr/>Contributing</span></a></li></ul></div></details></div><div class="site-menu"><nav id="tsd-sidebar-links" class="tsd-navigation"><a href="https://docs.agentos.sh/documentation">Documentation</a><a href="https://docs.agentos.sh/getting-started/high-level-api">High-Level API</a><a href="https://docs.agentos.sh/features/unified-orchestration">Unified Orchestration</a><a href="https://docs.agentos.sh/features/guardrails">Guardrails</a><a href="https://docs.agentos.sh/skills">Skills</a></nav><nav class="tsd-navigation"><a href="modules.html" class="current"><svg class="tsd-kind-icon" viewBox="0 0 24 24"><use href="assets/icons.svg#icon-1"></use></svg><span>@framers/agentos - v0.13.150</span></a><ul class="tsd-small-nested-navigation" id="tsd-nav-container" data-base="."><li>Loading...</li></ul></nav></div></div></div><footer><p class="tsd-generator">Generated using <a href="https://typedoc.org/" target="_blank">TypeDoc</a></p></footer><div class="overlay"></div></body></html>
