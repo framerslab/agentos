@@ -58,7 +58,8 @@ const DROPPED_TURNS_KEPT = 64;
 
 /** Maximum window length per chunk and total scan cap inspected by pragmatic friction / confusion detectors. */
 const MAX_PRAGMATIC_PROBE_CHARS = 1000;
-const MAX_PRAGMATIC_TOTAL_SCAN_CHARS = 32_768;
+const MAX_PRAGMATIC_HEAD_SCAN_CHARS = 28_672;
+const MAX_PRAGMATIC_TAIL_SCAN_CHARS = 4_096;
 const PRAGMATIC_CHUNK_STEP = 940;
 
 /**
@@ -66,15 +67,16 @@ const PRAGMATIC_CHUNK_STEP = 940;
  * AFINN/VADER normalization either scores below intensity 0.6 (single -2 terms)
  * or masks when polite tokens ("please", "clear", "help") appear in the same message.
  * Anchored to assistant-directed phrasing so routine technical questions
- * ("how do I make this stop throwing on null?", "I just asked my team lead") do not match.
+ * ("how do I make this stop throwing on null?", "the build is still not working") do not match.
  */
 const PRAGMATIC_FRUSTRATION_PATTERNS: readonly RegExp[] = [
-  /\b(?:frustrat(?:ed|ing)|exasperat(?:ed|ing)|infuriat(?:ed|ing)|fed up|sick of|waste of time|completely useless|totally unhelpful)\b/i,
+  /\b(?:frustrat(?:ed|ing)|exasperat(?:ed|ing)|infuriat(?:ed|ing)|waste of time|completely useless|totally unhelpful)\b/i,
+  /\b(?:fed up|sick) (?:with|of) (?:this|you|your|these (?:answers|replies|responses))\b/i,
   /\b(?:please |just |can you |could you )?stop (?:giving(?:\s+me)?|dumping|repeating(?:\s+yourself)?|overcomplicating|lecturing|rambling|ignoring (?:me|my|what i))\b/i,
   /\b(?:you're|you are|this is) (?:still )?(?:overcomplicating|ignoring|missing the point|not answering|not listening|making (?:this|it) (?:way )?too (?:hard|complicated))\b/i,
   /\b(?:wall of text|walls of text|cut the (?:jargon|fluff|filler|lecture)|skip the (?:jargon|fluff|filler|lecture)|too (?:much jargon|wordy|verbose|convoluted))\b/i,
   /\bi (?:already|just) (?:told|asked|said to) you\b|\bas i (?:already )?(?:told you|said earlier)\b/i,
-  /\bstill (?:doesn't make sense|doesnt make sense|not working|doesn't work|doesnt work|unhelpful|wrong)\b/i,
+  /\b(?:that|this|your (?:answer|reply|response|explanation|suggestion|fix)) still (?:doesn't make sense|doesnt make sense|isn't helpful|is not helpful|is unhelpful|is wrong)\b/i,
 ];
 
 const UNAMBIGUOUS_CONFUSION_KEYWORDS: readonly string[] = [
@@ -111,21 +113,28 @@ const CONTEXTUAL_INQUIRY_KEYWORDS: readonly string[] = [
 
 function collectPragmaticProbeChunks(userInput: string): string[] {
   if (!userInput) return [];
-  const bounded =
-    userInput.length > MAX_PRAGMATIC_TOTAL_SCAN_CHARS
-      ? userInput.slice(0, MAX_PRAGMATIC_TOTAL_SCAN_CHARS)
-      : userInput;
-  if (bounded.length <= MAX_PRAGMATIC_PROBE_CHARS) {
-    const single = bounded.replace(/\s+/g, ' ').trim();
-    return single ? [single] : [];
-  }
+  const totalLimit = MAX_PRAGMATIC_HEAD_SCAN_CHARS + MAX_PRAGMATIC_TAIL_SCAN_CHARS;
+  const segments =
+    userInput.length > totalLimit
+      ? [
+          userInput.slice(0, MAX_PRAGMATIC_HEAD_SCAN_CHARS),
+          userInput.slice(-MAX_PRAGMATIC_TAIL_SCAN_CHARS),
+        ]
+      : [userInput];
   const chunks: string[] = [];
-  for (let offset = 0; offset < bounded.length; offset += PRAGMATIC_CHUNK_STEP) {
-    const slice = bounded
-      .slice(offset, offset + MAX_PRAGMATIC_PROBE_CHARS)
-      .replace(/\s+/g, ' ')
-      .trim();
-    if (slice) chunks.push(slice);
+  for (const segment of segments) {
+    if (segment.length <= MAX_PRAGMATIC_PROBE_CHARS) {
+      const single = segment.replace(/\s+/g, ' ').trim();
+      if (single) chunks.push(single);
+      continue;
+    }
+    for (let offset = 0; offset < segment.length; offset += PRAGMATIC_CHUNK_STEP) {
+      const slice = segment
+        .slice(offset, offset + MAX_PRAGMATIC_PROBE_CHARS)
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (slice) chunks.push(slice);
+    }
   }
   return chunks;
 }

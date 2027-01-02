@@ -59,9 +59,9 @@ await copilot.close();
 
 #### What is Hybrid Recall? (Architecture, Defaults & Configuration)
 
-Pure vector search (`retrieval: 'dense'`) matches paraphrased meaning (`30–31 / 32` on our zero-overlap paraphrase suite) but can blur exact IDs, SKUs, dates, and error codes; pure keyword search catches exact strings (`14 / 32` on paraphrases). **Hybrid Recall** (`memory.recall.retrieval: 'hybrid'`) runs **parallel local retrieval legs** over the same SQLite, PostgreSQL, or custom store using **one** query embedding and zero external search or rerank vendor calls after embedding:
+Pure vector search (`retrieval: 'dense'`) matches paraphrased meaning (`30–31 / 32` on our zero-overlap paraphrase suite) but can blur exact IDs, SKUs, dates, and error codes; pure keyword search catches exact strings (`14 / 32` on paraphrases). **Hybrid Recall** (`memory.recall.retrieval: 'hybrid'`) runs **parallel local retrieval legs** over the same SQLite, PostgreSQL, or custom store using **one** query embedding and zero external search or rerank vendor calls after embedding when `rerank` is `'none'` or `'local'` *(opting into `rerank: { kind: 'llm', ... }` invokes your configured judge model)*:
 
-1. **Dense semantic leg** — cosine vector search scored with six cognitive signals (`similarity`, Ebbinghaus `strength`, `recency`, 3-axis affect `emotionalCongruence`, `graphActivation`, and `importance`, or pure cosine under `order: 'relevance'`).
+1. **Dense semantic leg** — cosine vector search scored with cognitive signals (`similarity`, Ebbinghaus `strength`, `recency`, 3-axis affect `emotionalCongruence`, and `importance`, plus optional `graphActivation` when `memory.graphActivation` is enabled; or pure cosine under `order: 'relevance'`).
 2. **Lexical exact-words leg** — full-text lexical search (`FTS5` or `FTS4` on SQLite by adapter, `tsvector` on PostgreSQL, or an in-process lexical fallback when no SQL `Brain` store is attached) plus an exact-words reserve slot on memory questions.
 3. **Recency leg** — recent episodic and semantic traces so newly established context stays represented.
 4. **Optional Layer-2 GraphRAG leg (`graphRag: true`)** — per-scope entity and relationship expansion ([`STACKED_GRAPHRAG.md`](./docs/memory/STACKED_GRAPHRAG.md)), appended as a separate RRF list when enabled.
@@ -70,7 +70,7 @@ After the active legs return, the recall pipeline fuses and deduplicates candida
 
 | `memory.recall` / `memory` Option | Built-In Default (`gmi({ memory: true })`) | Benchmark Hybrid Stack (`AgentOS Hybrid`) |
 | --- | --- | --- |
-| `memory.recall.retrieval` | `'dense'` *(dense cosine + 6-signal cognitive order)* | `'hybrid'` *(Dense + FTS5/BM25 + Recency RRF fusion)* |
+| `memory.recall.retrieval` | `'dense'` *(dense cosine + cognitive priority order)* | `'hybrid'` *(Dense + lexical FTS/tsvector + Recency RRF fusion)* |
 | `memory.recall.neighborExpansion` | `undefined` *(off)* | `{}` *(expands top `4` seed hits with up to `4` `±1` adjacent turns)* |
 | `memory.recall.rerank` | `'none'` | `{ kind: 'local', model: 'cross-encoder/ms-marco-MiniLM-L6-v2', revision: '233902d25c440f23af6f7d6e94d2946bac0bee0a' }` *(or `'none'`)* |
 | `memory.graphRag` | `undefined` *(off)* | `true` *(optional Layer-2 per-scope entity & relationship GraphRAG leg)* |

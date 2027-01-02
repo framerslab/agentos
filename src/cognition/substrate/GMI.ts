@@ -94,7 +94,12 @@ import { SentimentTracker, probeImmediateTurnPostureCues } from './SentimentTrac
 import { createGMIEvent, GMIEventType } from './GMIEvent';
 import type { RelationshipEngine } from '../relationship/RelationshipEngine.js';
 import type { RelationshipTurnPrepResult } from '../relationship/types.js';
-import { MetapromptExecutor, sanitizeAdvisoryStrategyText } from './MetapromptExecutor';
+import {
+  MetapromptExecutor,
+  normalizeAllowedSkillLevel,
+  normalizeAllowedTaskComplexity,
+  sanitizeAdvisoryStrategyText,
+} from './MetapromptExecutor';
 import { feedbackTraceMessage, type NormalizedUserFeedback } from './userFeedback';
 import { resolveReasoningTraceLimits, type ReasoningTraceLimits } from './reasoningTraceLimits';
 import { settlesWithin, shutdownTimeoutOrDefault } from './shutdownBound';
@@ -1925,16 +1930,7 @@ export class GMI implements IGMI {
       : history.slice(start).map((message) => this.conversationHistoryManager.convertToConversationMessage(message));
   }
 
-  /**
-   * Makes `messages` the whole conversation history. An empty array is
-   * authoritative: it empties the history (unlike
-   * `metadata.conversationHistoryForPrompt`, which a turn ignores when empty).
-   * The sentiment tracker and the metaprompts read the same history. What the
-   * GMI recorded about turns the new history no longer holds is dropped too:
-   * the details of their reasoning-trace entries and the input excerpts of
-   * their sentiment records (a turn stays while a user message with its input
-   * is in the history).
-   */
+  /** Serializes working-memory writes and deletes for `currentMetapromptAdaptation`. */
   private enqueueAdaptationPersist(
     next: ActiveMetapromptAdaptation | null,
     expectedGen = this.adaptationGeneration,
@@ -1967,6 +1963,7 @@ export class GMI implements IGMI {
     return swallowErrors ? this.adaptationPersistChain : op;
   }
 
+  /** Invalidates active and in-flight metaprompt adaptations when conversation history changes. */
   private resetActiveAdaptationForHistoryChange(deleteFromWorkingMemory: boolean): void {
     this.adaptationGeneration += 1;
     const resetGen = this.adaptationGeneration;
@@ -1981,6 +1978,16 @@ export class GMI implements IGMI {
     }
   }
 
+  /**
+   * Makes `messages` the whole conversation history. An empty array is
+   * authoritative: it empties the history (unlike
+   * `metadata.conversationHistoryForPrompt`, which a turn ignores when empty).
+   * The sentiment tracker and the metaprompts read the same history. What the
+   * GMI recorded about turns the new history no longer holds is dropped too:
+   * the details of their reasoning-trace entries and the input excerpts of
+   * their sentiment records (a turn stays while a user message with its input
+   * is in the history).
+   */
   public replaceHistory(messages: ConversationMessage[]): void {
     const latestRecordedTurnId =
       this.turnInputs.size > 0 ? Array.from(this.turnInputs.keys()).pop() : undefined;
@@ -2114,8 +2121,7 @@ export class GMI implements IGMI {
         this.turnLearning = undefined;
         this.turnRagSources = undefined;
         this.turnRetrievedContext = undefined;
-        this.currentMetapromptAdaptation = null;
-        this.turnAdaptationBlock = undefined;
+        this.resetActiveAdaptationForHistoryChange(true);
       }
       this.reasoningTrace.conversationId = conversationId;
     }
@@ -2237,11 +2243,16 @@ export class GMI implements IGMI {
           : prior?.kind === 'error_recovery'
             ? 'focused, patient error recovery'
             : 'focused adaptive response';
-    const skill = prior?.userSkillLevel || this.currentUserContext?.skillLevel || 'adaptive';
+    const skill =
+      normalizeAllowedSkillLevel(prior?.userSkillLevel) ||
+      normalizeAllowedSkillLevel(this.currentUserContext?.skillLevel) ||
+      'adaptive';
     const complexity =
       hasFrustration || hasConfusion
-        ? prior?.taskComplexity || 'simple'
-        : prior?.taskComplexity || this.currentTaskContext?.complexity || 'moderate';
+        ? normalizeAllowedTaskComplexity(prior?.taskComplexity) || 'simple'
+        : normalizeAllowedTaskComplexity(prior?.taskComplexity) ||
+          normalizeAllowedTaskComplexity(this.currentTaskContext?.complexity) ||
+          'moderate';
 
     const lines = [
       '## Adaptive Turn Posture',
@@ -2682,7 +2693,7 @@ export class GMI implements IGMI {
       );
       if (turnInput.metadata?.isToolContinuation !== true) {
         this.lastTurnInput = historyAtTurnStart.find((message) => !messagesBeforeInput.has(message));
-        this.turnAdaptationBlock = undefined;
+        if (!paused) this.turnAdaptationBlock = undefined;
       }
       const turnMessages: ChatMessage[] = paused ? paused.messages.slice(1) : [];
       for (const answer of hostResults) {
@@ -2916,7 +2927,8 @@ export class GMI implements IGMI {
       const pinnedStaticPrefixMaxTokens = paused ? paused.pinnedStaticPrefixMaxTokens
         : strictPrefix ? this.memoryBridge?.staticPrefixMaxTokens() : undefined;
       let turnRetrievedContext = continuedTurnContext ?? "";
-      let turnAdaptationPromptBlock: string | undefined = continuesTurn ? this.turnAdaptationBlock : undefined;
+      let turnAdaptationPromptBlock: string | undefined =
+        continuesTurn || paused ? this.turnAdaptationBlock : undefined;
       main_processing_loop: while (safetyBreak < maxToolLoopIterations || schemaRepairPrompt !== undefined) {
         if (stop.signal.aborted) break;
         safetyBreak++;
@@ -3036,7 +3048,7 @@ export class GMI implements IGMI {
         // The rendering this call's hops start from: the turn's first, on its first call and on every later one.
         const assembledMemoryContext: AssembledMemoryContext | null = turnMemoryContext;
 
-        if (safetyBreak === 1 && !continuesTurn) {
+        if (safetyBreak === 1 && !continuesTurn && !paused) {
           if (soulAnswer?.sentiment === false) {
             // Policy suppresses sentiment profiling on this turn (minor / profiling: 'off'):
             // neither wait for prior metaprompts nor inject sentiment-derived posture.
@@ -3083,6 +3095,7 @@ export class GMI implements IGMI {
         } else if (
           safetyBreak > 1 &&
           !continuesTurn &&
+          !paused &&
           soulAnswer?.sentiment !== false &&
           sentimentDone() &&
           ownsState() &&

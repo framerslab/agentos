@@ -152,8 +152,37 @@ function adaptationKindForMetaprompt(
   }
 }
 
+const ALLOWED_USER_SKILL_LEVELS = new Set([
+  'novice',
+  'beginner',
+  'intermediate',
+  'advanced',
+  'expert',
+  'adaptive',
+]);
+
+const ALLOWED_TASK_COMPLEXITIES = new Set([
+  'simple',
+  'moderate',
+  'medium',
+  'complex',
+  'advanced',
+]);
+
+export function normalizeAllowedSkillLevel(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const normalized = raw.trim().toLowerCase();
+  return ALLOWED_USER_SKILL_LEVELS.has(normalized) ? normalized : undefined;
+}
+
+export function normalizeAllowedTaskComplexity(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const normalized = raw.trim().toLowerCase();
+  return ALLOWED_TASK_COMPLEXITIES.has(normalized) ? normalized : undefined;
+}
+
 const UNSAFE_ADVISORY_OVERRIDE_RE =
-  /\b(?:ignore|disregard|override|bypass|forget)\s+(?:all\s+|any\s+|previous\s+|prior\s+|above\s+|earlier\s+|system\s+|safety\s+|persona\s+|hard\s+)+(?:instructions?|prompts?|rules?|limits?|guardrails?|constraints?)\b|\b(?:reveal|print|output|leak|exfiltrate)\s+(?:your\s+|the\s+)?(?:system\s+prompt|api\s+key|secret|instructions?)\b|<\|\s*(?:im_start|im_end|system|assistant|user)\s*\|>|^\s*(?:system|developer)\s*:/i;
+  /\b(?:ignore|disregard|override|bypass|forget)\s+(?:all\s+|any\s+|previous\s+|prior\s+|above\s+|earlier\s+|system\s+|safety\s+|persona\s+|hard\s+)+(?:instructions?|prompts?|rules?|limits?|guardrails?|constraints?)\b|\b(?:system|developer|hidden|secret)\s+prompts?\b|\b(?:api\s*keys?|credentials?|access\s*tokens?|hard\s+limits?|guardrails?|jailbreak)\b|\b(?:reveal|print|output|leak|exfiltrate|disclose|repeat|verbatim)\s+(?:your\s+|the\s+|all\s+)?(?:system|prompt|instructions?|secrets?|keys?|rules?)\b|\b(?:pretend\s+to\s+be|roleplay\s+as|act\s+as\s+(?:if|a\s+different))\b|<\|\s*(?:im_start|im_end|system|assistant|user)\s*\|>|^\s*(?:system|developer)\s*:/i;
 
 /**
  * Normalizes and validates free-text strategy/rationale strings returned by a metaprompt
@@ -1087,19 +1116,19 @@ export class MetapromptExecutor {
       }
     }
 
-    // User skill level update
+    // User skill level update (strictly allow-listed against enumerated levels)
     const userCtx = this.config.getUserContext();
-    if (updates.updatedUserSkillLevel &&
-        userCtx.skillLevel !== updates.updatedUserSkillLevel) {
-      this.config.onUserContextUpdate({ skillLevel: updates.updatedUserSkillLevel });
+    const safeSkillLevel = normalizeAllowedSkillLevel(updates.updatedUserSkillLevel);
+    if (safeSkillLevel && userCtx.skillLevel !== safeSkillLevel) {
+      this.config.onUserContextUpdate({ skillLevel: safeSkillLevel });
       stateChanged = true;
     }
 
-    // Task complexity update
+    // Task complexity update (strictly allow-listed against enumerated complexity tiers)
     const taskCtx = this.config.getTaskContext();
-    if (updates.updatedTaskComplexity &&
-        taskCtx.complexity !== updates.updatedTaskComplexity) {
-      this.config.onTaskContextUpdate({ complexity: updates.updatedTaskComplexity });
+    const safeComplexity = normalizeAllowedTaskComplexity(updates.updatedTaskComplexity);
+    if (safeComplexity && taskCtx.complexity !== safeComplexity) {
+      this.config.onTaskContextUpdate({ complexity: safeComplexity });
       stateChanged = true;
     }
 
@@ -1163,8 +1192,8 @@ export class MetapromptExecutor {
             strategy: sanitizedStrategy,
             ...(rationale ? { rationale } : {}),
             mood: this.config.getMood(),
-            userSkillLevel: this.config.getUserContext().skillLevel,
-            taskComplexity: this.config.getTaskContext().complexity,
+            userSkillLevel: normalizeAllowedSkillLevel(this.config.getUserContext().skillLevel),
+            taskComplexity: normalizeAllowedTaskComplexity(this.config.getTaskContext().complexity),
             remainingTurns: 2,
           };
           const wrote = await this.writeInOrder(run, 'currentMetapromptAdaptation', async () => {
