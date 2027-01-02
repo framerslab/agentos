@@ -84,6 +84,8 @@ Which tools a step may name is one rule, checked when the composition is forged,
 | `hasSideEffects: true` | only when the host lists its name in `emergentConfig.compose.sideEffectingTools` |
 | nothing | never: the host declares the flag first |
 
+The step gate refuses a composition that names a tool marked `runBy: 'host'`. A composed step cannot pause for the host.
+
 `launch_agency` is never a step, whatever the host lists, since a team is launched from a turn: a workflow's step runs under the workflow's own timer, which would cut a team outside its launch's deadline and close path, and a composed tool would launch a team on every call of what the model sees as one tool. A composition or a workflow that names it is refused (`step_not_chainable`). A stored composition that names it, at any step, loads suspended with a reason of its own, `step_never_chainable`, which names no configuration key in the start-up line: no key, tool registration or `reactivateTool` call brings it back.
 
 For a persona with a non-empty `toolIds` list, the runtime checks every step before it offers, forges or starts a composition. This includes nested steps and steps whose test outputs the caller supplies. A step that the host resolves in its own registry is checked by name. A composed tool a host builds itself with `ComposableToolBuilder` over its own gate is one tool to the list and to a seat's allowlist: it is named by its own name, and its steps run through the host's gate.

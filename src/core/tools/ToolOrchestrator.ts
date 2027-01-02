@@ -1259,6 +1259,7 @@ export class ToolOrchestrator implements IToolOrchestrator {
       toolCallId: llmProvidedCallId,
       toolName: toolName,
       output: coreExecutorResult.success ? coreExecutorResult.output : null,
+      ...(coreExecutorResult.awaitsHost && tool.runBy === 'host' && requestDetails.handToHost ? { awaitsHost: true, hostArguments: coreExecutorResult.hostArguments } : {}),
       isError: !coreExecutorResult.success,
       errorDetails: !coreExecutorResult.success
         ? {

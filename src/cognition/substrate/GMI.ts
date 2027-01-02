@@ -64,10 +64,11 @@ import { customModelParamsAsSent } from '../../core/llm/providers/openrouter-onl
 import { cliConversationOverheadTokensOf, cliToolPromptOf, cliUserMessageTextOf, escapeCliText, isCliTextProvider } from '../../core/llm/providers/cliRequestText';
 import type { ZodType } from 'zod';
 import type { CompletionAttempt, CompletionOutcome, CompletionResolution, CompletionRoute } from '../../api/runtime/completionGateway.js';
-import { stepGap } from '../../api/runtime/stepText.js';
+import { stepGap, wholeTurnText } from '../../api/runtime/stepText.js';
 import { gmiTurnFinishReason } from '../../api/runtime/gmiFinishReason.js';
 import { checkStructuredReply, resolveStructuredReply, STRUCTURED_REPLY_REFUSED_ISSUE, structuredRepairMessage, StructuredReplyConfigError, type StructuredReplyOutput } from '../../api/runtime/structuredReply.js';
 import type { AgencyLaunchFrame } from '../../api/runtime/agencyLaunch/types';
+import { savedTurnOptions } from '../../api/runtime/externalToolPause.js';
 import { hostApplicationNote } from '../../api/runtime/applicationNote.js';
 import { recallTextParts } from '../../api/runtime/memoryDataBlock.js';
 
@@ -86,7 +87,7 @@ import { shownRecallTraceIds } from '../memory/core/prompt/MemoryPromptAssembler
 import type { MemoryShownItem } from '../../api/runtime/memoryWriteRecord.js';
 import type { MemoryRecallCapture } from '../memory/retrieval/recall/capture.js';
 import { effectiveRecallBudget, estimateMemoryTokens } from '../memory/retrieval/recall/budget.js';
-import { ConversationHistoryManager } from './ConversationHistoryManager';
+import { ConversationHistoryManager, inCallOrder } from './ConversationHistoryManager';
 import { scopeIdOf, taggedScopeId } from '../learning/scopes.js';
 import { CognitiveMemoryBridge, captureWithoutBlock, type CognitiveMemoryTurnLearning, type CognitiveMemoryTurnScope } from './CognitiveMemoryBridge';
 import { SentimentTracker } from './SentimentTracker';
@@ -709,6 +710,9 @@ export class GMI implements IGMI {
    */
   private lastTurnInput: ChatMessage | undefined;
 
+  /** Calls in this history that still need a result before another user message can follow. */
+  private pendingHostTurn?: { id: string; calls: ToolCallRequest[] };
+
   /** @inheritdoc */
   public lastTurnEndedAt: number | undefined;
 
@@ -766,6 +770,7 @@ export class GMI implements IGMI {
       // Selective re-initialization logic can be more granular if needed
       this.reasoningTrace = { gmiId: this.gmiId, personaId: '', entries: [] };
       this.conversationHistoryManager.clear();
+      this.pendingHostTurn = undefined;
     }
 
     this.traceLimits = resolveReasoningTraceLimits(persona, config);
@@ -1186,7 +1191,7 @@ export class GMI implements IGMI {
           turnId,
           userId,
           namespace,
-          text: continuation ? null : userText,
+          text: continuation && !turnInput.metadata?.pausedTurn ? null : userText,
           modelIds: modelId ? [modelId] : [],
           workflowSeat,
           ...(continuation ? { continuation: true } : {}),
@@ -1775,8 +1780,9 @@ export class GMI implements IGMI {
     gate: GMIToolCallGate,
     stepCalls: ToolCallRequest[],
     ragSources: GMIToolCallGateContext['ragSources'],
+    hostCalls: ReadonlySet<ToolCallRequest>,
   ): Promise<Array<GMIToolCallRefusal | null>> {
-    const context: GMIToolCallGateContext = { stepCalls, ...(ragSources && ragSources.length > 0 ? { ragSources } : {}) };
+    const context: GMIToolCallGateContext = { stepCalls, ...(hostCalls.size ? { hostCalls } : {}), ...(ragSources && ragSources.length > 0 ? { ragSources } : {}) };
     const refusals: Array<GMIToolCallRefusal | null> = [];
     for (const call of stepCalls) {
       refusals.push(await this.askToolCallGate(gate, call, context));
@@ -1893,6 +1899,7 @@ export class GMI implements IGMI {
 
   public hydrateConversationHistory(conversationHistory: ConversationMessage[]): void {
     this.conversationHistoryManager.hydrate(conversationHistory);
+    this.pendingHostTurn = undefined;
   }
 
   /**
@@ -1976,6 +1983,7 @@ export class GMI implements IGMI {
   public replaceHistory(messages: ConversationMessage[]): void {
     this.resetActiveAdaptationForHistoryChange(true);
     this.conversationHistoryManager.clear();
+    this.pendingHostTurn = undefined;
     if (messages.length > 0) this.conversationHistoryManager.hydrate(messages);
     this.forgetTurnsOutside(this.conversationHistoryManager.history);
   }
@@ -1984,6 +1992,7 @@ export class GMI implements IGMI {
   public clearHistory(): void {
     this.resetActiveAdaptationForHistoryChange(true);
     this.conversationHistoryManager.clear();
+    this.pendingHostTurn = undefined;
     this.forgetTurnsOutside([]);
   }
 
@@ -2007,6 +2016,7 @@ export class GMI implements IGMI {
     const hadAdaptation = this.currentMetapromptAdaptation !== null;
     this.resetActiveAdaptationForHistoryChange(false);
     this.conversationHistoryManager.clear();
+    this.pendingHostTurn = undefined;
     this.forgetTurnsOutside([]);
     // What the trace kept of those turns: an entry's message can quote the person (a provider's error does).
     this.reasoningTrace.entries.length = 0;
@@ -2446,26 +2456,40 @@ export class GMI implements IGMI {
     }
     this.state = GMIPrimeState.PROCESSING;
     const turnNumber = ++this.turnSequence;
+    const paused = turnInput.metadata?.pausedTurn;
+    // Only the stream keeps live preparation such as a gateway route and the learner's callbacks.
+    const prepared = turnInput.metadata?.prepared as {
+      history?: ChatMessage[];
+      resolution?: CompletionResolution;
+      learning?: TurnLearning;
+      memory?: AssembledMemoryContext | null;
+      lookupMemory?: GuardrailMemoryLookup;
+      sources?: GMIOutput['ragSources'];
+      retrieved?: string;
+    } | undefined;
     // A user turn starts at the primary hop; a tool continuation stays on the
     // hop that served the step it continues.
     let streamLogicalRelTurnId: number;
     let inheritedRelState: typeof this.turnRelationshipState;
-    if (turnInput.metadata?.isToolContinuation !== true) {
-      this.turnResolution = undefined;
+    if (paused || turnInput.metadata?.isToolContinuation !== true) {
+      this.turnResolution = paused && prepared &&
+        paused.options.preferredModelId === turnInput.metadata?.options?.preferredModelId &&
+        paused.options.preferredProviderId === turnInput.metadata?.options?.preferredProviderId
+        ? prepared.resolution : undefined;
       this.turnMemoryScope = memoryScopeOf(turnInput);
       this.turnWithholdsUserId = turnInput.metadata?.withholdUserId === true;
       this.turnSoulMemory = soulMemoryOf(turnInput);
-      this.turnSoulAnswer = undefined;
+      this.turnSoulAnswer = paused?.soulAnswer;
       this.activeLogicalRelationshipTurnId += 1;
       this.turnRelationshipState = undefined;
       streamLogicalRelTurnId = this.activeLogicalRelationshipTurnId;
       inheritedRelState = undefined;
-      this.turnLearning = undefined;
+      this.turnLearning = paused ? prepared?.learning : undefined;
       this.turnToolCallGate = toolCallGateOf(turnInput);
       this.turnModelSelection = modelSelectionOf(turnInput);
       this.turnLaunchFrame = launchFrameOf(turnInput);
-      this.turnRagSources = undefined;
-      this.turnRetrievedContext = undefined;
+      this.turnRagSources = paused ? prepared?.sources : undefined;
+      this.turnRetrievedContext = paused ? prepared?.retrieved : undefined;
     } else {
       streamLogicalRelTurnId = this.activeLogicalRelationshipTurnId;
       inheritedRelState = this.turnRelationshipState;
@@ -2526,17 +2550,16 @@ export class GMI implements IGMI {
     let aggregatedResponseText = "";
     const aggregatedToolCalls: ToolCallRequest[] = [];
     const aggregatedUiCommands: UICommand[] = [];
-    const aggregatedUsage: CostAggregator = { totalTokens: 0, promptTokens: 0, completionTokens: 0, breakdown: [] };
+    const aggregatedUsage: CostAggregator = paused ? { ...paused.usage, breakdown: paused.usage.breakdown?.slice() } : { totalTokens: 0, promptTokens: 0, completionTokens: 0, breakdown: [] };
       let lastErrorForOutput: GMIOutput['error'] = undefined;
     // The recall capture of the turn's memory assembly, for the turn's output: the error output carries it too, so a
     // turn that fails after its memory was assembled still reports what that assembly recalled.
     let turnMemoryRecall: MemoryRecallCapture | undefined;
     let turnMemoryShown: MemoryShownItem[] | undefined;
     let turnMemoryContextText: string | undefined;
-    // The turn's first rendering of its memory block, from its one recall: every model call of this stream (each step
-    // of its tool loop, a repair, each hop of each) sizes its own block from it. Held by this call alone, never by the
-    // GMI: nothing of it is kept between calls, written to the history or handed to a continuation.
-    let turnMemoryContext: AssembledMemoryContext | null = null;
+    // Live steps size their memory block from the same recall, including after a host call.
+    let turnMemoryContext: AssembledMemoryContext | null = prepared?.memory ?? null;
+    let lookupMemory = prepared?.lookupMemory;
     // The history the turn's requests left out: the report of the serving request that left the most messages out.
     let turnHistoryOmitted: PromptHistoryOmission | undefined;
 
@@ -2621,13 +2644,23 @@ export class GMI implements IGMI {
       const maxHistoryMessages = this.activePersona.conversationContextConfig?.maxMessages ||
                                this.activePersona.memoryConfig?.conversationContext?.maxMessages ||
                                DEFAULT_MAX_CONVERSATION_HISTORY_TURNS;
-      const messagesBeforeInput = new Set<ChatMessage>(this.conversationHistoryManager.history);
-      this.conversationHistoryManager.update(turnInput, maxHistoryMessages);
-      // The turn's prompt sources: this GMI's history once the input is
-      // recorded, the user message the input added (user-initiated turns
-      // only), the host's durable history when it passed one, and the
-      // assistant replies and tool results the loop below adds.
-      const historyAtTurnStart = [...this.conversationHistoryManager.history];
+      const hostResults = turnInput.metadata?.hostResults ?? [];
+      const pending = this.pendingHostTurn;
+      const answersCurrent = paused && pending?.id === turnId;
+      if (!answersCurrent && pending) {
+        for (const call of pending.calls) {
+          this.conversationHistoryManager.updateWithToolResult({
+            toolCallId: call.id, toolName: call.name, isError: true,
+            output: { code: 'EXTERNAL_TOOL_NOT_RUN', message: `A new turn started before the host answered '${call.name}'.` },
+          }, pending.id, true);
+        }
+      }
+      this.pendingHostTurn = undefined;
+      const messagesBeforeInput = new Set<ChatMessage>(paused ? prepared?.history : this.conversationHistoryManager.history);
+      if (!paused) this.conversationHistoryManager.update(turnInput, maxHistoryMessages);
+      const historyAtTurnStart = paused
+        ? [...messagesBeforeInput, paused.messages[0]]
+        : [...this.conversationHistoryManager.history];
       const currentUserMessage = historyAtTurnStart.find(
         (message) => message.role === 'user' && !messagesBeforeInput.has(message),
       );
@@ -2635,10 +2668,19 @@ export class GMI implements IGMI {
         this.lastTurnInput = historyAtTurnStart.find((message) => !messagesBeforeInput.has(message));
         this.turnAdaptationBlock = undefined;
       }
+      const turnMessages: ChatMessage[] = paused ? paused.messages.slice(1) : [];
+      for (const answer of hostResults) {
+        turnMessages.push(this.conversationHistoryManager.updateWithToolResult(answer, answersCurrent ? undefined : turnId));
+      }
+      if (hostResults.length) inCallOrder(turnMessages);
+      const failed = hostResults.find(answer => answer.isError);
+      if (failed && paused?.executionPolicy?.toolFailureMode === 'fail_closed') {
+        throw new GMIError(`Tool '${failed.toolName}' failed and execution policy is fail_closed.`, GMIErrorCode.TOOL_ERROR);
+      }
       // The turn's input, so a later replaceHistory() or clearHistory() can tell
       // whether the history still holds this turn. Bounded like the trace:
       // every turn on the trace has at least one entry there.
-      if (currentUserMessage) {
+      if (!paused && currentUserMessage) {
         this.turnInputs.delete(turnId);
         this.turnInputs.set(turnId, contentKey(currentUserMessage.content));
         while (this.turnInputs.size > this.traceLimits.maxEntries) {
@@ -2653,10 +2695,9 @@ export class GMI implements IGMI {
         ? turnContentText(currentUserMessage.content as GMITurnInput['content'])
         : '';
       const durableHistoryForPrompt =
-        Array.isArray(turnInput.metadata?.conversationHistoryForPrompt) && turnInput.metadata?.conversationHistoryForPrompt.length > 0
+        Array.isArray(turnInput.metadata?.conversationHistoryForPrompt) && turnInput.metadata.conversationHistoryForPrompt.length > 0
           ? (turnInput.metadata?.conversationHistoryForPrompt as ConversationMessage[])
           : null;
-      const turnMessages: ChatMessage[] = [];
 
       // A souled agent's answer for the turn, asked once before anything reads the person: a turn it allows no
       // sentiment (a minor, a person who objects to profiling, a failed policy hook, a forgotten person) is not scored.
@@ -2670,7 +2711,7 @@ export class GMI implements IGMI {
       }
 
       // Analyze sentiment of user input only when sentiment tracking is enabled, and never for a turn already stopped
-      if (this.activePersona.sentimentTracking?.enabled && soulAnswer?.sentiment !== false && !stop.signal.aborted) {
+      if (!paused && this.activePersona.sentimentTracking?.enabled && soulAnswer?.sentiment !== false && !stop.signal.aborted) {
         const lastMsg = this.conversationHistoryManager.history.length > 0
           ? this.conversationHistoryManager.history[this.conversationHistoryManager.history.length - 1]
           : null;
@@ -2746,7 +2787,7 @@ export class GMI implements IGMI {
           };
           this.activeRelPrep = activePrepEntry;
           try {
-            turnRelResult = await this.prepareRelationshipForTurn(
+            turnRelResult = paused?.relationship ?? await this.prepareRelationshipForTurn(
               activeRelEngine,
               {
                 counterpartyId: relUserId,
@@ -2785,9 +2826,7 @@ export class GMI implements IGMI {
               userId: relUserId,
               userText: currentTurnText,
               context: relTurnContext,
-              // Rebuilt continuations prepare posture/context only; never re-score a user turn
-              // that did not originate on this GMI instance.
-              observed: continuesTurn,
+              observed: continuesTurn && !paused,
             };
             this.turnRelationshipState = streamRelState;
           } else if (this.activeLogicalRelationshipTurnId !== streamLogicalRelTurnId) {
@@ -2822,10 +2861,13 @@ export class GMI implements IGMI {
       // configurable maxToolLoopIterations (GMIBaseConfig) keeps the safety
       // break in sync with LoopController's maxIterations concept.
       // -------------------------------------------------------------------
-      let safetyBreak = 0;
-      const maxToolLoopIterations = turnStepLimit(this.config.maxToolLoopIterations, turnInput.metadata?.options?.maxToolCallIterations);
+      const hostCalls: ToolCallRequest[] = [];
+      const stepsUsed = paused?.steps ?? 0;
+      let safetyBreak = stepsUsed;
+      const maxToolLoopIterations = turnStepLimit(this.config.maxToolLoopIterations,
+        paused?.limit ?? turnInput.metadata?.options?.maxToolCallIterations);
       let lastStep: StepFinishedChunkPayload | undefined;
-      let lastStepCalledTools = false;
+      let lastStepCalledTools = Boolean(paused);
       const checkTurnReply = turnInput.metadata?.onTurnReply;
       let replyCheck: Awaited<ReturnType<NonNullable<typeof checkTurnReply>>> | undefined;
       let schemaRepairPrompt: string | undefined;
@@ -2833,7 +2875,7 @@ export class GMI implements IGMI {
       // generateText's: the first step compares against the message the turn (or
       // the persona) names, each later step against the previous step's response.
       const requestedCacheDiagnostics = (turnInput.metadata?.options as Record<string, unknown> | undefined)?.cacheDiagnostics;
-      let stepCacheDiagnostics = cacheDiagnosticsSeed(
+      let stepCacheDiagnostics = paused?.cacheDiagnostics ?? cacheDiagnosticsSeed(
         requestedCacheDiagnostics !== undefined
           ? requestedCacheDiagnostics
           : (this.activePersona.defaultModelCompletionOptions as Record<string, unknown> | undefined)?.cacheDiagnostics,
@@ -2849,13 +2891,14 @@ export class GMI implements IGMI {
         if (error instanceof StructuredReplyConfigError) throw new GMIError(error.message, GMIErrorCode.VALIDATION_ERROR, { code: error.code });
         throw error;
       }
-      let structuredAttempts = 0;
+      let structuredAttempts = paused?.structuredAttempts ?? 0;
       let structuredResult: StructuredReplyOutput | undefined;
       // The context the turn's one retrieval returned: every model call of the turn sends it, the call after a tool
       // round or a repair as the first call did, since the system prompt is built again for each call.
       const strictPrefix = this.config.promptCacheLayout === 'strict-prefix' && this.promptEngine.acceptsStrictPrefixLayout === true;
       // Pin once per turn using the manager's configured traits and shares, before the first hop clamp.
-      const pinnedStaticPrefixMaxTokens = strictPrefix ? this.memoryBridge?.staticPrefixMaxTokens() : undefined;
+      const pinnedStaticPrefixMaxTokens = paused ? paused.pinnedStaticPrefixMaxTokens
+        : strictPrefix ? this.memoryBridge?.staticPrefixMaxTokens() : undefined;
       let turnRetrievedContext = continuedTurnContext ?? "";
       let turnAdaptationPromptBlock: string | undefined = continuesTurn ? this.turnAdaptationBlock : undefined;
       main_processing_loop: while (safetyBreak < maxToolLoopIterations || schemaRepairPrompt !== undefined) {
@@ -2869,7 +2912,8 @@ export class GMI implements IGMI {
         // Retrieval and memory recall run for a user turn's first model call only. A later call (after a tool round
         // or a repair) retrieves and recalls nothing: it sends the turn's one retrieval and the block of its one recall
         // again, sized for its own request.
-        const isUserInitiatedTurn = currentUserMessage !== undefined && turnMessages.length === 0;
+        const isUserInitiatedTurn = currentUserMessage !== undefined &&
+          (turnMessages.length === 0 || (paused && !prepared && safetyBreak === stepsUsed + 1));
         // A model call of the turn after its first: the turn has added messages after its own user message.
         const isLaterCall = turnMessages.length > 0;
 
@@ -2932,11 +2976,9 @@ export class GMI implements IGMI {
           ...(soulAnswer ? { soulAnswer } : {}),
         };
         const bridge = this.memoryBridge;
-        let lookupMemory: GuardrailMemoryLookup | undefined;
         if (isUserInitiatedTurn && soulAllowsRecall && (!turnSoul || soulAnswer?.recall === true) &&
             (!bridge || bridge.allowsPremiseLookup(memoryTurn))) {
           lookupMemory = async (query) => {
-            if (!ownsState() || stop.signal.aborted) return [];
             // The session hydrates priorMessages before the GMI trims its prompt. Search that snapshot
             // only on a tentative absence, excluding the exact tail already supplied to Stage A.
             const prior: GuardrailMemoryLookupHit[] = [];
@@ -2952,7 +2994,6 @@ export class GMI implements IGMI {
               query.preferAssistantUtterances,
             );
             const memory = await bridge?.lookupExactForPremiseGuard(query, memoryTurn) ?? [];
-            if (!ownsState() || stop.signal.aborted) return [];
             return [...history, ...memory].slice(0, query.limit ?? 12);
           };
         }
@@ -3289,6 +3330,7 @@ export class GMI implements IGMI {
         // What the serving attempt produced; read after the hop loop.
         let currentIterationTextResponse = "";
         let currentIterationToolCallRequests: ToolCallRequest[] = [];
+        const hostStepCalls = new Set<ToolCallRequest>();
         // Extended-thinking blocks emitted this step (Anthropic with thinking
         // enabled). Captured from the final chunk and stored on the assistant
         // turn so the next tool turn replays them verbatim, which Anthropic
@@ -3712,9 +3754,16 @@ export class GMI implements IGMI {
             if ((gatewayAttempt as { refused?: boolean } | undefined)?.refused !== true && !stop.signal.aborted) {
               try {
                 const effectiveRagSources = lastRagSources ?? continuedTurnSources;
+                // The evidence survives a pause. Each stream supplies its own lifetime.
+                const lookup = safetyBreak === stepsUsed + 1 ? lookupMemory : undefined;
+                const activeLookup: GuardrailMemoryLookup | undefined = lookup && (async query => {
+                  if (!ownsState() || stop.signal.aborted) return [];
+                  const hits = await lookup(query);
+                  return ownsState() && !stop.signal.aborted ? hits : [];
+                });
                 turnInput.metadata?.onMemoryContextReady?.({
                   stepIndex: safetyBreak - 1,
-                  ...(lookupMemory ? { lookupMemory } : {}),
+                  ...(activeLookup ? { lookupMemory: activeLookup } : {}),
                   hop: resolution?.hop ?? 0,
                   ...(stepMemoryContextText !== undefined ? { memoryContext: stepMemoryContextText } : {}),
                   ...(effectiveRagSources ? { ragSources: effectiveRagSources } : {}),
@@ -3769,17 +3818,22 @@ export class GMI implements IGMI {
                     ...(tc.thoughtSignature ? { thoughtSignature: tc.thoughtSignature } : {}),
                 }));
                 aggregatedToolCalls.push(...currentIterationToolCallRequests); // Aggregate for final output
-                yield this.createOutputChunk(
-                  turnInput.interactionId,
-                  GMIOutputChunkType.TOOL_CALL_REQUEST,
-                  [...currentIterationToolCallRequests],
-                  {
-                    metadata: {
-                      executionMode: 'internal',
-                      requiresExternalToolResult: false,
-                    },
-                  },
-                );
+                const internalCalls: ToolCallRequest[] = [];
+                for (const call of currentIterationToolCallRequests) {
+                  if (turnInput.metadata?.hostRunsTools && (await this.toolOrchestrator.getTool?.(call.name))?.runBy === 'host') {
+                    hostStepCalls.add(call);
+                  } else {
+                    internalCalls.push(call);
+                  }
+                }
+                if (internalCalls.length) {
+                  yield this.createOutputChunk(
+                    turnInput.interactionId,
+                    GMIOutputChunkType.TOOL_CALL_REQUEST,
+                    internalCalls,
+                    { metadata: { executionMode: 'internal', requiresExternalToolResult: false } },
+                  );
+                }
                 this.addTraceEntry(ReasoningEntryType.TOOL_CALL_REQUESTED, `LLM requested tool(s).`, { requests: currentIterationToolCallRequests });
               }
 
@@ -4018,6 +4072,7 @@ export class GMI implements IGMI {
           let refusals: Array<GMIToolCallRefusal | null> = [];
           const requestDetailsFor = (toolCallReq: ToolCallRequest): ToolExecutionRequestDetails => ({
             toolCallRequest: toolCallReq,
+            ...(turnInput.metadata?.hostRunsTools === true ? { handToHost: true } : {}),
             gmiId: this.gmiId, personaId: this.activePersona.id,
             personaCapabilities: this.activePersona.allowedCapabilities || [],
             userContext: this.currentUserContext, correlationId: turnId,
@@ -4038,7 +4093,7 @@ export class GMI implements IGMI {
             // The gate is asked about every call of the step before any of them runs, as the stream's chunk for the
             // step holds them all.
             refusals = toolCallGate
-              ? await this.askToolCallGateForStep(toolCallGate, currentIterationToolCallRequests, lastRagSources ?? continuedTurnSources)
+              ? await this.askToolCallGateForStep(toolCallGate, currentIterationToolCallRequests, lastRagSources ?? continuedTurnSources, hostStepCalls)
               : [];
             for (const [callIndex, toolCallReq] of currentIterationToolCallRequests.entries()) {
               const requestDetails = requestDetailsFor(toolCallReq);
@@ -4053,6 +4108,12 @@ export class GMI implements IGMI {
                 : await this.toolOrchestrator.processToolCall(requestDetails);
               callInFlight = undefined;
               toolExecutionResults.push(result);
+              if (result.awaitsHost) {
+                const checked = result.hostArguments ?? toolCallReq.arguments;
+                hostCalls.push({ ...toolCallReq, arguments: checked });
+                assistantMessage.tool_calls![callIndex].function.arguments = JSON.stringify(checked);
+                continue;
+              }
               this.addTraceEntry(ReasoningEntryType.TOOL_EXECUTION_RESULT, `Tool '${toolCallReq.name}' result. Success: ${!result.isError}`, { result });
               // A call that fails once the turn has stopped (refused for the stop, or running when it came) is the
               // stop's, not a tool failure: the turn ends as a stopped turn does, with the stop's abort, under any
@@ -4094,10 +4155,10 @@ export class GMI implements IGMI {
               error,
             ));
           }
-          // Recorded on success and failure alike, so the history this turn
-          // leaves answers every call its assistant message declared. Each
-          // recorded result is also published as a TOOL_RESULT chunk.
+          // The host's calls stay open until its results arrive or a new turn replaces this one.
+          if (hostCalls.length) this.pendingHostTurn = { id: turnId, calls: hostCalls };
           for (const tcResult of toolExecutionResults) {
+            if (tcResult.awaitsHost) continue;
             turnMessages.push(this.conversationHistoryManager.updateWithToolResult(tcResult));
             const toolResultPayload: ToolResultChunkPayload = {
               toolCallId: tcResult.toolCallId,
@@ -4110,6 +4171,7 @@ export class GMI implements IGMI {
           }
           if (toolRoundFailure) throw toolRoundFailure.error;
           if (ownsState()) this.state = GMIPrimeState.PROCESSING;
+          if (hostCalls.length) break main_processing_loop;
           if (!checkTurnReply || safetyBreak < maxToolLoopIterations) continue main_processing_loop;
         }
 
@@ -4144,7 +4206,7 @@ export class GMI implements IGMI {
       if (stop.signal.aborted) {
         throw new GMIError('Turn aborted before it committed.', GMIErrorCode.LLM_PROVIDER_ERROR, { turnId });
       }
-      if (safetyBreak === 0) {
+      if (safetyBreak === stepsUsed) {
         replyCheck = await checkTurnReply?.(false, aggregatedResponseText);
         if (stop.signal.aborted) {
           throw new GMIError('Turn aborted before it committed.', GMIErrorCode.LLM_PROVIDER_ERROR, { turnId });
@@ -4156,16 +4218,97 @@ export class GMI implements IGMI {
       if (replyCheck?.kind === 'rejected') {
         return { isFinal: true, responseText: null, usage: aggregatedUsage };
       }
+      const turnOutput = {
+        responseText: aggregatedResponseText || null,
+        usage: aggregatedUsage,
+        // A live continuation reuses the sources. A restart retrieves them again.
+        ragSources: lastRagSources ?? continuedTurnSources,
+        ...(turnMemoryRecall ? { memoryRecall: turnMemoryRecall } : {}),
+        ...(turnMemoryShown ? { memoryShown: turnMemoryShown } : {}),
+        ...(turnMemoryContextText ? { memoryContext: turnMemoryContextText } : {}),
+        ...(turnHistoryOmitted ? { historyOmitted: turnHistoryOmitted } : {}),
+      };
+      if (hostCalls.length) {
+        const { inputMessageId, executionPolicy, capabilityDiscovery, skillPromptContext, mode } = turnInput.metadata ?? {};
+        const turnTime = turnInput.metadata?.turnTime ?? turnInput.timestamp?.getTime();
+        const inputMessage = currentUserMessage ?? historyAtTurnStart[historyAtTurnStart.length - 1];
+        // A structured reply that was refused, and the request to repair it, are no part of the turn that goes on.
+        const keptMessages = turnMessages.filter((message, i) => message.role !== 'user' && turnMessages[i + 1]?.role !== 'user');
+        if (turnInput.metadata) {
+          const start = paused?.messages.length ?? 1;
+          const drafts = keptMessages.slice(start - 1)
+            .map((message, i) => ({ message, index: start + i, content: message.content }))
+            .filter(draft => draft.message.role === 'assistant');
+          turnInput.metadata.prepared = {
+            setReleasedText(text: string | null, record?: ChatMessage[]) {
+              // Preserve step boundaries only when the guard released the entire draft unchanged.
+              for (const draft of drafts) {
+                const target = record ? record[draft.index] : draft.message;
+                target.content = text === aggregatedResponseText
+                  ? draft.content
+                  : draft === drafts[drafts.length - 1] ? text : null;
+              }
+            },
+            history: durableHistoryForPrompt ? [] : historyAtTurnStart.filter(m => m !== inputMessage),
+            resolution: streamResolution, learning: turnLearning, memory: turnMemoryContext, lookupMemory,
+            sources: turnOutput.ragSources, retrieved: turnRetrievedContext,
+          };
+        }
+        return {
+          ...turnOutput, isFinal: false, toolCalls: hostCalls,
+          pausedTurn: {
+            interactionId: turnId, inputType: turnInput.type, inputMessageId,
+            userContextOverride: turnInput.userContextOverride, taskContextOverride: turnInput.taskContextOverride,
+            messages: [inputMessage, ...keptMessages],
+            steps: safetyBreak, limit: maxToolLoopIterations, usage: aggregatedUsage,
+            options: savedTurnOptions(turnInput.metadata?.options),
+            appendOnlyPrompt: paused?.appendOnlyPrompt ?? turnInput.metadata?.appendOnlyPrompt,
+            executionPolicy, capabilityDiscovery, skillPromptContext, mode, turnTime, recalled: turnInput.metadata?.recalled,
+            relationship: turnRelResult, soulAnswer, promptProfile: turnInput.metadata?.promptProfile, pinnedStaticPrefixMaxTokens,
+            cacheDiagnostics: stepCacheDiagnostics, structuredAttempts,
+          },
+        };
+      }
+
+      // A host wrapper can append its own call to a completed step. Keep the runtime rounds
+      // with the live input so that wrapper can resume without reading the session's history.
+      if (turnInput.metadata?.hostRunsTools && aggregatedToolCalls.length) {
+        turnInput.metadata.runtimeRounds = turnMessages
+          .filter(message => message.role === 'tool' || message.tool_calls?.length)
+          .map(message => this.conversationHistoryManager.convertToConversationMessage(message));
+      }
       committed = true;
       turnInput.metadata?.onTurnCommitted?.();
+      // The exchange is filed under the turn's memory scope session, when it named one, and, with a learning layer's
+      // scope ids, under the turn's own through its guard. On a souled agent's mind it is filed through the turn's view
+      // of the soul, and the turn does not wait for it: the output carries the record of the write.
+      const memorySessionId = this.turnMemoryScope?.sessionId;
+      const turnPremiseOutcome =
+        replyCheck?.kind === 'accepted' ? replyCheck.premiseGuardOutcome : undefined;
+      const releasedText = wholeTurnText(paused, aggregatedResponseText);
+      const synced = await this.memoryBridge?.syncForTurn(
+        memorySessionId ? { ...turnInput, sessionId: taggedScopeId(memorySessionId, '') } : turnInput,
+        releasedText,
+        turnLearning.memory,
+        turnSoul,
+        turnPremiseOutcome,
+      );
+      const memoryWrite = synced?.write;
+      const skipPostTurnIngestion =
+        turnPremiseOutcome?.quarantineUser === true ||
+        turnPremiseOutcome?.quarantineAssistant === true;
+      if (!skipPostTurnIngestion) {
+        await this.performPostTurnIngestion(
+          this.stringifyTurnContent(turnInput.content) ?? '',
+          releasedText,
+          turnInput.userId,
+        );
+      }
 
-      // Check and trigger all metaprompts (turn_interval, event_based, manual) BEFORE awaiting
-      // memoryBridge.syncForTurn() and post-turn ingestion so background metaprompt LLM requests
-      // run in parallel with turn-embedding I/O and settle before the next user turn starts.
-      // Only user messages count toward turn_interval triggers: tool continuations, system
-      // messages and tool responses do not.
+      // Check and trigger all metaprompts (turn_interval, event_based, manual).
+      // A paused user turn counts when its reply commits.
       const isUserTurn =
-        turnInput.metadata?.isToolContinuation !== true &&
+        (paused !== undefined || turnInput.metadata?.isToolContinuation !== true) &&
         (turnInput.type === GMIInteractionType.TEXT ||
           turnInput.type === GMIInteractionType.MULTIMODAL_CONTENT);
       if (
@@ -4179,7 +4322,7 @@ export class GMI implements IGMI {
           const obs = await streamRelState.engine.observeTurn({
             counterpartyId: streamRelState.userId,
             userText: streamRelState.userText,
-            assistantText: aggregatedResponseText,
+            assistantText: releasedText,
             prep: streamRelState.result,
             ...(relTurnTime !== undefined ? { nowMs: relTurnTime } : {}),
             ...(streamRelState.context !== undefined ? { turnContext: streamRelState.context } : {}),
@@ -4228,55 +4371,21 @@ export class GMI implements IGMI {
       } catch (metaErr: unknown) {
         this.addTraceEntry(
           ReasoningEntryType.WARNING,
-          'Metaprompt trigger check failed; continuing with turn memory persistence.',
+          'Metaprompt trigger check failed after turn memory persistence.',
           { error: metaErr instanceof Error ? metaErr.message : String(metaErr) },
-        );
-      }
-
-      // The exchange is filed under the turn's memory scope session, when it named one, and, with a learning layer's
-      // scope ids, under the turn's own through its guard. On a souled agent's mind it is filed through the turn's view
-      // of the soul, and the turn does not wait for it: the output carries the record of the write.
-      const memorySessionId = this.turnMemoryScope?.sessionId;
-      const turnPremiseOutcome =
-        replyCheck?.kind === 'accepted' ? replyCheck.premiseGuardOutcome : undefined;
-      const synced = await this.memoryBridge?.syncForTurn(
-        memorySessionId ? { ...turnInput, sessionId: taggedScopeId(memorySessionId, '') } : turnInput,
-        aggregatedResponseText,
-        turnLearning.memory,
-        turnSoul,
-        turnPremiseOutcome,
-      );
-      const memoryWrite = synced?.write;
-
-      const skipPostTurnIngestion =
-        turnPremiseOutcome?.quarantineUser === true ||
-        turnPremiseOutcome?.quarantineAssistant === true;
-      if (!skipPostTurnIngestion) {
-        await this.performPostTurnIngestion(
-          this.stringifyTurnContent(turnInput.content) ?? '',
-          aggregatedResponseText,
-          turnInput.userId,
         );
       }
 
       // Prepare the final GMIOutput for the generator's return value
       const finalTurnOutput: GMIOutput = {
         isFinal: true,
-        responseText: aggregatedResponseText || null,
+        ...turnOutput,
+        ...(memoryWrite ? { memoryWrite } : {}),
         finishReason: gmiTurnFinishReason(lastStep, lastStepCalledTools),
         toolCalls: aggregatedToolCalls.length > 0 ? aggregatedToolCalls : undefined,
         uiCommands: aggregatedUiCommands.length > 0 ? aggregatedUiCommands : undefined, // Assuming GMI can populate these
-        usage: aggregatedUsage,
         error: lastErrorForOutput,
-        // a continuation retrieves nothing of its own: its reply carries the sources of the turn it continues, which
-        // its calls are judged with too
-        ragSources: lastRagSources ?? continuedTurnSources,
-        ...(turnMemoryRecall ? { memoryRecall: turnMemoryRecall } : {}),
-        ...(turnMemoryShown ? { memoryShown: turnMemoryShown } : {}),
-        ...(turnMemoryContextText ? { memoryContext: turnMemoryContextText } : {}),
-        ...(turnHistoryOmitted ? { historyOmitted: turnHistoryOmitted } : {}),
         ...(structuredResult ? { structuredOutput: structuredResult } : {}),
-        ...(memoryWrite ? { memoryWrite } : {}),
       };
       return finalTurnOutput; // Return the aggregated output
 
@@ -4398,7 +4507,7 @@ export class GMI implements IGMI {
     this.state = GMIPrimeState.PROCESSING; // Set state to processing
 
     // Use current turnId if available, or generate a new interactionId for this specific handling
-    const interactionId = this.reasoningTrace?.turnId || `tool_handler_turn_${uuidv4()}`;
+    const interactionId = options?.continuation?.interactionId || this.reasoningTrace?.turnId || `tool_handler_turn_${uuidv4()}`;
 
     this.addTraceEntry(
       ReasoningEntryType.TOOL_EXECUTION_RESULT,
@@ -4415,30 +4524,41 @@ export class GMI implements IGMI {
       },
     );
 
-    toolResults.forEach((toolResult) => this.conversationHistoryManager.updateWithToolResult(toolResult));
+    if (!options?.continuation) {
+      toolResults.forEach((toolResult) => this.conversationHistoryManager.updateWithToolResult(toolResult));
+      this.pendingHostTurn = undefined;
+    }
 
     // Construct a system turn input to represent the continuation after tool result
     const continuationUserId =
       typeof userId === 'string' && userId.trim().length > 0
         ? userId
         : this.currentUserContext.userId;
+    // The caller's signal was for the previous request. A continuation has its own lifetime.
+    const { abortSignal: _abortSignal, ...processingOptions } = options?.options ?? {};
+    const resumed = options?.continuation;
     const systemTurnInput: GMITurnInput = {
         interactionId,
         userId: continuationUserId,
-        sessionId: this.reasoningTrace?.sessionId,
-        type: GMIInteractionType.SYSTEM_MESSAGE, // Or a specific type for internal continuation
-        content:
+        sessionId: resumed ? resumed.sessionId : this.reasoningTrace?.sessionId,
+        userContextOverride: resumed?.userContextOverride,
+        taskContextOverride: resumed?.taskContextOverride,
+        type: resumed?.type ?? GMIInteractionType.SYSTEM_MESSAGE,
+        content: resumed?.content ?? (
           toolResults.length === 1
             ? `Internally processing result for tool '${toolResults[0].toolName}'.`
-            : `Internally processing ${toolResults.length} external tool results.`,
+            : `Internally processing ${toolResults.length} external tool results.`),
         metadata: {
+            ...resumed?.metadata,
+            ...(resumed ? { hostResults: toolResults } : {}),
             isToolContinuation: true,
+            ...(options?.hostRunsTools ? { hostRunsTools: true } : {}),
             originalToolCallId: toolResults.length === 1 ? toolResults[0].toolCallId : undefined,
             originalToolCallIds: toolResults.map((toolResult) => toolResult.toolCallId),
-            ...(this.reasoningTrace?.conversationId
+            ...(!resumed && this.reasoningTrace?.conversationId
               ? { conversationId: this.reasoningTrace.conversationId }
               : {}),
-            ...(this.reasoningTrace?.organizationId
+            ...(!resumed && this.reasoningTrace?.organizationId
               ? { organizationId: this.reasoningTrace.organizationId }
               : {}),
             ...(options?.toolCallGate ? { toolCallGate: options.toolCallGate } : {}),
@@ -4448,14 +4568,12 @@ export class GMI implements IGMI {
             ...(options?.applicationNote ? { applicationNote: options.applicationNote } : {}),
             // and that turn's time, at which the continuation files its reply
             ...(options?.turnTime !== undefined ? { turnTime: options.turnTime } : {}),
-            ...(options?.preferredModelId || options?.preferredProviderId
-              ? {
-                  options: {
-                    ...(options.preferredModelId ? { preferredModelId: options.preferredModelId } : {}),
-                    ...(options.preferredProviderId ? { preferredProviderId: options.preferredProviderId } : {}),
-                  },
-                }
-              : {}),
+            options: {
+              ...processingOptions,
+              ...resumed?.metadata?.options,
+              ...(options?.preferredModelId !== undefined ? { preferredModelId: options.preferredModelId } : {}),
+              ...(options?.preferredProviderId !== undefined ? { preferredProviderId: options.preferredProviderId } : {}),
+            },
         }
     };
     
@@ -4504,6 +4622,7 @@ export class GMI implements IGMI {
       };
     }
 
+    if (resumed?.metadata) resumed.metadata.prepared = systemTurnInput.metadata?.prepared;
     this.addTraceEntry(
       ReasoningEntryType.INTERACTION_END,
       toolResults.length === 1

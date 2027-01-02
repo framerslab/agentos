@@ -134,6 +134,10 @@ export interface ToolCallRequest {
  */
 export interface ToolCallResult {
   toolCallId: string;
+  /** The host still owes the result of this checked call. */
+  awaitsHost?: boolean;
+  /** The arguments that passed validation for a host call. @internal */
+  hostArguments?: ToolCallRequest['arguments'];
   toolName: string;
   output: any;
   isError?: boolean;
@@ -166,9 +170,11 @@ export interface GMIToolCallGateContext {
    * a gate can judge the calls together as well as one by one.
    */
   stepCalls?: readonly ToolCallRequest[];
+  /** Calls in this step that the host runs. @internal */
+  hostCalls?: ReadonlySet<ToolCallRequest>;
   /**
-   * The sources the turn retrieved for the model, when it retrieved any. A tool continuation retrieves nothing of
-   * its own and passes the sources of the user turn it continues.
+   * The sources the turn retrieved for the model. A live continuation keeps them.
+   * After a restart the gate receives the sources retrieved again for this turn.
    */
   ragSources?: import('../rag/IRetrievalAugmentor.js').RagRetrievedChunk[];
 }
@@ -209,11 +215,48 @@ export type GMITurnReplyHook = (
   draftText?: string,
 ) => GMITurnReplyDecision | Promise<GMITurnReplyDecision>;
 
+/** The serializable part of one turn through its last tool step. @internal */
+export interface GMIPausedTurn {
+  interactionId: string;
+  inputType: GMIInteractionType;
+  inputMessageId?: string;
+  userContextOverride?: GMITurnInput['userContextOverride'];
+  taskContextOverride?: GMITurnInput['taskContextOverride'];
+  messages: ChatMessage[];
+  steps: number;
+  limit: number;
+  usage: CostAggregator;
+  options: import('../../api/runtime/externalToolPause').SavedTurnOptions;
+  turnTime?: number;
+  executionPolicy?: NonNullable<GMITurnInput['metadata']>['executionPolicy'];
+  capabilityDiscovery?: NonNullable<GMITurnInput['metadata']>['capabilityDiscovery'];
+  skillPromptContext?: string;
+  /** Values the conversation row cannot update in an append-only store. */
+  appendOnlyPrompt?: {
+    policy: import('../../core/conversation/LongTermMemoryPolicy').ResolvedLongTermMemoryPolicy | null;
+    summaryState?: Record<string, unknown>;
+  };
+  recalled?: boolean;
+  mode?: string;
+  relationship?: import('../relationship/types.js').RelationshipTurnPrepResult;
+  soulAnswer?: import('./soulTurnMemory').SoulTurnAnswer;
+  promptProfile?: NonNullable<GMITurnInput['metadata']>['promptProfile'];
+  pinnedStaticPrefixMaxTokens?: number;
+  cacheDiagnostics?: { previousMessageId: string | null };
+  structuredAttempts: number;
+}
+
 /**
  * Options for the continuation a tool result starts.
  * @interface GMIToolResultOptions
  */
 export interface GMIToolResultOptions {
+  /** The saved turn with its prepared prompt and a fresh signal. @internal */
+  continuation?: GMITurnInput;
+  /** The turn's processing options. The two model fields below take precedence when supplied. */
+  options?: import('../../api/types/AgentOSInput').ProcessingOptions;
+  /** The orchestrator can stop the continuation for another host call. @internal */
+  hostRunsTools?: boolean;
   /** Asked before each call of the continuation's own tool round. Unset, the continuation asks the gate of the turn it continues. */
   toolCallGate?: GMIToolCallGate;
   /**
@@ -449,6 +492,11 @@ export interface GMITurnInput {
   userContextOverride?: Partial<UserContext>;
   taskContextOverride?: Partial<TaskContext>;
   metadata?: Record<string, any> & {
+    /** The orchestrator can stop this turn for the host to run a tool. @internal */
+    hostRunsTools?: boolean;
+    /** The turn being continued and the answers the model reads after it. @internal */
+    pausedTurn?: GMIPausedTurn;
+    hostResults?: ToolCallResult[];
     options?: Partial<ModelCompletionOptions & { preferredModelId?: string; preferredProviderId?: string; maxToolCallIterations?: number; toolChoice?: any; responseFormat?: any }>; // Added for GMI.ts usage
     userApiKeys?: Record<string, string>; // Added for GMI.ts usage
     userFeedback?: any; // Added for GMI.ts usage
@@ -723,6 +771,8 @@ export interface UICommand {
  * @interface GMIOutput
  */
 export interface GMIOutput {
+    /** Present when a checked call waits for the host. @internal */
+    pausedTurn?: GMIPausedTurn;
     /**
      * `false` with `toolCalls` stops the turn for the host: the runtime saves the pending request, and the host runs
      * those calls and passes their results back. Any other output, final or naming no calls, ends the turn, or the
@@ -746,13 +796,9 @@ export interface GMIOutput {
     reasoningTrace?: ReasoningTraceEntry[]; // Included for final consolidated trace
     error?: { code: string; message: string; details?: any };
     /**
-     * Retrieved RAG chunks for the turn, populated when the GMI performed a
-     * RAG retrieval; a tool continuation retrieves nothing of its own and
-     * carries the chunks of the user turn it continues, when the same GMI ran
-     * that turn (a pause stores no retrieved chunk). Threaded into the
-     * FINAL_RESPONSE chunk so client code and the output-guardrail layer
-     * (Grounding Guard, Citation Verifier) can verify generated claims against
-     * the same sources the model saw.
+     * The sources the model saw, carried in the final response for verification.
+     * A live continuation reuses them. A restart retrieves them again because
+     * the stored pause contains no retrieved chunks.
      */
     ragSources?: import('../rag/IRetrievalAugmentor.js').RagRetrievedChunk[];
     /**
@@ -996,34 +1042,15 @@ export interface IGMI {
     options?: GMIToolResultOptions,
   ): Promise<GMIOutput>;
 
-  /**
-   * Makes `conversationHistory` the whole conversation history. The runtime calls it before a resume continues a
-   * pause, and before results on the paused stream continue it on a GMI whose own history holds a turn of another
-   * conversation, or that replaced the GMI the turn paused on: with the history the paused GMI held of the turn when
-   * it paused (what its `getConversationHistory()` returned, or the conversation's stored history before the turn and
-   * what its `getLastTurnHistory()` returned), with the pause's calls, when the runtime kept one, and with the
-   * conversation's stored history otherwise.
-   */
+  /** Replaces the history, including when loading a legacy pause without a turn record. */
   hydrateConversationHistory?(
     conversationHistory: ConversationMessage[],
   ): void;
 
-  /**
-   * The conversation history as the GMI holds it, the calls of its own tool rounds, their results and the assistant
-   * turns' thinking blocks included; `hydrateConversationHistory()` sets it back. With conversational persistence on,
-   * the runtime reads it when a turn stops for the host on a GMI whose history holds only that turn's conversation,
-   * and keeps it with the turn's stream for the continuation.
-   */
+  /** The conversation history as the GMI holds it. */
   getConversationHistory?(): ConversationMessage[];
 
-  /**
-   * The messages of the conversation history from the input of the GMI's last turn on, as `getConversationHistory()`
-   * gives them: that input, the assistant turns and tool results of the turn's tool rounds, and what a tool
-   * continuation of the turn added; empty when no turn ran, or when the history no longer holds that input. With
-   * conversational persistence on, the runtime reads it when a turn stops for the host on a GMI whose history also
-   * holds a turn of another conversation, and keeps the conversation's stored history before the turn, followed by
-   * these messages, with the turn's stream for the continuation.
-   */
+  /** The messages from the last turn's input onwards, when that input is still in history. */
   getLastTurnHistory?(): ConversationMessage[];
 
   /**

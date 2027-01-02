@@ -105,6 +105,9 @@ export function checkChainable(
   if (!tool) {
     return { ok: false, code: 'step_missing', message: `step tool "${stepTool}" is not registered` };
   }
+  if (tool.runBy === 'host') {
+    return { ok: false, code: 'step_not_chainable', message: `The host runs "${stepTool}". A composition cannot pause for it.` };
+  }
   if (tool.hasSideEffects === false) {
     return { ok: true, sideEffects: false };
   }

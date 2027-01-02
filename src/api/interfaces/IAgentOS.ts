@@ -10,6 +10,7 @@
 
 import { AgentOSInput, UserFeedbackPayload } from '../types/AgentOSInput';
 import { AgentOSResponse } from '../types/AgentOSResponse';
+import type { RunPendingCalls } from '../runtime/externalToolPause';
 import type {
   AgentOSPendingExternalToolRequest,
   AgentOSResumeExternalToolRequestOptions,
@@ -250,6 +251,19 @@ export interface IAgentOS {
     pendingRequest: AgentOSPendingExternalToolRequest,
     toolResults: AgentOSToolResultInput[],
     options?: AgentOSResumeExternalToolRequestOptions
+  ): AsyncGenerator<AgentOSResponse, void, undefined>;
+
+  /** Run the checked calls while the runtime holds the live pause. @internal */
+  handleToolResultsWithHandler?(
+    streamId: string,
+    run: RunPendingCalls,
+  ): AsyncGenerator<AgentOSResponse, void, undefined>;
+
+  /** Run the registered handlers after the runtime claims the pause. @internal */
+  resumeExternalToolRequestWithHandler?(
+    pendingRequest: AgentOSPendingExternalToolRequest,
+    run: RunPendingCalls,
+    options?: AgentOSResumeExternalToolRequestOptions,
   ): AsyncGenerator<AgentOSResponse, void, undefined>;
 
   /**

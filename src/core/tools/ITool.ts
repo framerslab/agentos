@@ -49,6 +49,10 @@ export type JSONSchemaObject = Record<string, any>;
  */
 export interface ToolExecutionResult<TOutput = any> {
   success: boolean;
+  /** The call passed its checks and waits for the host to return its result. */
+  awaitsHost?: boolean;
+  /** The arguments that passed validation for a host call. @internal */
+  hostArguments?: Record<string, any>;
   output?: TOutput;
   error?: string;
   contentType?: string; 
@@ -187,8 +191,12 @@ export interface ToolExecutionContext {
  * This standardization is crucial for tool discovery, LLM interaction, validation, and orchestrated execution.
  */
 export interface ITool<TInput extends Record<string, any> = any, TOutput = any> {
+  /** A checked call stops the turn for the host to run this tool. */
+  readonly runBy?: 'host';
+
   /** For a name that several requests share: the tool of the request whose turn is running, or undefined when it brought none. */
   forTurn?(): ITool | undefined;
+
 
   /**
    * A globally unique identifier for this specific tool (e.g., "web-search-engine-v1.2", "stock-price-fetcher").

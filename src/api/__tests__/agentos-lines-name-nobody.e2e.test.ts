@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it, onTestFinished } from 'vitest';
 import type { Logger } from '../../core/logging/Logger.js';
 import { resetLoggerFactory, setLogger } from '../../core/logging/loggerFactory.js';
 import { startRuntime } from './helpers/runtimeLimits.js';
+import { InMemoryVectorStore } from '../../cognition/rag/vector_stores/InMemoryVectorStore.js';
 import { gmi } from '../gmi.js';
 import { reply, script } from './helpers/stubProviders.js';
 
@@ -59,6 +60,16 @@ describe('the lines the library prints', () => {
     await runtime.shutdown();
     expect(lines.length).toBeGreaterThan(0);
     for (const id of Object.values(ids)) expect(lines.filter((line) => line.includes(id))).toEqual([]);
+  });
+
+  it("name no person for a store that is configured under a person's scope, as a memory graph's is", async () => {
+    const { lines, logger } = recorder();
+    setLogger(logger);
+    const store = new InMemoryVectorStore();
+    for (let times = 0; times < 2; times += 1) await store.initialize({ id: `cogmem-graphrag-user:${ids.userId}`, type: 'in_memory' });
+    await store.shutdown();
+    expect(lines.length).toBeGreaterThan(1);
+    expect(lines.filter((line) => line.includes(ids.userId))).toEqual([]);
   });
 
   it('name no session of a gmi() agent, which names its GMI after it', async () => {

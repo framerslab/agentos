@@ -699,7 +699,7 @@ describe('AgentOS.processRequest standalone memory integration', () => {
     ).toBeNull();
   });
 
-  it('processRequestWithRegisteredTools auto-resumes a registered memory_search tool', async () => {
+  it('processRequestWithRegisteredTools refuses to run memory_search outside the turn', async () => {
     const memory = await createTempMemory();
     await memory.remember('User preference: keyboard shortcuts over nested menus.', {
       type: 'semantic',
@@ -795,13 +795,14 @@ describe('AgentOS.processRequest standalone memory integration', () => {
         chunk.type === AgentOSResponseChunkType.FINAL_RESPONSE
     );
 
-    expect(finalChunk?.finalResponseText).toContain(
-      'User preference: keyboard shortcuts over nested menus.'
-    );
+    expect(finalChunk?.finalResponseText).toBe('No matching memory found.');
+    expect(fakeGmi.handleToolResult.mock.calls[0][2]).toMatchObject({
+      type: 'error', error: { message: expect.stringContaining('runs inside the turn') },
+    });
     expect(fakeGmi.handleToolResult).toHaveBeenCalledTimes(1);
   });
 
-  it('processRequestWithRegisteredTools mixes registered memory tools with externalTools registry entries', async () => {
+  it('processRequestWithRegisteredTools answers host calls beside a refused runtime tool', async () => {
     const memory = await createTempMemory();
     await memory.remember('User preference: keyboard shortcuts over nested menus.', {
       type: 'semantic',
@@ -921,9 +922,10 @@ describe('AgentOS.processRequest standalone memory integration', () => {
         chunk.type === AgentOSResponseChunkType.FINAL_RESPONSE
     );
 
-    expect(finalChunk?.finalResponseText).toContain(
-      'User preference: keyboard shortcuts over nested menus.'
-    );
+    expect(finalChunk?.finalResponseText).toContain('Found memory: none');
+    expect(fakeGmi.handleToolResults.mock.calls[0][0][0]).toMatchObject({
+      isError: true, errorDetails: { message: expect.stringContaining('runs inside the turn') },
+    });
     expect(finalChunk?.finalResponseText).toContain('Profile theme: solarized');
     expect(openProfileTool).toHaveBeenCalledTimes(1);
     expect(fakeGmi.handleToolResult).not.toHaveBeenCalled();
@@ -935,7 +937,7 @@ describe('AgentOS.processRequest standalone memory integration', () => {
     const conversationContext = new ConversationContext('conv-tool-helper-thread-derived');
     const toolCall = {
       id: 'tool-call-memory-add-thread-helper',
-      name: 'memory_add',
+      name: 'save_note',
       arguments: {
         content: 'Remember this thread-specific onboarding preference.',
         scope: 'thread',
@@ -991,9 +993,14 @@ describe('AgentOS.processRequest standalone memory integration', () => {
 
     await agentos.initialize(
       createConfig({
-        standaloneMemory: {
-          memory,
-          tools: true,
+        tools: { save_note: { description: 'Save a thread note.', runBy: 'host' } },
+        externalTools: {
+          save_note: async (args, context) => {
+            const trace = await memory.remember(args.content, {
+              type: 'semantic', scope: 'thread', scopeId: context.sessionData?.conversationId,
+            });
+            return { success: true, output: { traceId: trace.id } };
+          },
         },
       })
     );

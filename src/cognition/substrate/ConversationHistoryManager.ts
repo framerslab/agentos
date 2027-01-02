@@ -35,6 +35,24 @@ function userNameOf(turnInput: GMITurnInput): { name?: string } {
   return name ? { name } : {};
 }
 
+/** The text a provider reads for a tool result in either history. @internal */
+export function toolResultContent(result: ToolCallResult): string {
+  return result.isError
+    ? `Error from tool '${result.toolName}': ${JSON.stringify(result.errorDetails || result.output)}`
+    : typeof result.output === 'string' ? result.output : JSON.stringify(result.output);
+}
+
+/**
+ * Puts the answers at the end of `messages` in the order their step declared the calls: Gemini matches them by name and
+ * place. A call the host runs is answered after the calls the runtime ran. @internal
+ */
+export function inCallOrder(messages: ChatMessage[]): void {
+  let end = messages.length;
+  while (end > 0 && messages[end - 1].role === 'tool') end -= 1;
+  const calls = messages[end - 1]?.tool_calls?.map((call) => call.id) ?? [];
+  messages.push(...messages.splice(end).sort((a, b) => calls.indexOf(a.tool_call_id ?? '') - calls.indexOf(b.tool_call_id ?? '')));
+}
+
 /**
  * Encapsulates all conversation history state and operations for a GMI instance.
  *
@@ -47,6 +65,7 @@ function userNameOf(turnInput: GMITurnInput): { name?: string } {
 export class ConversationHistoryManager {
   /** The mutable backing store for conversation messages. */
   private conversationHistory: ChatMessage[] = [];
+  private readonly provisional = new WeakMap<ChatMessage, string>();
 
   /**
    * Creates a new ConversationHistoryManager.
@@ -125,7 +144,7 @@ export class ConversationHistoryManager {
         messageToAdd = { role: 'system', content: turnInput.content as string };
         break;
     }
-    if (messageToAdd) this.conversationHistory.push(messageToAdd);
+    if (messageToAdd) this.push(messageToAdd);
 
     const effectiveMax = maxMessages ?? this.maxHistoryLength;
     if (this.conversationHistory.length > effectiveMax) {
@@ -148,18 +167,26 @@ export class ConversationHistoryManager {
    * @param toolCallResult - The result from a tool execution.
    * @returns The tool-role message that was appended.
    */
-  public updateWithToolResult(toolCallResult: ToolCallResult): ChatMessage {
+  public updateWithToolResult(
+    toolCallResult: ToolCallResult, turnId?: string, provisional = false,
+  ): ChatMessage {
     const message: ChatMessage = {
       role: 'tool',
       tool_call_id: toolCallResult.toolCallId,
       name: toolCallResult.toolName,
-      content: toolCallResult.isError
-        ? `Error from tool '${toolCallResult.toolName}': ${JSON.stringify(toolCallResult.errorDetails || toolCallResult.output)}`
-        : typeof toolCallResult.output === 'string'
-          ? toolCallResult.output
-          : JSON.stringify(toolCallResult.output),
+      content: toolResultContent(toolCallResult),
     };
-    this.conversationHistory.push(message);
+    if (turnId && provisional) this.provisional.set(message, turnId);
+    if (turnId && !provisional) {
+      // Another conversation may have needed a complete round before this result arrived.
+      const index = this.conversationHistory.findIndex(m =>
+        this.provisional.get(m) === turnId && m.tool_call_id === toolCallResult.toolCallId);
+      if (index >= 0) this.conversationHistory[index] = message;
+      // A replacement GMI has no call to answer in its local history.
+    } else {
+      this.conversationHistory.push(message);
+      inCallOrder(this.conversationHistory);
+    }
     return message;
   }
 

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { asRequest, onBehalfOf, requestHere, SessionTurn, SessionTurns } from '../sessionTurns.js';
 
 /** The turn of a request that is let in. */
-async function entered(entry: Promise<SessionTurn | 'busy' | 'in_flight'>): Promise<SessionTurn> {
+async function entered(entry: ReturnType<SessionTurns['enter']>): Promise<SessionTurn> {
   const turn = await entry;
   if (!(turn instanceof SessionTurn)) throw new Error(`The request was refused: ${turn}.`);
   return turn;

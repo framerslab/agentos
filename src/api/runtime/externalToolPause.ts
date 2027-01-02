@@ -7,8 +7,76 @@
  */
 
 import { GMIOutputChunkType } from '../../cognition/substrate/IGMI';
-import type { GMIOutput, GMIOutputChunk, ToolCallRequest } from '../../cognition/substrate/IGMI';
+import type { GMIOutput, GMIOutputChunk, GMIPausedTurn, ToolCallRequest } from '../../cognition/substrate/IGMI';
+import type { ConversationContext } from '../../core/conversation/ConversationContext';
+import type { ConversationMessage } from '../../core/conversation/ConversationMessage';
+import { turnContentText } from '../../cognition/substrate/turnContent';
+import { AGENTOS_PENDING_EXTERNAL_TOOL_REQUEST_METADATA_KEY as requestKey, type AgentOSPendingExternalToolRequest } from '../types/AgentOSExternalToolRequest';
+import type { ProcessingOptions } from '../types/AgentOSInput';
 import type { AgentOSToolCallExecutionMode } from '../types/AgentOSResponse';
+
+/** The JSON completion settings a turn keeps across restarts. */
+export type SavedTurnOptions = Pick<ProcessingOptions,
+  'temperature' | 'topP' | 'maxTokens' | 'responseFormat' | 'maxToolCallIterations' | 'preferredModelId' | 'preferredProviderId'
+>;
+
+/** Leave the signal, reply checker and host callbacks on the live stream. */
+export function savedTurnOptions(options: SavedTurnOptions = {}): SavedTurnOptions {
+  const { temperature, topP, maxTokens, responseFormat, maxToolCallIterations, preferredModelId, preferredProviderId } = options;
+  return {
+    ...(temperature !== undefined ? { temperature } : {}),
+    ...(topP !== undefined ? { topP } : {}),
+    ...(maxTokens !== undefined ? { maxTokens } : {}),
+    ...(responseFormat ? { responseFormat } : {}),
+    ...(maxToolCallIterations !== undefined ? { maxToolCallIterations } : {}),
+    ...(preferredModelId ? { preferredModelId } : {}),
+    ...(preferredProviderId ? { preferredProviderId } : {}),
+  };
+}
+
+/** What the continuation reads beside the host's request. */
+interface PauseRecord {
+  /** The turn that stopped for these calls. */
+  turn?: GMIPausedTurn;
+  /** The output guards have yet to release the request. */
+  awaitingClearance?: boolean;
+  /** The reservation settled at the first pause. */
+  spend?: { operationId: string; attempt?: number };
+}
+
+/** A pause as the runtime keeps it. */
+export type HeldPause = AgentOSPendingExternalToolRequest & PauseRecord;
+
+/** The request as the host gets it: the calls to run and whose they are. */
+export function requestOf({ turn: _turn, awaitingClearance: _held, spend: _spend, ...request }: HeldPause): AgentOSPendingExternalToolRequest {
+  return structuredClone(request);
+}
+
+function forStorage(record: PauseRecord): PauseRecord {
+  const { turn } = record;
+  if (!turn?.messages.some(message => Array.isArray(message.content))) return record;
+  const messages = turn.messages.map(message => Array.isArray(message.content)
+    ? { ...message, content: turnContentText(message.content) } : message);
+  return { ...record, turn: { ...turn, messages } };
+}
+
+/** Keep the request public and the turn private. Append-only messages already carry their request. */
+export function setPause(context: ConversationContext, pause?: HeldPause, persist = false, messageId?: string): void {
+  if (messageId === undefined) context.setMetadata(requestKey, pause && requestOf(pause));
+  const record: PauseRecord | undefined = pause && {
+    turn: pause.turn, awaitingClearance: pause.awaitingClearance, spend: pause.spend,
+  };
+  context.setTurnRecord?.(record, persist && record ? forStorage(record) : undefined, messageId);
+}
+
+/** Read the request and its private record together, including requests saved without a record. */
+export function pauseIn(context: ConversationContext, message?: Readonly<ConversationMessage>): HeldPause | undefined {
+  const request = message ? message.metadata?.[requestKey] : context.getMetadata?.(requestKey);
+  return request ? { ...request, ...(context.getTurnRecord?.(message?.id) as PauseRecord | undefined) } : undefined;
+}
+
+/** Runs the calls from a claimed pause. @internal */
+export type RunPendingCalls = (held: AgentOSPendingExternalToolRequest) => Promise<import('../types/AgentOSToolResult').AgentOSToolResultInput[]>;
 
 /**
  * The calls a GMI's output stops its turn for: the host runs them and passes their results back through

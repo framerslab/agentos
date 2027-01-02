@@ -294,12 +294,13 @@ A persisted allowance per account and period, for a product that sells a number 
 | The turn finishes, or stops for a tool the host runs | The reply, or the request for the tool | `consumed`, with the turn's usage |
 | The turn fails before any text reached the stream, a turn that fails while it saves its pause for a tool included | The error | `released` |
 | The turn fails after some text reached the stream | The error | `consumed` |
-| An output guardrail blocks the reply | The guardrail's error chunk | refunded (`released`, outcome `replaced`) |
+| An output guardrail blocks the reply before a host pause | The guardrail's error chunk | refunded (`released`, outcome `replaced`) |
+| An output guardrail blocks a later reply after a host pause | The guardrail's error chunk | The pause already counted the turn. The units stay consumed. |
 | The process dies mid-turn | nothing more | settled by `reconcile()` once its lease runs out |
 
 Each refusal reaches the caller before any model call. The turn settles in the orchestrator, so a caller that stops reading early still has its turn counted.
 
-A caller that reads the stream to its end finds the turn settled: the stream ends after the meter has answered the turn's `settle`, so a `snapshot()` read after the loop counts the turn. A reply an output guardrail blocked ends its stream once the refund is written; a block in the middle of a streamed reply ends the caller's stream at once while the turn goes on inside the runtime, and the turn's own settle then finds the refund in place. Every settle `processRequest()` and its turn make names the `attempt` that `reserve()` answered, so a retry of the blocked request under the same `operationId`, reserved before the blocked turn ends, is settled by its own turn alone. The end of the stream waits for the meter's `settle` as its start waits for `reserve`, so the store a meter runs on needs a bound of its own on each call, such as a statement timeout on its Postgres pool.
+A caller that reads the stream to its end finds the turn settled: the stream ends after the meter has answered the turn's `settle`, so a `snapshot()` read after the loop counts the turn. Before the first host pause, a reply blocked by an output guardrail ends its stream once the refund is written. A block in the middle of a streamed reply ends the caller's stream at once while the turn goes on inside the runtime, and the turn's own settle then finds the refund in place. Every settle `processRequest()` and its turn make names the `attempt` that `reserve()` answered, so a retry of the blocked request under the same `operationId`, reserved before the blocked turn ends, is settled by its own turn alone. The end of the stream waits for the meter's `settle` as its start waits for `reserve`, so the store a meter runs on needs a bound of its own on each call, such as a statement timeout on its Postgres pool.
 
 ### Config
 

@@ -47,6 +47,8 @@ const console = createContentSafeConsole('tools');
  */
 export interface ToolExecutionRequestDetails {
   toolCallRequest: ToolCallRequest;
+  /** This turn can stop for a checked call to a tool the host runs. */
+  handToHost?: boolean;
   gmiId: string;
   personaId: string;
   personaCapabilities: string[];
@@ -362,7 +364,7 @@ export class ToolExecutor {
       // Assuming toolCallRequest.arguments is already a Record<string, any> as per IGMI.ts ToolCallRequest definition
       // If it can be a string, further parsing logic is needed.
       if (typeof toolCallRequest.arguments === 'string') {
-          parsedArgs = JSON.parse(toolCallRequest.arguments);
+          parsedArgs = JSON.parse(toolCallRequest.arguments) ?? {};
       } else if (typeof toolCallRequest.arguments === 'object' && toolCallRequest.arguments !== null) {
           parsedArgs = toolCallRequest.arguments;
       } else if (toolCallRequest.arguments === undefined || toolCallRequest.arguments === null) {
@@ -408,6 +410,12 @@ export class ToolExecutor {
         }
         return { success: false, error: errorMsg, details: { toolName: tool.name, validationErrors, providedParsedArgs: parsedArgs } };
       }
+    }
+
+    if (tool.runBy === 'host') {
+      return requestDetails.handToHost
+        ? { success: true, awaitsHost: true, hostArguments: parsedArgs }
+        : { success: false, error: `Tool "${tool.name}" runs on the host, and this call cannot be handed over.` };
     }
 
     const executionContext: ToolExecutionContext = {

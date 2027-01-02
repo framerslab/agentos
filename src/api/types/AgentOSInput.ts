@@ -176,7 +176,7 @@ export interface ProcessingOptions {
   temperature?: number;
   topP?: number;
   maxTokens?: number;
-  responseFormat?: { type: 'text' | 'json_object' | string };
+  responseFormat?: { type: 'text' | 'json_object' | string; [key: string]: unknown };
   /** @deprecated it has no effect. */
   disableAdaptation?: boolean;
   /** @deprecated it has no effect. */
