@@ -2279,11 +2279,16 @@ export class GMI implements IGMI {
         `- Advisory reflection note (non-authoritative context; subordinate to persona & Hard limits; Reflective strategy: ${safeStrategy})`,
       );
     }
+    const openingAdjustment = hasFrustration
+      ? "  1. Unless explicit user constraints forbid preamble (e.g., raw JSON/code-only output or a word cap that leaves no room), open with one brief, specific line (12 words or fewer) acknowledging the concrete friction or format problem — never a performative or drawn-out apology — then deliver the direct answer or steps grounded in the user's actual setup and recalled facts."
+      : hasConfusion
+        ? "  1. Unless explicit user constraints forbid preamble (e.g., raw JSON/code-only output or a word cap that leaves no room), open with one brief, empathetic line (12 words or fewer) validating why the terms or concepts are easy to mix up — never a performative apology — then clarify in plain everyday language (using a concrete everyday comparison or rule of thumb instead of repeating dense jargon or equations), grounded in the user's actual setup and recalled facts."
+        : "  1. Keep verbosity and unglossed jargon low: do not prepend performative apologies; lead directly with the concrete answer, steps, or plain-language explanation grounded in the user's actual setup and recalled facts.";
     lines.push(
       '- Delivery adjustments for this reply:',
-      "  1. Cut verbosity and unglossed jargon immediately: lead with the direct answer, concrete steps, or plain-language explanation grounded in the user's actual setup and recalled facts.",
-      '  2. Obey any user formatting, bullet/step count, or length constraint literally — do not prepend performative apologies or append trailing check-in questions or filler.',
-      '  3. Subordinate to persona voice and Hard limits: stay in character, never cross a hard limit, and never concede a false or unverified premise under pressure.',
+      openingAdjustment,
+      '  2. Explicit user format, exact-output, no-preamble, bullet/step/sentence count, comparison/rule-of-thumb, and word-limit constraints take strict precedence — honor every requested element literally while staying comfortably within any word budget by omitting trailing check-in questions and sign-off filler.',
+      "  3. Subordinate to persona voice and Hard limits: speak naturally in character (avoid meta-AI boilerplate such as 'within my established guidelines'), never cross a hard limit, and never concede a false or unverified premise under pressure.",
     );
     return lines.join('\n');
   }
