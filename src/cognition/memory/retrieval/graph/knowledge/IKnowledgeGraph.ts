@@ -376,6 +376,15 @@ export interface IKnowledgeGraph {
   getRelations(entityId: EntityId, options?: { direction?: 'outgoing' | 'incoming' | 'both'; types?: RelationType[] }): Promise<KnowledgeRelation[]>;
 
   /**
+   * Optional: bulk-load deduplicated relations incident to a batch of entity IDs.
+   * Backends without this method fall back to per-entity {@link getRelations}.
+   */
+  getRelationsForEntities?(
+    entityIds: readonly EntityId[],
+    options?: { direction?: 'outgoing' | 'incoming' | 'both'; types?: RelationType[] },
+  ): Promise<KnowledgeRelation[]>;
+
+  /**
    * Optional: the distinct neighbours of an entity among the relations a {@link NeighborRelationFilter} selects,
    * grouped by the backend (one row per neighbour, not one per relation), strongest first: by summed relation weight,
    * then by id. Backends without it are read through {@link getRelations}.

@@ -1255,6 +1255,7 @@ export function createPremiseGuard(options: PremiseGuardOptions = {}): PremiseGu
     const { evidence, rawClaim } = stageAAttempt;
 
     let effectiveKind: PremiseKind = rawClaim.kind;
+    let effectiveStatus: PremisePreflightStatus = rawClaim.kind;
     let effectiveQuote = rawClaim.contradictingQuote.trim();
     let recordId: string | undefined;
     let ungroundedConflictDowngraded = false;
@@ -1262,6 +1263,7 @@ export function createPremiseGuard(options: PremiseGuardOptions = {}): PremiseGu
 
     if (effectiveKind === 'user_revision' && revisionsPolicy === 'deny') {
       effectiveKind = 'conflict';
+      effectiveStatus = 'conflict';
       revisionDenied = true;
       if (effectiveQuote) {
         if (verifyContradictingQuote(effectiveQuote, evidence.allQuoteEvidence)) {
@@ -1277,7 +1279,7 @@ export function createPremiseGuard(options: PremiseGuardOptions = {}): PremiseGu
       ) {
         recordId = findMatchingRecordId(effectiveQuote, evidence.recordEntries);
       } else {
-        effectiveKind = 'supported';
+        effectiveStatus = 'unverified';
         effectiveQuote = '';
         ungroundedConflictDowngraded = true;
       }
@@ -1294,14 +1296,16 @@ export function createPremiseGuard(options: PremiseGuardOptions = {}): PremiseGu
     const effectiveClaim: PremiseClaimVerdict = {
       ...rawClaim,
       kind: effectiveKind,
-      hasFalsePremise: effectiveKind === 'conflict' || effectiveKind === 'absent',
+      hasFalsePremise:
+        !ungroundedConflictDowngraded &&
+        (effectiveKind === 'conflict' || effectiveKind === 'absent'),
       contradictingQuote: effectiveQuote,
     };
 
     const allowMemoryWrite =
-      effectiveKind === 'supported' || effectiveKind === 'user_revision';
+      effectiveStatus === 'supported' || effectiveStatus === 'user_revision';
     const replaces: PremiseMemoryReplacement | undefined =
-      effectiveKind === 'user_revision' && effectiveQuote
+      effectiveStatus === 'user_revision' && effectiveQuote
         ? {
             ...(recordId ? { id: recordId } : {}),
             quote: effectiveQuote,
@@ -1310,7 +1314,7 @@ export function createPremiseGuard(options: PremiseGuardOptions = {}): PremiseGu
 
     const addedMs = Math.max(0, nowMs() - start);
     const verdict: PremisePreflightVerdict = {
-      status: effectiveKind,
+      status: effectiveStatus,
       triggered: true,
       confidence: effectiveClaim.confidence,
       ...(effectiveClaim.disputedClaim ? { disputedClaim: effectiveClaim.disputedClaim } : {}),

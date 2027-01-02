@@ -21,7 +21,7 @@ Personality is **opt-in**: a trait left out counts as 0.5 everywhere it is read,
 
 ## Why HEXACO
 
-The HEXACO model (Ashton & Lee, 2007) is a six-factor taxonomy of personality structure derived from cross-cultural lexical studies. Compared to the Big Five, HEXACO splits Honesty-Humility out as its own dimension, which empirically captures variance the Big Five conflates into Agreeableness. For an agent runtime, that split matters: an agent that is highly cooperative (high Agreeableness) but strategically self-serving (low Honesty) behaves differently from one that is both cooperative and sincere. The runtime models them independently because they produce different memory and conflict-resolution behaviors.
+The HEXACO model ([Ashton & Lee, 2007](https://doi.org/10.1177/1088868306294907)) is a six-factor taxonomy of personality structure derived from cross-cultural lexical studies. Compared to the Big Five, HEXACO splits Honesty-Humility out as its own dimension, which empirically captures variance the Big Five conflates into Agreeableness. For an agent runtime, that split matters: an agent that is highly cooperative (high Agreeableness) but strategically self-serving (low Honesty) behaves differently from one that is both cooperative and sincere. The runtime models them independently alongside 3-axis affect (`valence`, `activation`, `assertiveness`; Mehrabian & Russell, 1974; [Russell & Mehrabian, 1977](https://doi.org/10.1016/0092-6566(77)90037-X)) because they produce different memory and conflict-resolution behaviors.
 
 The six dimensions:
 
@@ -308,6 +308,7 @@ await memory.initialize({
     openness: 0.9,
     conscientiousness: 0.7,
   },
+  // 3-axis affect (valence, activation, assertiveness); normalize canonical AffectState via normalizeAffectState()
   moodProvider: () => ({ valence: 0, arousal: 0.3, dominance: 0 }),
   // ... other config
 });
@@ -363,13 +364,19 @@ Personality is a memory-and-style modulator, not a policy enforcement mechanism.
 
 | Source | Application |
 |---|---|
-| Ashton & Lee, 2007 | HEXACO six-factor structure. Trait taxonomy and the Honesty-Humility split. ([SAGE Journals](https://journals.sagepub.com/doi/10.1177/1088868306294907)) |
+| [Ashton & Lee, 2007](https://doi.org/10.1177/1088868306294907) | HEXACO six-factor structure. Trait taxonomy and the Honesty-Humility split. |
+| Mehrabian & Russell, 1974; [Russell & Mehrabian, 1977](https://doi.org/10.1016/0092-6566(77)90037-X) | 3-axis affect (`valence`, `activation`, `assertiveness`) combined with HEXACO traits during memory encoding and reconsolidation. |
 | Baddeley & Hitch, 1974 | Working memory model with slot-based capacity. Source for Miller's 7 ± 2 and the openness/conscientiousness slot modulation. |
 | Brown & Kulik, 1977 | Flashbulb memories. Source for high-emotionality agents producing more vivid, persistent traces. |
 | Bower, 1981 | Mood-congruent encoding. Source for the congruence boost in encoding strength. |
 | Yerkes & Dodson, 1908 | Inverted-U arousal curve. Combines with personality to determine encoding quality. |
 
 Full citations are in the [Cognitive Memory page](./COGNITIVE_MEMORY.md#references).
+
+## References
+
+- Ashton, M. C., & Lee, K. (2007). [Empirical, theoretical, and practical advantages of the HEXACO model of personality structure](https://doi.org/10.1177/1088868306294907). *Personality and Social Psychology Review*, 11(2), 150–166.
+- Mehrabian, A., & Russell, J. A. (1974). *An Approach to Environmental Psychology*. Cambridge, MA: MIT Press; Russell, J. A., & Mehrabian, A. (1977). [Evidence for a three-factor theory of emotions](https://doi.org/10.1016/0092-6566(77)90037-X). *Journal of Research in Personality*, 11(3), 273–294.
 
 ---
 

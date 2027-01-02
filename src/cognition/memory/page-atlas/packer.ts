@@ -32,6 +32,9 @@ export function formatAtlasRecordHeader(doc: {
   of?: string;
   goal?: string;
   complete?: boolean;
+  controlsComplete?: boolean;
+  insertOrdinal?: number;
+  totalSessions?: number;
   text?: string;
 }): string {
   const completeness =
@@ -42,12 +45,22 @@ export function formatAtlasRecordHeader(doc: {
           ? ' (excerpt)'
           : ''
       : '';
+  const isDynamicSlice =
+    doc.kind !== 'page record' &&
+    doc.kind !== 'kind of page' &&
+    doc.kind !== 'site record';
+  const sessionTag =
+    isDynamicSlice &&
+    doc.insertOrdinal !== undefined &&
+    (doc.totalSessions ?? 0) > 1
+      ? ` [Session #${doc.insertOrdinal} of ${doc.totalSessions}]`
+      : '';
   const onPage = doc.of ? ` on page ${doc.of}` : '';
   const goalLine =
     doc.goal && doc.kind !== 'steps'
       ? `\nSession goal: ${doc.goal.replace(/\s+/g, ' ').trim()}`
       : '';
-  return `[${doc.id}] ${doc.kind}${completeness}${onPage}${goalLine}`;
+  return `[${doc.id}]${sessionTag} ${doc.kind}${completeness}${onPage}${goalLine}`;
 }
 
 /**
@@ -198,11 +211,13 @@ export function packMemoryItemsByTokens(
     if (remainingTokens <= perItemOverhead) break;
 
     const firstItemIdx = items.length;
+    let pendingRelabelReserve = 0;
     let start = 0;
     while (start < entryText.length) {
+      const activeReserve = start > 0 ? pendingRelabelReserve : 0;
       const maxChunkTokens = Math.min(
-        remainingTokens - perItemOverhead,
-        Math.floor(maxTokens) - totalRawTokens,
+        remainingTokens - activeReserve - perItemOverhead,
+        Math.floor(maxTokens) - totalRawTokens - activeReserve,
       );
       if (maxChunkTokens <= 0) {
         downgradeToExcerptHeader(firstItemIdx, downgradeHeaderPrefix);
@@ -226,6 +241,9 @@ export function packMemoryItemsByTokens(
         : 0;
 
       if (sliceTokens + relabelReserve <= maxChunkTokens) {
+        if (start === 0 && relabelReserve > 0) {
+          pendingRelabelReserve = relabelReserve;
+        }
         items.push({ type: 'text', value: slice });
         remainingTokens -= sliceTokens + perItemOverhead;
         totalRawTokens += sliceTokens;
@@ -251,7 +269,7 @@ export function packMemoryItemsByTokens(
       );
       if (truncated) {
         const truncatedTokens = countTokens(truncated);
-        if (totalRawTokens + truncatedTokens <= maxTokens) {
+        if (totalRawTokens + activeReserve + truncatedTokens <= maxTokens) {
           items.push({ type: 'text', value: truncated });
           totalRawTokens += truncatedTokens;
         }

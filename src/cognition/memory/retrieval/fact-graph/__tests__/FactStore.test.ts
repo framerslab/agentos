@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { FactStore } from '../FactStore.js';
+import { FactStore, syntheticFactRetrievalId } from '../FactStore.js';
 import type { Fact } from '../types.js';
 
 function f(subject: string, predicate: string, object: string, ts: number): Fact {
@@ -60,5 +60,43 @@ describe('FactStore', () => {
   it('getLatest returns null for missing (subject, predicate)', () => {
     const store = new FactStore();
     expect(store.getLatest('user', 'bench', 'user', 'livesIn')).toBeNull();
+  });
+
+  it('distinguishes simultaneous distinct objects and sourceTraceIds in syntheticFactRetrievalId and getLatestAll', () => {
+    const store = new FactStore();
+    const tea: Fact = {
+      subject: 'user',
+      predicate: 'prefers',
+      object: 'oolong tea',
+      timestamp: 100,
+      sourceTraceIds: ['sess-1'],
+      sourceSpan: 'I prefer oolong tea and espresso.',
+    };
+    const coffee: Fact = {
+      subject: 'user',
+      predicate: 'prefers',
+      object: 'espresso',
+      timestamp: 100,
+      sourceTraceIds: ['sess-1'],
+      sourceSpan: 'I prefer oolong tea and espresso.',
+    };
+    const teaOtherSource: Fact = {
+      ...tea,
+      sourceTraceIds: ['sess-2'],
+    };
+
+    expect(syntheticFactRetrievalId(tea)).not.toBe(syntheticFactRetrievalId(coffee));
+    expect(syntheticFactRetrievalId(tea)).not.toBe(syntheticFactRetrievalId(teaOtherSource));
+
+    // Delimiter-bearing source IDs never collide with split arrays
+    const splitSources: Fact = { ...tea, sourceTraceIds: ['a', 'b'] };
+    const pipeSource: Fact = { ...tea, sourceTraceIds: ['a|b'] };
+    expect(syntheticFactRetrievalId(splitSources)).not.toBe(syntheticFactRetrievalId(pipeSource));
+
+    store.upsert('user', 'bench', [tea, coffee]);
+    expect(store.getLatestAll('user', 'bench', 'user', 'prefers').map((x) => x.object)).toEqual([
+      'oolong tea',
+      'espresso',
+    ]);
   });
 });

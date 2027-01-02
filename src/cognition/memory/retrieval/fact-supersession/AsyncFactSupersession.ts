@@ -1498,7 +1498,7 @@ export class AsyncFactSupersession {
     this.pendingByScope.delete(key);
     const { scope, scopeId, traceIds } = bucket;
     return this.runTrackedScopeTask(key, async () => {
-      const scopeTraces = await this.loadActiveScopeTraces(scope, scopeId, false);
+      const scopeTraces = await this.loadActiveScopeTraces(scope, scopeId, true);
       const scopePosition = new Map<string, number>();
       scopeTraces.forEach((t, idx) => scopePosition.set(t.id, idx));
       return this.processNewTracesInScope(scope, scopeId, traceIds, scopeTraces, scopePosition);

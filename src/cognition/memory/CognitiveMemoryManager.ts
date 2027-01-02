@@ -179,6 +179,7 @@ export type EncodeOptions = ExtractionCallOptions & {
   scope?: MemoryScope;
   scopeId?: string;
   sourceType?: MemoryTrace['provenance']['sourceType'];
+  importance?: number;
   contentSentiment?: number;
   /** Keep this trace as an episode only, even if the caller requested a fact. */
   quarantinedFromSemanticPromotion?: boolean;
@@ -1227,6 +1228,9 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
         ...(quarantined ? { usableForAuthorization: false, usableForFactClaim: false } : {}),
       },
       emotionalContext,
+      ...(typeof options.importance === 'number' && Number.isFinite(options.importance)
+        ? { importance: options.importance }
+        : {}),
       encodingStrength: encoding.initialStrength,
       stability: encoding.stability,
       retrievalCount: 0,
@@ -1527,6 +1531,9 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
         scope: options.scope ?? 'user',
         scopeId: options.scopeId ?? this.config.agentId,
         content: item.input,
+        ...(typeof options.importance === 'number' && Number.isFinite(options.importance)
+          ? { importance: options.importance }
+          : {}),
         entities: resolvedEntities,
         tags:
           quarantined && !tags.includes(PREMISE_QUARANTINE_TAG)
@@ -1794,13 +1801,35 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     const effectiveTopK = options.topK ?? resolvedPolicy?.topK ?? this.config.recall?.maxTraces ?? undefined;
     const effectiveHyde = options.hyde ?? (resolvedPolicy?.hyde === 'always');
 
+    const hasExplicitEmptyScopes =
+      Array.isArray(options.scopes) && options.scopes.length === 0;
+    if (
+      hasExplicitEmptyScopes &&
+      !options.supplied?.length &&
+      !capturing
+    ) {
+      return {
+        retrieved: [],
+        partiallyRetrieved: [],
+        diagnostics: {
+          candidatesScanned: 0,
+          vectorSearchTimeMs: 0,
+          scoringTimeMs: 0,
+          totalTimeMs: 0,
+          policyProfile: resolvedPolicy?.profile,
+          escalations: resolvedPolicy ? [] : undefined,
+          retrievedTypedTraces: this.typedNetworkRetriever ? [] : undefined,
+        },
+      };
+    }
+
     // When HyDE is enabled and a retriever is available, generate a
     // hypothetical memory trace and use it as the search query. The
     // hypothesis is a plausible memory that the agent *would* have stored,
     // producing an embedding that's semantically closer to actual stored
     // traces than the raw recall query.
     let effectiveQuery = query;
-    if (effectiveHyde && this.hydeRetriever) {
+    if (!hasExplicitEmptyScopes && effectiveHyde && this.hydeRetriever) {
       try {
         const hypoResult = await this.hydeRetriever.generateHypothesis(
           `Recall a memory about: ${query}`,
@@ -1926,7 +1955,7 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     // does not merge them into the primary `retrieved` ranking. Phase 4.4
     // fusion lands when the consumer is ready to consume merged output.
     let retrievedTypedTraces: ScoredMemoryTrace[] | undefined;
-    if (this.typedNetworkRetriever) {
+    if (!hasExplicitEmptyScopes && this.typedNetworkRetriever) {
       try {
         // Use the scope from the top relevance-ranked trace (never an oldest chronological trace) as the typed-fact scope.
         // Falls back to ('user', agentId) when no traces scored.
@@ -2025,6 +2054,43 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     const capturing = captureMode !== 'off';
     const startedAt = capturing ? performance.now() : 0;
 
+    const hasExplicitEmptyScopes =
+      Array.isArray(options.scopes) && options.scopes.length === 0;
+    if (
+      hasExplicitEmptyScopes &&
+      !this.config.persistentMemory &&
+      !options.supplied?.length &&
+      !capturing
+    ) {
+      const emptyInput: MemoryAssemblerInput = {
+        totalTokenBudget: tokenBudget,
+        allocation: this.config.tokenBudget,
+        traits: this.config.traits,
+        retrievedTraces: [],
+        graphContext: [],
+        observationNotes: [],
+        prospectiveAlerts: [],
+        now: frozenNow,
+        isolateStaticPrefix: options.isolateStaticPrefix,
+        staticPrefixMaxTokens: options.staticPrefixMaxTokens,
+        ...(options.person ? { person: { ...options.person } } : {}),
+        speakerLabelStyle: this.config.recall?.speakerLabelStyle,
+        includeSuperseded: options.includeSuperseded ?? false,
+      };
+      const emptyContext = assembleMemoryContext(emptyInput);
+      this.rendered.set(emptyContext, {
+        input: emptyInput,
+        reminders: [],
+        baseGraphContext: [],
+        ...(emptyContext.shownTexts ? { shownTexts: emptyContext.shownTexts } : {}),
+        suppliedIds: new Set(),
+        associationScopes: [],
+        associationContents: new Map(),
+        requested: tokenBudget,
+      });
+      return emptyContext;
+    }
+
     // The three pre-assembly stages that hit a backend — retrieval (vector
     // search + rerank), the persistent-memory read, and the prospective
     // trigger check (query embed + cue match) — are mutually independent,
@@ -2055,8 +2121,9 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     // Best-effort like the other auxiliary stages: a throwing prospective
     // backend degrades to "no alerts" instead of failing the whole turn's
     // assembly (pre-2026-07 the check ran unguarded and was fatal).
-    const prospectivePromise: Promise<ProspectiveMemoryItem[]> = this.prospective
-      ? (async () => {
+    const prospectivePromise: Promise<ProspectiveMemoryItem[]> =
+      this.prospective && !hasExplicitEmptyScopes
+        ? (async () => {
           try {
             let queryEmbedding: number[] | undefined;
             try {
@@ -2543,9 +2610,9 @@ export class CognitiveMemoryManager implements ICognitiveMemoryManager {
     const notes = await observer.observe(role, content, mood, filing);
     const owner = filing && notes && observer.ownerOf(notes);
 
-    // If notes were produced, feed them to the reflector
+    // If notes were produced, feed them to the reflector (partitioned per verified note owner)
     if (notes && notes.length > 0 && this.reflector) {
-      const reflectionResult = await this.reflector.addNotes(notes);
+      const reflectionResult = await this.reflector.addNotes(notes, owner ?? undefined);
 
       // If reflection produced traces, encode them and mark superseded traces via applySupersession
       if (reflectionResult) {

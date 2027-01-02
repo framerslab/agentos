@@ -36,9 +36,9 @@ import type {
 } from '../../core/types.js';
 import type { PADState } from '../../core/config.js';
 import type { ScoringWeights } from '../../core/decay/RetrievalPriorityScorer.js';
-import type { FactStore } from '../fact-graph/FactStore.js';
+import { syntheticFactRetrievalId, type FactStore } from '../fact-graph/FactStore.js';
 import type { Fact } from '../fact-graph/types.js';
-import { PREDICATE_SCHEMA, hashPredicate, hashSubject } from '../fact-graph/canonicalization.js';
+import { PREDICATE_SCHEMA } from '../fact-graph/canonicalization.js';
 import {
   RecallReranker,
   RERANK_DEFAULTS,
@@ -285,6 +285,15 @@ export interface HybridRetrieveOptions {
    * @default 'relevance'
    */
   orderOutput?: RecallOutputOrdering;
+  /** Optional speaker identifier used to resolve speaker-namespaced fact-graph subjects (`user:<turnUserId>`). */
+  turnUserId?: string;
+  /** Optional filing subject used to resolve filing-namespaced fact-graph subjects (`filing:<kind>:<id>`). */
+  filing?: {
+    subject: {
+      kind: string;
+      id: string;
+    };
+  };
 }
 
 /** Diagnostics reported for sparse-only BM25 hydration and reserve placement. */
@@ -921,7 +930,9 @@ export class HybridRetriever {
     const escalations: string[] = [];
 
     // Step 1: Raw fast retrieval (0 LLM calls). BM25 always runs on the raw query.
-    const factGraphTraces = this.factStore ? this.buildFactGraphTraces(query, scope) : [];
+    const factGraphTraces = this.factStore
+      ? this.buildFactGraphTraces(query, scope, options)
+      : [];
 
     const resolvedNeutralMood =
       options.neutralMood ??
@@ -2570,6 +2581,7 @@ export class HybridRetriever {
   private buildFactGraphTraces(
     query: string,
     scope: { scope: MemoryScope; scopeId: string },
+    options: Pick<HybridRetrieveOptions, 'turnUserId' | 'filing'> = {},
   ): ScoredMemoryTrace[] {
     if (!this.factStore) return [];
     const classification = this.factGraphQueryClassifier(query);
@@ -2577,33 +2589,78 @@ export class HybridRetriever {
     const seenFactIds = new Set<string>();
 
     for (const { subject, predicate } of classification.extractedSubjectPredicates) {
-      if (classification.isTemporalQuestion) {
-        const all = this.factStore.getAllTimeOrdered(scope.scope, scope.scopeId, subject);
-        for (const fact of all) {
-          const id = this.factTraceId(fact);
-          if (seenFactIds.has(id)) continue;
-          seenFactIds.add(id);
-          out.push(this.factToScoredTrace(fact, scope));
+      const candidateSubjectSet = new Set<string>();
+      if (subject === 'user') {
+        if (options.filing?.subject) {
+          const base = `filing:${options.filing.subject.kind}:${options.filing.subject.id}`;
+          if (options.turnUserId) {
+            candidateSubjectSet.add(`${base}:${options.turnUserId}`);
+          }
+          candidateSubjectSet.add(base);
+        }
+        if (options.turnUserId) {
+          candidateSubjectSet.add(`user:${options.turnUserId}`);
+        }
+        if (!options.turnUserId && !options.filing?.subject) {
+          candidateSubjectSet.add('user');
+          if (scope.scopeId) {
+            candidateSubjectSet.add(`user:${scope.scopeId}`);
+          }
+        } else if (
+          scope.scope === 'user' &&
+          (!options.turnUserId || options.turnUserId === scope.scopeId)
+        ) {
+          candidateSubjectSet.add('user');
         }
       } else {
-        const latest = this.factStore.getLatest(
-          scope.scope,
-          scope.scopeId,
-          subject,
-          predicate,
-        );
-        if (!latest) continue;
-        const id = this.factTraceId(latest);
-        if (seenFactIds.has(id)) continue;
-        seenFactIds.add(id);
-        out.push(this.factToScoredTrace(latest, scope));
+        candidateSubjectSet.add(subject);
+      }
+      const candidateSubjects = [...candidateSubjectSet];
+      for (const candidateSubject of candidateSubjects) {
+        if (classification.isTemporalQuestion) {
+          const all = this.factStore.getAllTimeOrdered(
+            scope.scope,
+            scope.scopeId,
+            candidateSubject,
+          );
+          for (const fact of all) {
+            const id = this.factTraceId(fact);
+            if (seenFactIds.has(id)) continue;
+            seenFactIds.add(id);
+            out.push(this.factToScoredTrace(fact, scope));
+          }
+        } else {
+          const latestFacts =
+            typeof this.factStore.getLatestAll === 'function'
+              ? this.factStore.getLatestAll(
+                  scope.scope,
+                  scope.scopeId,
+                  candidateSubject,
+                  predicate,
+                )
+              : (() => {
+                  const single = this.factStore.getLatest(
+                    scope.scope,
+                    scope.scopeId,
+                    candidateSubject,
+                    predicate,
+                  );
+                  return single ? [single] : [];
+                })();
+          for (const latest of latestFacts) {
+            const id = this.factTraceId(latest);
+            if (seenFactIds.has(id)) continue;
+            seenFactIds.add(id);
+            out.push(this.factToScoredTrace(latest, scope));
+          }
+        }
       }
     }
     return out;
   }
 
   private factTraceId(fact: Fact): string {
-    return `fact-graph:${hashSubject(fact.subject)}:${hashPredicate(fact.predicate)}:${fact.timestamp}`;
+    return syntheticFactRetrievalId(fact);
   }
 
   private factToScoredTrace(
@@ -2621,6 +2678,7 @@ export class HybridRetriever {
       tags: ['fact-graph', `predicate:${fact.predicate}`],
       provenance: {
         sourceType: 'fact_graph',
+        ...(fact.sourceTraceIds.length > 0 ? { sourceId: fact.sourceTraceIds[0] } : {}),
         sourceTimestamp: fact.timestamp,
         confidence: 1,
         verificationCount: 0,
@@ -2693,6 +2751,44 @@ export class HybridRetriever {
 const TEMPORAL_MARKERS =
   /\b(first|last|when|before|after|most recent|originally|initially|latest)\b/i;
 const FIRST_PERSON_IN_QUERY = /\b(i|my|me|user)\b/i;
+const PREDICATE_PREPOSITIONS = new Set(['in', 'at', 'to', 'of', 'on', 'as', 'with', 'by', 'for']);
+
+function buildPredicateCueWords(predicate: string): string[] {
+  const fullLower = predicate.toLowerCase();
+  if (fullLower === 'is') return ['is'];
+  const parts = predicate
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .toLowerCase()
+    .split(/[\s_]+/)
+    .filter((part) => part.length >= 3 && !PREDICATE_PREPOSITIONS.has(part));
+
+  const cues = new Set<string>([fullLower]);
+  for (const part of parts) {
+    cues.add(part);
+    if (part.endsWith('ies') && part.length > 4) {
+      cues.add(`${part.slice(0, -3)}y`);
+    } else if (part.endsWith('s') && !part.endsWith('ss') && part.length >= 4) {
+      const singular = part.slice(0, -1);
+      if (singular.length >= 3) cues.add(singular);
+    }
+    if (part.endsWith('ed') && part.length >= 5) {
+      const base = part.slice(0, -2);
+      if (base.length >= 3) cues.add(base);
+      const withE = part.slice(0, -1);
+      if (withE.length >= 4) cues.add(withE);
+    }
+  }
+  return [...cues];
+}
+
+const PREDICATE_CUE_PATTERNS: ReadonlyMap<string, readonly RegExp[]> = new Map(
+  [...PREDICATE_SCHEMA].map((predicate) => [
+    predicate,
+    buildPredicateCueWords(predicate).map(
+      (word) => new RegExp(`\\b${word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i'),
+    ),
+  ]),
+);
 
 /**
  * Default keyword-based classifier for fact-graph query expansion.
@@ -2708,8 +2804,12 @@ export function defaultKeywordFactGraphClassifier(
   }
   const lowerQuery = query.toLowerCase();
   for (const predicate of PREDICATE_SCHEMA) {
-    const stem = predicate.toLowerCase();
-    if (lowerQuery.includes(stem)) {
+    const fullStem = predicate.toLowerCase();
+    const cueRegexes = PREDICATE_CUE_PATTERNS.get(predicate) ?? [];
+    if (
+      lowerQuery.includes(fullStem) ||
+      cueRegexes.some((re) => re.test(lowerQuery))
+    ) {
       extractedSubjectPredicates.push({ subject: 'user', predicate });
     }
   }

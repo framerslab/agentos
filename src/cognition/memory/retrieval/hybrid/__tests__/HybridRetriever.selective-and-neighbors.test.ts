@@ -688,11 +688,13 @@ describe('Durable prevTraceId/nextTraceId links, neighborExpansion & orderOutput
     const wrongEpisodeNeighbor = await manager.encode('Different session turn', NEUTRAL_MOOD, 'neutral', {
       scope: 'user',
       scopeId: 'u-main',
+      at: baseTime - 24 * 3_600_000,
       exchange: { episodeGroupId: 'other-episode', chunkIndex: 1 },
     });
     const wrongTurnUserNeighbor = await manager.encode('Second speaker turnUserId trace', NEUTRAL_MOOD, 'neutral', {
       scope: 'user',
       scopeId: 'u-main',
+      at: baseTime - 24 * 3_600_000,
       turnUserId: 'guest-user-2',
       exchange: { episodeGroupId: 'leak-episode', chunkIndex: 1 },
     });

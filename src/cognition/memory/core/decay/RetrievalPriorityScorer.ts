@@ -136,12 +136,26 @@ export function scoreAndRankTraces(
   const scored: ScoredMemoryTrace[] = candidates.map(({ trace, vectorSimilarity, graphActivation }) => {
     const strengthScore = computeCurrentStrength(trace, context.now);
     const similarityScore = vectorSimilarity;
-    const recencyScore = computeRecencyBoost(trace.lastAccessedAt, context.now, config.recencyHalfLifeMs);
+    const eventTimestamp =
+      typeof trace.provenance?.sourceTimestamp === 'number' &&
+      Number.isFinite(trace.provenance.sourceTimestamp) &&
+      trace.provenance.sourceTimestamp > 0
+        ? trace.provenance.sourceTimestamp
+        : typeof trace.createdAt === 'number' &&
+            Number.isFinite(trace.createdAt) &&
+            trace.createdAt > 0
+          ? trace.createdAt
+          : trace.lastAccessedAt;
+    const recencyScore = computeRecencyBoost(eventTimestamp, context.now, config.recencyHalfLifeMs);
     const emotionalCongruenceScore = context.neutralMood
       ? 1.0
       : computeEmotionalCongruence(context.currentMood, trace.emotionalContext.valence);
     const graphActivationScore = graphActivation ?? 0;
-    const importanceScore = trace.provenance.confidence * 0.5 + 0.5; // blend confidence with base
+    const confidenceBase = trace.provenance.confidence * 0.5 + 0.5;
+    const importanceScore =
+      typeof trace.importance === 'number' && Number.isFinite(trace.importance)
+        ? Math.max(0, Math.min(1, trace.importance))
+        : confidenceBase;
 
     // Normalise recency and emotional congruence to ~0-1 range for weighted sum
     const normRecency = (recencyScore - 1.0) / 0.2; // 0 when no boost, 1 when max boost

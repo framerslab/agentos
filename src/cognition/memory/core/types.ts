@@ -12,7 +12,7 @@ import type {
  * - Baddeley's working memory (slot-based, capacity-limited)
  * - Tulving's LTM taxonomy (episodic vs semantic)
  * - Ebbinghaus forgetting curve (strength decay over time)
- * - PAD emotional model (valence/arousal/dominance tagging)
+ * - 3-axis affect model (valence, activation, assertiveness; Mehrabian & Russell, 1974; Russell & Mehrabian, 1977)
  *
  * @module agentos/memory/types
  */
@@ -113,15 +113,82 @@ export interface MemoryProvenance {
 }
 
 // ---------------------------------------------------------------------------
-// Emotional context (PAD model snapshot at encoding time)
+// 3-axis affect state & encoding snapshot
 // ---------------------------------------------------------------------------
 
-export interface EmotionalContext {
-  /** Pleasure / valence dimension, -1 (negative) to 1 (positive). */
+/**
+ * Canonical 3-axis affect state (`valence`, `activation`, `assertiveness`),
+ * grounded in the three-factor affect model of Mehrabian & Russell (1974) and
+ * Russell & Mehrabian (1977, https://doi.org/10.1016/0092-6566(77)90037-X).
+ */
+export interface AffectState {
+  /** Valence dimension, -1 (negative) to +1 (positive). */
   valence: number;
-  /** Arousal dimension, 0 (calm) to 1 (excited). */
+  /** Activation (alertness) dimension, 0 (calm) to 1 (high alertness) or -1..1 on centered scales. */
+  activation: number;
+  /** Assertiveness (conversational agency vs. deference), -1 (deferential) to +1 (assertive). */
+  assertiveness: number;
+}
+
+/** Legacy pleasure-keyed 3-axis affect shape accepted alongside {@link AffectState} and `PADState`. */
+export interface LegacyPleasurePADState {
+  pleasure: number;
   arousal: number;
-  /** Dominance dimension, -1 (submissive) to 1 (dominant). */
+  dominance: number;
+}
+
+/** Input accepted by {@link normalizeAffectState} across canonical and legacy 3-axis affect shapes. */
+export type AffectStateInput = Partial<
+  AffectState & {
+    pleasure?: number;
+    arousal?: number;
+    dominance?: number;
+  }
+>;
+
+/** Normalized 3-axis affect object exposing both canonical and legacy field names. */
+export interface NormalizedAffectState extends AffectState {
+  arousal: number;
+  dominance: number;
+}
+
+function finiteAffectCoordinate(primary: number | undefined, fallback?: number): number {
+  if (typeof primary === 'number' && Number.isFinite(primary)) {
+    return primary === 0 ? 0 : primary;
+  }
+  if (typeof fallback === 'number' && Number.isFinite(fallback)) {
+    return fallback === 0 ? 0 : fallback;
+  }
+  return 0;
+}
+
+/**
+ * Normalizes any canonical (`{ valence, activation, assertiveness }`) or legacy
+ * (`{ valence, arousal, dominance }` / `{ pleasure, arousal, dominance }`) affect input
+ * into an object carrying all five numeric coordinates.
+ */
+export function normalizeAffectState(
+  input?: AffectStateInput | null,
+): NormalizedAffectState {
+  const valence = finiteAffectCoordinate(input?.valence, input?.pleasure);
+  const activation = finiteAffectCoordinate(input?.activation, input?.arousal);
+  const assertiveness = finiteAffectCoordinate(input?.assertiveness, input?.dominance);
+  return {
+    valence,
+    arousal: activation,
+    dominance: assertiveness,
+    activation,
+    assertiveness,
+  };
+}
+
+/** 3-axis affect snapshot captured on a trace at encoding time. */
+export interface EmotionalContext {
+  /** Valence (-1 negative to +1 positive). */
+  valence: number;
+  /** Activation / arousal (0 calm to 1 high alertness, or -1..1 on centered scales). */
+  arousal: number;
+  /** Assertiveness / agency (-1 deferential to +1 assertive). */
   dominance: number;
   /** Derived emotional intensity: |valence| * arousal. */
   intensity: number;

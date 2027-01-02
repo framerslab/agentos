@@ -153,6 +153,9 @@ describe.each(['memory', 'sqlite'])('memory links on %s', backend => {
     expect(await kg.getRelations('a')).toEqual([host]);
     expect(graph.getEdges('a')).toEqual([]);
     expect(graph.getEdges('b')).toEqual([]);
+    await restart();
+    expect(graph.getEdges('a')).toEqual([]);
+    expect((await graph.spreadingActivation(['a']))[0].activation).toBeCloseTo(0.1);
   });
 
   it('keeps a directed supersession separate from the links that carry activation', async () => {

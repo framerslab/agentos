@@ -14,10 +14,27 @@
 import type { Fact, FactStoreEntry } from './types.js';
 import {
   canonicalizeSubject,
+  hashFactObject,
+  hashFactSourceIds,
   hashPredicate,
   hashSubject,
   isValidPredicate,
 } from './canonicalization.js';
+
+/**
+ * Builds a deterministic synthetic retrieval trace ID for a {@link Fact},
+ * incorporating `subject`, `predicate`, `timestamp`, `object`, and `sourceTraceIds`
+ * (when present) so simultaneous distinct facts never collapse during deduplication.
+ */
+export function syntheticFactRetrievalId(fact: Fact): string {
+  const canonicalSubject = canonicalizeSubject(fact.subject);
+  const objectPart = hashFactObject(fact.object);
+  const sourcePart = hashFactSourceIds(fact.sourceTraceIds);
+  return (
+    `fact-graph:${hashSubject(canonicalSubject)}:${hashPredicate(fact.predicate)}:` +
+    `${fact.timestamp}:${objectPart}${sourcePart ? `:${sourcePart}` : ''}`
+  );
+}
 
 function sameSourceTraceIds(a: readonly string[], b: readonly string[]): boolean {
   if (a.length !== b.length) return false;
@@ -79,14 +96,16 @@ export class FactStore {
       }
 
       const normObj = fact.object.trim().toLowerCase();
-      const existingIdx =
-        fact.sourceTraceIds.length > 0
-          ? entry.facts.findIndex(
-              (existing) =>
-                sameSourceTraceIds(existing.sourceTraceIds, fact.sourceTraceIds) &&
-                existing.object.trim().toLowerCase() === normObj,
-            )
-          : -1;
+      const existingIdx = entry.facts.findIndex((existing) => {
+        if (existing.object.trim().toLowerCase() !== normObj) return false;
+        if (fact.sourceTraceIds.length > 0) {
+          return sameSourceTraceIds(existing.sourceTraceIds, fact.sourceTraceIds);
+        }
+        return (
+          existing.sourceTraceIds.length === 0 &&
+          existing.timestamp === fact.timestamp
+        );
+      });
 
       if (existingIdx !== -1) {
         const prevTs = entry.facts[existingIdx]!.timestamp;
@@ -179,6 +198,31 @@ export class FactStore {
     const entry = this.map.get(key);
     if (!entry || entry.facts.length === 0) return null;
     return entry.facts[entry.facts.length - 1]!;
+  }
+
+  /**
+   * Return all facts sharing the latest timestamp for `(subject, predicate)`.
+   * Preserves simultaneous multi-valued facts extracted from the same session
+   * (such as two distinct `visited` or `prefers` objects at identical timestamps).
+   */
+  getLatestAll(
+    scope: string,
+    scopeId: string,
+    subject: string,
+    predicate: string,
+  ): Fact[] {
+    if (!isValidPredicate(predicate)) return [];
+    const canonicalSubject = canonicalizeSubject(subject);
+    const key = this.keyOf(
+      scope,
+      scopeId,
+      hashSubject(canonicalSubject),
+      hashPredicate(predicate),
+    );
+    const entry = this.map.get(key);
+    if (!entry || entry.facts.length === 0) return [];
+    const latestTs = entry.facts[entry.facts.length - 1]!.timestamp;
+    return entry.facts.filter((fact) => fact.timestamp === latestTs);
   }
 
   /**

@@ -129,6 +129,8 @@ export interface OutlineLineEntry {
 export interface AtlasSessionRef {
   /** Unique session identifier. */
   id: string;
+  /** 1-based monotonic session insertion ordinal (`1..N`). */
+  insertOrdinal?: number;
 }
 
 /** Reassembled layout outline from one step of a session. */
@@ -162,6 +164,9 @@ export interface AtlasSessionInput extends AtlasSessionRef {
   /** Layout outlines extracted from the session's slices. */
   outlines: ReadonlyArray<SessionOutline>;
 }
+
+/** Alias for {@link AtlasSessionInput}. */
+export type PageAtlasSessionInput = AtlasSessionInput;
 
 /** Merged control entry across all recordings of a page. */
 export interface MergedPageLine {
@@ -260,6 +265,12 @@ export interface PageRecordResult {
    * and every supplemental action group fit completely with zero omitted controls.
    */
   complete: boolean;
+  /**
+   * True when zero interactive controls were omitted or truncated, allowing callers
+   * to distinguish pure table-row excerpting (`complete: false, controlsComplete: true`)
+   * from omitted controls (`controlsComplete: false`).
+   */
+  controlsComplete?: boolean;
 }
 
 /** Input page entry for deterministic control-premise indexing. */
@@ -270,6 +281,8 @@ export interface PremisePageInput {
   url: string;
   /** Accessible names observed on the page. */
   names: Iterable<string>;
+  /** Count of additional controls dropped past the per-page cap, when non-zero. */
+  beyond?: number;
 }
 
 /** Character-bigram indexed control label entry for fuzzy premise alternatives. */
@@ -300,6 +313,8 @@ export interface PreparedPremisePage {
   fullTitle: string;
   /** Set of normalized accessible control/element names on the page. */
   labels: Set<string>;
+  /** True when zero controls were dropped past the per-page cap (`!beyond`). */
+  complete?: boolean;
 }
 
 /** Premise-check index structures prepared for a session. */
@@ -318,6 +333,8 @@ export interface PackedSessionArtifact {
   key: string;
   /** Logical session identifier. */
   id: string;
+  /** Optional 1-based monotonic session insertion ordinal (`1..N`). */
+  insertOrdinal?: number;
   /** Optional user/session goal summary. */
   goal?: string;
   /** Indexed slice documents (`layout`, `page`, `change`, `steps`, ...). */
@@ -448,6 +465,15 @@ export interface AtlasRecordDocument {
    * outline with zero omitted lines/controls, `false` when truncated/excerpted.
    */
   complete?: boolean;
+  /**
+   * For `'page record'` documents: `true` when zero controls were omitted
+   * (distinguishing table-row excerpting from omitted controls).
+   */
+  controlsComplete?: boolean;
+  /** 1-based session insertion ordinal (`1..N`) for session trajectory slices. */
+  insertOrdinal?: number;
+  /** Total sessions inserted in the owning view/atlas when hydrated. */
+  totalSessions?: number;
 }
 
 /** Per-query cache and expansion context passed to {@link PackedHybridView} hydration methods. */
@@ -486,7 +512,7 @@ export interface SupportAnalysisOptions {
 
 /** Options for {@link verifyCitedQuotes}. */
 export interface QuoteVerificationOptions {
-  /** Minimum quoted character length checked mechanically against records. Defaults to `4`. */
+  /** Minimum non-whitespace quoted character length checked mechanically against records. Defaults to `3`. */
   minLength?: number;
   /**
    * When `true`, strips surrounding double quotes from unverified quoted spans on cited lines
@@ -514,10 +540,12 @@ export interface QuoteCheckEntry {
 export interface QuoteVerificationResult {
   /** Input text (with unverified cited quotes stripped/annotated when `stripUnverified` is enabled). */
   verifiedText: string;
-  /** Quoted spans on cited lines that matched a cited or read record. */
+  /** Quoted spans on cited lines that matched a specifically cited candidate record. */
   verifiedQuotes: QuoteCheckEntry[];
-  /** Quoted spans on cited lines that did not appear in any cited or read record. */
+  /** Quoted spans on cited lines that did not match the line's cited candidate record(s) or cited unknown IDs. */
   unverifiedQuotes: QuoteCheckEntry[];
+  /** Distinct bracket-cited record IDs that were absent from the candidate `records` set. */
+  unknownCitedIds?: string[];
 }
 
 /** Minimal record shape accepted by {@link formatAtlasRecordHeader} and {@link packMemoryItemsByTokens}. */
@@ -534,6 +562,12 @@ export interface PackableAtlasDocument {
   goal?: string;
   /** Factual completeness flag for `'page record'` documents. */
   complete?: boolean;
+  /** Control-only completeness flag for `'page record'` documents. */
+  controlsComplete?: boolean;
+  /** 1-based session insertion ordinal (`1..N`) for session trajectory slices. */
+  insertOrdinal?: number;
+  /** Total sessions inserted in the owning view/atlas (`N`). */
+  totalSessions?: number;
 }
 
 /** Options for {@link packMemoryItemsByTokens}. */

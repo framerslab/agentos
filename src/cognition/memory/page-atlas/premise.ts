@@ -41,10 +41,11 @@ export function preparePremisePages(
   const distinct = new Map<string, PremiseLabelEntry>();
   const byPair = new Map<string, PremiseLabelEntry[]>();
 
-  const pages: PreparedPremisePage[] = records.map(({ title, url, names }) => {
+  const pages: PreparedPremisePage[] = records.map(({ title, url, names, beyond }) => {
     const heading = normalizeLabelKey(title.split('|')[0] ?? title);
     const fullTitle = normalizeLabelKey(title);
     const labels = new Set<string>();
+    const complete = !(beyond && beyond > 0);
     for (const name of names) {
       const key = normalizeLabelKey(name);
       if (key.length < 2) continue;
@@ -69,7 +70,7 @@ export function preparePremisePages(
         bucket.push(entry);
       }
     }
-    return { title, url, heading, fullTitle, labels };
+    return { title, url, heading, fullTitle, labels, complete };
   });
 
   const iter = distinct.values();
@@ -83,7 +84,26 @@ export function preparePremisePages(
 export const preparePages = preparePremisePages;
 
 const CONTROL_ROLES_PATTERN =
-  'field|button|tab|module|status|link|option|menu|checkbox|column|dropdown';
+  'field|button|tab|module|status|link|option|menu|checkbox|column|dropdown|section|panel|filter|toggle|switch|radio|action|icon|input|textbox';
+
+const PAGE_TARGETS_PATTERN =
+  'page|screen|view|form|table|grid|list|dialog|dashboard|modal';
+const PAGE_TARGET_SET = new Set(PAGE_TARGETS_PATTERN.split('|'));
+// Only ambiguous role words that double as transitive verbs ("filter the list", "switch the view",
+// "toggle the panel", "link the account") get the direct-object determiner guard; pure noun roles
+// such as "button" still match in "click the Archive button a second time".
+const CONTROL_PURE_NOUN_ROLES =
+  'button|tab|module|status|option|menu|checkbox|column|dropdown|section|panel|radio|action|icon|textbox';
+const CONTROL_AMBIGUOUS_VERB_ROLES = 'field|link|filter|toggle|switch|input';
+const CONTROL_NOUN_ROLE_PATTERN = `(?:${CONTROL_PURE_NOUN_ROLES}|(?:${CONTROL_AMBIGUOUS_VERB_ROLES})(?!\\s+(?:the|a|an|all|any|this|these|those|my|our|your|its)\\b))`;
+const PAGE_TARGET_AFTER_RE = new RegExp(
+  `^\\s*(?:${PAGE_TARGETS_PATTERN})\\b(?!\\s+${CONTROL_NOUN_ROLE_PATTERN}\\b)`,
+  'i',
+);
+const PAGE_TARGET_BEFORE_RE = new RegExp(
+  `\\b(?:${PAGE_TARGETS_PATTERN}) (?:named |called |labeled )?$`,
+  'i',
+);
 
 const NAMED_CONTROL_RE = {
   after: new RegExp(`^\\s*(?:${CONTROL_ROLES_PATTERN})\\b`, 'i'),
@@ -94,6 +114,9 @@ const NAMED_CONTROL_RE = {
   ),
 };
 
+const META_STRING_CONTAIN_RE =
+  /\bcontain(?:s|ing)?\s+(?:the\s+)?(?:word|words|letter|letters|character|characters|substring|phrase)\b/i;
+
 function extractPremiseCandidates(question: string): {
   names: Set<string>;
   pages: Set<string>;
@@ -101,7 +124,8 @@ function extractPremiseCandidates(question: string): {
   const names = new Set<string>();
   const pages = new Set<string>();
   if (
-    /\b(?:substring\w*|contain(?:s|ing)?|(?:start|begin|end)(?:s|ing)? with|prefix|suffix|such as|for example|e\.g|example|hypothetical|suppose|imagine)\b/i.test(
+    META_STRING_CONTAIN_RE.test(question) ||
+    /\b(?:substring\w*|(?:start|begin|end)(?:s|ing)? with|prefix|suffix|such as|for example|e\.g|example|hypothetical|suppose|imagine)\b/i.test(
       question,
     ) ||
     /^\s*(?:\([A-Z]\)|[A-Z][.)])\s+/im.test(question)
@@ -116,10 +140,7 @@ function extractPremiseCandidates(question: string): {
     const hitIndex = hit.index ?? 0;
     const after = question.slice(hitIndex + hit[0].length);
     const before = question.slice(0, hitIndex);
-    if (
-      /^\s*(?:page|screen|view)\b/i.test(after) ||
-      /\b(?:page|screen|view) (?:named )?$/i.test(before)
-    ) {
+    if (PAGE_TARGET_AFTER_RE.test(after) || PAGE_TARGET_BEFORE_RE.test(before)) {
       pages.add(normalizeLabelKey(name));
     } else if (NAMED_CONTROL_RE.after.test(after) || NAMED_CONTROL_RE.before.test(before)) {
       names.add(name);
@@ -128,7 +149,7 @@ function extractPremiseCandidates(question: string): {
 
   const plain = question.replace(quotedRe, ' ');
   const suffixRe = new RegExp(
-    `\\b(?:the|The|click|Click|Select|Open) (\\p{Lu}[\\p{L}\\d_-]*(?: [\\p{L}\\d_-]+){0,4}?) (${CONTROL_ROLES_PATTERN}|page|screen|view)\\b`,
+    `\\b(?:the|The|click|Click|Select|Open) (\\p{Lu}[\\p{L}\\d_-]*(?: [\\p{L}\\d_-]+){0,4}?) (${CONTROL_NOUN_ROLE_PATTERN}|(?:${PAGE_TARGETS_PATTERN})(?!\\s+${CONTROL_NOUN_ROLE_PATTERN}\\b))\\b`,
     'gu',
   );
   for (const [, name, role] of plain.matchAll(suffixRe)) {
@@ -139,7 +160,7 @@ function extractPremiseCandidates(question: string): {
     ) {
       continue;
     }
-    if (['page', 'screen', 'view'].includes(role.toLowerCase())) {
+    if (PAGE_TARGET_SET.has(role.toLowerCase())) {
       pages.add(normalizeLabelKey(name));
     } else {
       names.add(name);
@@ -200,30 +221,65 @@ export function checkControlPremise(
   question: string,
 ): string | undefined {
   const { names, pages: targets } = extractPremiseCandidates(question);
-  if (!names.size || targets.size > 1) return undefined;
+  if (!names.size) return undefined;
 
   const allPages = sessions.flatMap((session) => session.pages);
-  const local = allPages.filter(
-    (page) => targets.has(page.heading) || targets.has(page.fullTitle),
-  );
-  if (targets.size > 0 && !local.length) return undefined;
+  if (!allPages.length) return undefined;
+
+  const local: PreparedPremisePage[] = [];
+  let everyTargetMatchedAndComplete = targets.size >= 1 && targets.size <= 2;
+  if (everyTargetMatchedAndComplete) {
+    for (const targetKey of targets) {
+      const matched = allPages.filter(
+        (page) => page.heading === targetKey || page.fullTitle === targetKey,
+      );
+      if (!matched.length || matched.some((page) => page.complete === false)) {
+        everyTargetMatchedAndComplete = false;
+        break;
+      }
+      for (const page of matched) {
+        if (!local.includes(page)) local.push(page);
+      }
+    }
+  }
+
+  const allPagesComplete = allPages.every((page) => page.complete !== false);
+  const findings: string[] = [];
 
   for (const name of names) {
     const key = normalizeLabelKey(name);
     if (key.length < 3 || !/\p{L}/u.test(key)) continue;
     const contains = (page: PreparedPremisePage): boolean => page.labels.has(key);
-    if (local.some(contains)) continue;
     const found = allPages.find(contains);
-    if (found && !local.length) continue;
-    if (found) {
-      return `${local[0].title} does not show “${name}” in memory. It appears on ${found.title} (${found.url}).`;
+
+    if (!found) {
+      if (
+        allPagesComplete &&
+        (targets.size === 0 || targets.size > 2 || everyTargetMatchedAndComplete)
+      ) {
+        const alternatives = closestRecordedLabels(sessions, key);
+        if (alternatives) {
+          findings.push(`No page in memory shows “${name}”. The closest names are ${alternatives}.`);
+        }
+      }
+      continue;
     }
-    const alternatives = closestRecordedLabels(sessions, key);
-    if (alternatives) {
-      return `No page in memory shows “${name}”. The closest names are ${alternatives}.`;
+
+    if (everyTargetMatchedAndComplete && !local.some(contains)) {
+      const distinctTitles = [...new Set(local.map((page) => page.title))];
+      if (distinctTitles.length === 1) {
+        findings.push(
+          `${distinctTitles[0]} does not show “${name}” in memory. It appears on ${found.title} (${found.url}).`,
+        );
+      } else {
+        findings.push(
+          `${distinctTitles.join(' and ')} do not show “${name}” in memory. It appears on ${found.title} (${found.url}).`,
+        );
+      }
     }
   }
-  return undefined;
+
+  return findings.length > 0 ? findings.join(' ') : undefined;
 }
 
 /** Short alias for {@link checkControlPremise}. */

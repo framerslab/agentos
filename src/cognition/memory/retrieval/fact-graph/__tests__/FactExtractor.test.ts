@@ -100,4 +100,41 @@ describe('FactExtractor', () => {
     expect(facts).toHaveLength(1);
     expect(facts[0]!.object).toBe('coffee');
   });
+
+  it('includes sessionId and date/timestamp in cache key and does not cache malformed JSON parse failures', async () => {
+    const invoker = vi
+      .fn()
+      .mockResolvedValueOnce('malformed json output')
+      .mockResolvedValue(
+        JSON.stringify([
+          { subject: 'user', predicate: 'visited', object: 'Kyoto', sourceSpan: 'visited Kyoto' },
+        ]),
+      );
+
+    const ex = new FactExtractor({ llmInvoker: invoker, cacheFingerprint: 'v1-test' });
+    const sA: FactExtractorSession = {
+      sessionId: 'sess-a',
+      date: '2026-03-01',
+      turns: [{ role: 'user', content: 'I visited Kyoto.' }],
+    };
+
+    // First call returns [] on malformed JSON and must NOT poison the cache.
+    expect(await ex.extract(sA)).toEqual([]);
+    const recovered = await ex.extract(sA);
+    expect(recovered).toHaveLength(1);
+    expect(recovered[0]!.sourceTraceIds).toEqual(['sess-a']);
+    expect(invoker).toHaveBeenCalledTimes(2);
+
+    // Distinct sessionId / timestamp with identical turns produces distinct sourceTraceIds & timestamp.
+    const sB: FactExtractorSession = {
+      sessionId: 'sess-b',
+      date: '2026-03-10',
+      timestamp: 1_773_100_800_000,
+      turns: [{ role: 'user', content: 'I visited Kyoto.' }],
+    };
+    const factsB = await ex.extract(sB);
+    expect(invoker).toHaveBeenCalledTimes(3);
+    expect(factsB[0]!.sourceTraceIds).toEqual(['sess-b']);
+    expect(factsB[0]!.timestamp).toBe(1_773_100_800_000);
+  });
 });

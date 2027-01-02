@@ -944,5 +944,371 @@ describe('page-atlas module', () => {
       expect(verifyCitedQuotes('['.repeat(20000), []).verifiedQuotes).toEqual([]);
       expect(Date.now() - startedAt).toBeLessThan(1000);
     });
+
+    it('covers expanded control/page premise checks, label augmentation from lines, view-local rare words, session ordinals, recency tie-break, controlsComplete, and strict per-citation quote verification', () => {
+      // 1. Expanded premise check: non-meta "contains", 2-page comparison, multi-control reporting,
+      //    targets.size > 2 global absence, and form/dialog/modal/toggle/filter/textbox roles.
+      const premiseSession = preparePremisePages([
+        {
+          title: 'Account Settings | Billing',
+          url: 'https://billing.example/settings',
+          names: ['Payment Method', 'Auto-Pay', 'Save Preferences'],
+        },
+        {
+          title: 'Invoice Ledger | Billing',
+          url: 'https://billing.example/invoices',
+          names: ['Download PDF', 'Manage Attachments', 'Refund Invoice'],
+        },
+        {
+          title: 'Audit Trail | Security',
+          url: 'https://billing.example/audit',
+          names: ['Export Audit CSV', 'Session IP'],
+        },
+      ]);
+
+      // Non-meta "contains" is checked rather than aborted.
+      const containsQuestion = checkControlPremise(
+        [premiseSession],
+        'Which page contains the "Wire Transfer" button?',
+      );
+      expect(containsQuestion).toContain('No page in memory shows “Wire Transfer”.');
+
+      // Meta-string "contains the word ..." still aborts without false premise notes.
+      expect(
+        checkControlPremise(
+          [premiseSession],
+          'Which button contains the word "Transfer" on the "Account Settings" page?',
+        ),
+      ).toBeUndefined();
+
+      // Extended target nouns (dialog/form) and control roles (toggle/filter/textbox).
+      expect(
+        checkControlPremise(
+          [premiseSession],
+          'In the "Account Settings" form, enable the "Auto-Pay" toggle.',
+        ),
+      ).toBeUndefined();
+
+      // 2-page target check + collecting ALL unmatched controls in one pass.
+      const twoTargetsMultiControls = checkControlPremise(
+        [premiseSession],
+        'Compare the "Export Audit CSV" button and the "Wire Transfer" filter across the "Account Settings" page and the "Invoice Ledger" table.',
+      );
+      expect(twoTargetsMultiControls).toBeDefined();
+      expect(twoTargetsMultiControls).toContain(
+        'Account Settings | Billing and Invoice Ledger | Billing do not show “Export Audit CSV” in memory. It appears on Audit Trail | Security (https://billing.example/audit).',
+      );
+      expect(twoTargetsMultiControls).toContain('No page in memory shows “Wire Transfer”.');
+
+      // targets.size > 2 still runs global absence check for nonexistent controls.
+      const threeTargetsGlobalAbsence = checkControlPremise(
+        [premiseSession],
+        'Across the "Account Settings" page, "Invoice Ledger" table, and "Audit Trail" view, where is the "Quantum Export" switch?',
+      );
+      expect(threeTargetsGlobalAbsence).toContain('No page in memory shows “Quantum Export”.');
+
+      // 2. preparePackedSession augments labels from page.lines ("Save Draft" composite button + table columns)
+      //    and PackedHybridView.rare() ignores words whose current-view DF is 0.
+      const sharedWords = new WordTable();
+      const firstView = new PackedHybridView({ wordTable: sharedWords });
+      firstView.insert(
+        preparePackedSession(
+          {
+            key: 'other-view-1',
+            id: 'other-1',
+            docs: [{ kind: 'page', step: 1, text: 'Step 1 · Rare token xylophonequasar appears here' }],
+            pages: [
+              {
+                kind: 'other.example/home',
+                title: 'Other Home',
+                url: 'https://other.example/home',
+                names: ['Other Home'],
+                lines: [['heading "Other Home"', null]],
+              },
+            ],
+          },
+          { wordTable: sharedWords },
+        ),
+      );
+      expect(firstView.rare('xylophonequasar')).toEqual(['xylophonequasar']);
+
+      const secondView = new PackedHybridView({ wordTable: sharedWords });
+      const packedS1 = preparePackedSession(
+        {
+          key: 'aug-s1',
+          id: 'aug-1',
+          goal: 'Draft invoice line',
+          docs: [
+            {
+              kind: 'layout',
+              step: 1,
+              page: 'erp.example/drafts',
+              text:
+                'Step 1 · Draft Editor (https://erp.example/drafts)\nPage layout, top to bottom:\n' +
+                'table columns: SKU Code (sorted ascending) | Unit Cost\nbutton "Save Draft"',
+            },
+            {
+              kind: 'change',
+              step: 2,
+              page: 'erp.example/drafts',
+              text: 'Step 2 · Draft Editor (https://erp.example/drafts)\n+ status "Saved v1"',
+            },
+          ],
+          pages: [
+            {
+              kind: 'erp.example/drafts',
+              title: 'Draft Editor',
+              url: 'https://erp.example/drafts',
+              // Simulate split child StaticText names without composite button label
+              names: ['Save', 'Draft'],
+              lines: [['button "Save Draft"', null]],
+            },
+          ],
+        },
+        { wordTable: sharedWords },
+      );
+      const packedS2 = preparePackedSession(
+        {
+          key: 'aug-s2',
+          id: 'aug-2',
+          goal: 'Publish invoice line',
+          docs: [
+            {
+              kind: 'layout',
+              step: 1,
+              page: 'erp.example/drafts',
+              text:
+                'Step 1 · Draft Editor (https://erp.example/drafts)\nPage layout, top to bottom:\n' +
+                'table columns: SKU Code (sorted ascending) | Unit Cost\nbutton "Save Draft"',
+            },
+            {
+              kind: 'change',
+              step: 2,
+              page: 'erp.example/drafts',
+              text: 'Step 2 · Draft Editor (https://erp.example/drafts)\n+ status "Published v2"',
+            },
+          ],
+          pages: [
+            {
+              kind: 'erp.example/drafts',
+              title: 'Draft Editor',
+              url: 'https://erp.example/drafts',
+              names: ['Save', 'Draft'],
+              lines: [['button "Save Draft"', null]],
+            },
+          ],
+        },
+        { wordTable: sharedWords },
+      );
+
+      // Composite button "Save Draft" and sorted column "SKU Code" pass premise check cleanly.
+      expect(
+        checkControlPremise(
+          [packedS1],
+          'On the "Draft Editor" page, click the "Save Draft" button and sort the "SKU Code" column.',
+        ),
+      ).toBeUndefined();
+
+      secondView.insert(packedS1);
+      // Single-session dynamic header omits [Session #1 of 1].
+      const singleMoment = secondView.record('aug-1/1');
+      expect(singleMoment).toBeDefined();
+      expect(formatAtlasRecordHeader(singleMoment!)).toBe(
+        '[aug-1/1] change on page P1\nSession goal: Draft invoice line',
+      );
+
+      secondView.insert(packedS2);
+      secondView.finalize();
+
+      // Absent cross-view word has DF=0 in secondView -> excluded by rare().
+      expect(secondView.rare('xylophonequasar Published')).not.toContain('xylophonequasar');
+      expect(secondView.rare('xylophonequasar Published')).toContain('published');
+
+      // Multi-session dynamic headers surface [Session #k of N], and equal-structure typical() prefers most recent session (aug-2).
+      const multiLoaded = new LoadedAtlasQueryState();
+      const m1 = secondView.record('aug-1/1', multiLoaded)!;
+      const m2 = secondView.record('aug-2/1', multiLoaded)!;
+      expect(m1.insertOrdinal).toBe(1);
+      expect(m2.insertOrdinal).toBe(2);
+      expect(formatAtlasRecordHeader(m1)).toContain('[aug-1/1] [Session #1 of 2] change on page P1');
+      expect(formatAtlasRecordHeader(m2)).toContain('[aug-2/1] [Session #2 of 2] change on page P1');
+
+      const draftPage = secondView.atlas.find('P1')!;
+      expect(secondView.atlas.typical(draftPage)?.session.id).toBe('aug-2');
+
+      // 3. controlsComplete distinguishes table-row excerpting from omitted controls.
+      const tableAtlas = new PageAtlas();
+      const tableKind = 'erp.example/orders';
+      const tableTitle = 'Orders Grid';
+      const tableUrl = 'https://erp.example/orders';
+      const controlLines: Array<[string, string | null]> = [
+        ['textbox "Search Orders"', null],
+        ['button "Export Orders"', null],
+      ];
+      const manyRows = Array.from(
+        { length: 40 },
+        (_, idx) => `row: ORD-${1000 + idx} | Paid | $${(idx + 1) * 50}.00`,
+      );
+      tableAtlas.insert({
+        id: 'tbl-1',
+        recorded: [{ kind: tableKind, title: tableTitle, url: tableUrl, lines: controlLines }],
+        outlines: outlinesOf([
+          {
+            kind: 'layout',
+            step: 1,
+            page: tableKind,
+            text:
+              `Step 1 · ${tableTitle} (${tableUrl})\nPage layout, top to bottom:\n` +
+              ['textbox "Search Orders"', ...manyRows, 'button "Export Orders"'].join('\n'),
+          },
+        ]),
+      });
+      const [ordersPage] = tableAtlas.finalize();
+      const rowExcerpted = tableAtlas.recordWithMeta(ordersPage, { limit: 80 });
+      expect(rowExcerpted.complete).toBe(false);
+      expect(rowExcerpted.controlsComplete).toBe(true);
+
+      const controlsExcerpted = tableAtlas.recordWithMeta(ordersPage, { limit: 4 });
+      expect(controlsExcerpted.complete).toBe(false);
+      expect(controlsExcerpted.controlsComplete).toBe(false);
+
+      // 4. Strict per-citation verifyCitedQuotes (>= 3 non-whitespace chars, [R3] support, no cross-record leak, rejects unknown IDs).
+      const recP1 = { id: 'P1', text: 'status "Open"\nbutton "Submit"' };
+      const recP9 = { id: 'P9', text: 'status "Closed"\nbutton "Archive"' };
+      const recR3 = { id: 'R3', text: 'toggle "MFA" (= Yes)' };
+
+      const strictText = [
+        '- [P1] shows status "Closed".', // Misattributed to P1 (actually on P9) -> rejected!
+        '- [R3] shows toggle "MFA" set to "Yes".', // 3-char quotes verified against [R3]!
+        '- [P99] shows status "Open".', // Unknown record ID P99 -> rejected even though P1 has "Open"!
+        '- [P1, P404] shows status "Open".', // Line cites unknown P404 alongside P1 -> rejected!
+      ].join('\n');
+
+      const strictCheck = verifyCitedQuotes(strictText, [recP1, recP9, recR3], {
+        stripUnverified: true,
+      });
+      expect(strictCheck.verifiedQuotes.map((q) => q.quote)).toEqual(['MFA', 'Yes']);
+      expect(strictCheck.unverifiedQuotes.map((q) => q.quote)).toEqual(['Closed', 'Open', 'Open']);
+      expect(strictCheck.unknownCitedIds).toEqual(['P99', 'P404']);
+
+      // 5. Reusing a PreparedPackedSession across multiple PackedHybridView instances keeps view-local 1..N ordinals.
+      expect(packedS2.insertOrdinal).toBeUndefined();
+      const thirdView = new PackedHybridView({ wordTable: sharedWords });
+      const packedS3 = preparePackedSession(
+        {
+          key: 'aug-s3',
+          id: 'aug-3',
+          goal: 'Archive invoice line',
+          docs: [
+            {
+              kind: 'change',
+              step: 1,
+              page: 'erp.example/drafts',
+              text: 'Step 1 · Draft Editor (https://erp.example/drafts)\n+ status "Archived v3"',
+            },
+          ],
+          pages: [
+            {
+              kind: 'erp.example/drafts',
+              title: 'Draft Editor',
+              url: 'https://erp.example/drafts',
+              names: ['Archive'],
+              lines: [['button "Archive"', null]],
+            },
+          ],
+        },
+        { wordTable: sharedWords },
+      );
+      thirdView.insert(packedS2);
+      thirdView.insert(packedS3);
+      thirdView.finalize();
+      const thirdLoaded = new LoadedAtlasQueryState();
+      expect(formatAtlasRecordHeader(thirdView.record('aug-2/1', thirdLoaded)!)).toContain(
+        '[aug-2/1] [Session #1 of 2] change on page P1',
+      );
+      expect(formatAtlasRecordHeader(thirdView.record('aug-3/0', thirdLoaded)!)).toContain(
+        '[aug-3/0] [Session #2 of 2] change on page P1',
+      );
+
+      // 6. Differently titled pages sharing the same kind isolate layout control augmentation by title.
+      const siblingTitledSession = preparePackedSession(
+        {
+          key: 'sib-titled',
+          id: 'sib-1',
+          goal: 'Compare editors',
+          docs: [
+            {
+              kind: 'layout',
+              step: 1,
+              page: 'erp.example/editor',
+              text: 'Step 1 · Invoice Editor (https://erp.example/editor)\nPage layout, top to bottom:\nbutton "Send Invoice"',
+            },
+            {
+              kind: 'layout',
+              step: 2,
+              page: 'erp.example/editor',
+              text: 'Step 2 · Quote Editor (https://erp.example/editor)\nPage layout, top to bottom:\nbutton "Send Quote"',
+            },
+          ],
+          pages: [
+            {
+              kind: 'erp.example/editor',
+              title: 'Invoice Editor',
+              url: 'https://erp.example/editor',
+              names: ['Invoice'],
+              lines: [],
+            },
+            {
+              kind: 'erp.example/editor',
+              title: 'Quote Editor',
+              url: 'https://erp.example/editor',
+              names: ['Quote'],
+              lines: [],
+            },
+          ],
+        },
+        { wordTable: sharedWords },
+      );
+      expect(
+        checkControlPremise(
+          [siblingTitledSession],
+          'On the "Invoice Editor" page, click the "Send Invoice" button.',
+        ),
+      ).toBeUndefined();
+      expect(
+        checkControlPremise(
+          [siblingTitledSession],
+          'On the "Invoice Editor" page, click the "Send Quote" button.',
+        ),
+      ).toContain('Invoice Editor does not show “Send Quote” in memory.');
+
+      // 7. Control names containing page-target words ("Export table button") are checked as controls,
+      // and bracketed tokens inside quoted UI labels ("Archive [P99]") do not trigger unknown citation rejections.
+      expect(
+        checkControlPremise([packedS1], 'Click the Export table button.'),
+      ).toContain('No page in memory shows “Export table”.');
+      expect(
+        checkControlPremise([packedS1], 'Does the Save Draft button toggle the panel?'),
+      ).toBeUndefined();
+      expect(
+        checkControlPremise(
+          [siblingTitledSession],
+          'Does the Invoice Editor page filter the list when I click the "Send Invoice" button?',
+        ),
+      ).toBeUndefined();
+      expect(
+        checkControlPremise(
+          [siblingTitledSession],
+          'On the Invoice Editor page, can I click the Send Quote button a second time?',
+        ),
+      ).toContain('Invoice Editor does not show “Send Quote” in memory.');
+      const bracketedLabelCheck = verifyCitedQuotes(
+        '- [P1] shows button "Archive [P99]".',
+        [{ id: 'P1', text: 'button "Archive [P99]"' }],
+        { stripUnverified: true },
+      );
+      expect(bracketedLabelCheck.unknownCitedIds).toEqual([]);
+      expect(bracketedLabelCheck.verifiedQuotes.map((q) => q.quote)).toEqual(['Archive [P99]']);
+    });
   });
 });

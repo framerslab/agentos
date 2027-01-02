@@ -81,3 +81,14 @@ export function hashSubject(canonicalSubject: string): string {
 export function hashPredicate(predicate: string): string {
   return sha256Hex(`pred:${predicate}`).slice(0, 16);
 }
+
+/** Stable 16-hex-char hash of a fact object value (normalized case/whitespace). */
+export function hashFactObject(objectText: string): string {
+  return sha256Hex(`obj:${objectText.trim().toLowerCase()}`).slice(0, 16);
+}
+
+/** Stable 16-hex-char hash of sorted source trace IDs (`''` when empty). */
+export function hashFactSourceIds(sourceIds: readonly string[]): string {
+  if (!sourceIds.length) return '';
+  return sha256Hex(`src:${JSON.stringify([...sourceIds].sort())}`).slice(0, 16);
+}

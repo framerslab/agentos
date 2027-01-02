@@ -94,6 +94,41 @@ export const DEFAULT_WORD_TABLE = new WordTable();
 const utf8Encoder = new TextEncoder();
 const utf8Decoder = new TextDecoder('utf-8');
 
+const QUOTED_CONTROL_LABEL_RE =
+  /(?:button|link|tab|menuitem|checkbox|radio|switch|combobox|textbox|searchbox|spinbutton|slider|option|columnheader|rowheader|heading|labelled)\s+"([^"]+)"/gi;
+
+function augmentPageNamesFromLines(
+  rawNames: Iterable<string>,
+  lineTexts: Iterable<string>,
+): string[] {
+  const combined = new Set<string>(rawNames);
+  for (const line of lineTexts) {
+    if (!line) continue;
+    for (const hit of line.matchAll(QUOTED_CONTROL_LABEL_RE)) {
+      const label = hit[1]?.trim();
+      if (label) combined.add(label);
+    }
+    const trimmedLine = line.trim();
+    if (trimmedLine.slice(0, 14).toLowerCase() === 'table columns:') {
+      const colsBody = trimmedLine.slice(14).trim();
+      for (const rawSegment of colsBody.split('|')) {
+        let cleaned = rawSegment.trim();
+        const sortedIdx = cleaned.toLowerCase().lastIndexOf('(sorted ');
+        if (sortedIdx !== -1 && cleaned.endsWith(')')) {
+          cleaned = cleaned.slice(0, sortedIdx).trim();
+        }
+        if (cleaned.startsWith('"')) cleaned = cleaned.slice(1);
+        if (cleaned.endsWith('"')) cleaned = cleaned.slice(0, -1);
+        cleaned = cleaned.trim();
+        if (cleaned && cleaned !== '-') {
+          combined.add(cleaned);
+        }
+      }
+    }
+  }
+  return [...combined];
+}
+
 function decodeBase64Bytes(base64: string): Uint8Array {
   if (typeof Buffer !== 'undefined') {
     const buf = Buffer.from(base64, 'base64');
@@ -233,12 +268,72 @@ export function preparePackedSession(
     }
   }
 
-  const premise = preparePremisePages(pages);
-  const recorded = pages.map((page) => ({
+  const nameHelper = new PageAtlas();
+  const distinctTitlesByKind = new Map<string, Set<string>>();
+  for (const page of pages) {
+    const normKind = place(page.kind);
+    const normTitle = nameHelper.nameOf(page.title ?? '');
+    let titles = distinctTitlesByKind.get(normKind);
+    if (!titles) {
+      titles = new Set<string>();
+      distinctTitlesByKind.set(normKind, titles);
+    }
+    titles.add(normTitle);
+  }
+
+  const layoutLinesByKind = new Map<string, string[]>();
+  const layoutLinesByKindAndTitle = new Map<string, string[]>();
+  for (const doc of docs) {
+    if (doc.kind !== 'layout' || !doc.page) continue;
+    const normKind = place(doc.page);
+    const normTitle = nameHelper.nameOf(titleOf(doc.text) ?? '');
+    const splitLines = doc.text.split('\n');
+    let kindBucket = layoutLinesByKind.get(normKind);
+    if (!kindBucket) {
+      kindBucket = [];
+      layoutLinesByKind.set(normKind, kindBucket);
+    }
+    kindBucket.push(...splitLines);
+
+    const compoundKey = `${normKind}\0${normTitle}`;
+    let titledBucket = layoutLinesByKindAndTitle.get(compoundKey);
+    if (!titledBucket) {
+      titledBucket = [];
+      layoutLinesByKindAndTitle.set(compoundKey, titledBucket);
+    }
+    titledBucket.push(...splitLines);
+  }
+
+  const augmentedPages = pages.map((page) => {
+    const normKind = place(page.kind);
+    const normTitle = nameHelper.nameOf(page.title ?? '');
+    const recordedLines = (page.lines ?? []).map((tuple) => tuple[0]);
+    const hasDistinctTitledSiblings =
+      (distinctTitlesByKind.get(normKind)?.size ?? 0) > 1;
+    const layoutLines = hasDistinctTitledSiblings
+      ? [
+          ...(layoutLinesByKindAndTitle.get(`${normKind}\0${normTitle}`) ?? []),
+          ...(normTitle
+            ? (layoutLinesByKindAndTitle.get(`${normKind}\0`) ?? [])
+            : []),
+        ]
+      : (layoutLinesByKind.get(normKind) ?? []);
+    const mergedNames = augmentPageNamesFromLines(page.names, [
+      ...recordedLines,
+      ...layoutLines,
+    ]);
+    return {
+      ...page,
+      names: mergedNames,
+    };
+  });
+
+  const premise = preparePremisePages(augmentedPages);
+  const recorded = augmentedPages.map((page) => ({
     kind: place(page.kind),
     title: page.title,
     url: page.url,
-    names: [...page.names],
+    names: page.names,
     lines: (page.lines ?? []).map(
       (tuple): KeyedRecordedPageLine =>
         tuple.length === 3 ? tuple : [tuple[0], tuple[1], identity(tuple[0])],
@@ -249,6 +344,7 @@ export function preparePackedSession(
   return {
     key,
     id,
+    ...(artifact.insertOrdinal !== undefined ? { insertOrdinal: artifact.insertOrdinal } : {}),
     goal,
     count: docs.length,
     dimensions: resolvedDimensions,
@@ -375,7 +471,10 @@ export function fuseSliceRankings(
  * BM25 posting arrays, and dense float32 embeddings.
  */
 export class PackedHybridView {
-  readonly sessions = new Map<string, { session: PreparedPackedSession; base: number }>();
+  readonly sessions = new Map<
+    string,
+    { session: PreparedPackedSession; base: number; insertOrdinal: number }
+  >();
   readonly atlas: PageAtlas;
   size = 0;
   tokens = 0;
@@ -384,6 +483,7 @@ export class PackedHybridView {
   private readonly scorer: ScorerBM25Index;
   private readonly wordTable: WordNumberTable;
   private readonly countTokens: (text: string) => number;
+  private maxOrdinal = 0;
 
   constructor(options: PackedHybridViewOptions = {}) {
     this.scorer = new ScorerBM25Index(options.bm25Config);
@@ -409,12 +509,21 @@ export class PackedHybridView {
         );
       }
     }
-    this.sessions.set(session.key, { session, base: this.size });
+    const insertOrdinal = session.insertOrdinal ?? ++this.maxOrdinal;
+    if (insertOrdinal > this.maxOrdinal) {
+      this.maxOrdinal = insertOrdinal;
+    }
+    this.sessions.set(session.key, { session, base: this.size, insertOrdinal });
     this.size += session.count;
     for (let i = 0; i < session.lengths.length; i += 1) {
       this.tokens += session.lengths[i];
     }
-    this.atlas.insert(session);
+    this.atlas.insert({
+      id: session.id,
+      insertOrdinal,
+      recorded: session.recorded,
+      outlines: session.outlines,
+    });
   }
 
   /** Eagerly settles `this.atlas.pages`, `kinds()`, and `typical(page)` before timed queries. */
@@ -484,7 +593,7 @@ export class PackedHybridView {
         if (at >= 0) matches += session.starts[at + 1] - session.starts[at];
         if (matches > most) return false;
       }
-      return true;
+      return matches > 0;
     });
   }
 
@@ -566,13 +675,14 @@ export class PackedHybridView {
   ): AtlasRecordDocument {
     const existing = loaded.get(page.id);
     if (existing) return existing;
-    const { text, complete } = this.atlas.recordWithMeta(page, loaded);
+    const { text, complete, controlsComplete } = this.atlas.recordWithMeta(page, loaded);
     return cacheLoadedDoc(
       {
         id: page.id,
         kind: 'page record',
         page,
         complete,
+        ...(controlsComplete !== undefined ? { controlsComplete } : {}),
         text: text + this.beside(page, loaded),
       },
       loaded,
@@ -688,10 +798,15 @@ export class PackedHybridView {
   ): AtlasRecordDocument {
     const pageRef = session.pageOf[position];
     const page = pageRef ? this.atlas.at(pageRef[0], pageRef[1]) : undefined;
+    const insertOrdinal =
+      this.atlas.ordinalOf(session.id) ?? session.insertOrdinal;
+    const totalSessions = this.sessions.size;
     return cacheLoadedDoc(
       {
         ...session.read(position),
         session: session.id,
+        ...(insertOrdinal !== undefined ? { insertOrdinal } : {}),
+        ...(totalSessions > 0 ? { totalSessions } : {}),
         ...(page?.id ? { of: page.id } : {}),
         ...(session.goal ? { goal: session.goal } : {}),
       },

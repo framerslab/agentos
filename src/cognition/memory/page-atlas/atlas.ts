@@ -404,6 +404,14 @@ interface ShortenedOutline {
   text: string;
   keys: string[];
   omitted: boolean;
+  controlsOmitted: boolean;
+}
+
+const ROW_CONTROL_ROLE_RE =
+  /\b(?:button|link|tab|menuitem\w*|checkbox|radio|switch|combobox|listbox|textbox|searchbox|textarea|spinbutton|slider) "/i;
+
+function isPureTableRowLine(line: string): boolean {
+  return line.startsWith('row: ') && !ROW_CONTROL_ROLE_RE.test(line);
 }
 
 function shortenOutline(
@@ -412,10 +420,15 @@ function shortenOutline(
   countTokens: (s: string) => number,
 ): ShortenedOutline {
   const times = new Map<string, number>();
+  let nonRowRepeatOmitted = false;
   const kept = lines.filter(({ line }) => {
     const nextCount = (times.get(line) ?? 0) + 1;
     times.set(line, nextCount);
-    return nextCount <= 3 || line.startsWith('row: ');
+    const keep = nextCount <= 3 || line.startsWith('row: ');
+    if (!keep && !isPureTableRowLine(line)) {
+      nonRowRepeatOmitted = true;
+    }
+    return keep;
   });
   const repeatsOmitted = kept.length < lines.length;
   const note = repeatsOmitted
@@ -441,11 +454,17 @@ function shortenOutline(
   const tail = Math.min(kept.length - head, take(kept.length - 1, -1, limit * 0.35));
   const headSlice = kept.slice(0, head);
   const tailSlice = kept.slice(kept.length - tail);
+  const omittedMiddle = whole ? [] : kept.slice(head, kept.length - tail);
+  const nonRowMiddleOmitted = omittedMiddle.some(({ line }) => !isPureTableRowLine(line));
   let lineCut = false;
+  let nonRowLineCut = false;
   const renderPart = (part: OutlineLineEntry[]): string[] =>
     part.map(({ line, size }) => {
       if (size > limit) {
         lineCut = true;
+        if (!isPureTableRowLine(line)) {
+          nonRowLineCut = true;
+        }
         return shorterByTokens(line, limit, countTokens);
       }
       return line;
@@ -462,6 +481,7 @@ function shortenOutline(
     ].join('\n'),
     keys: [...headSlice, ...tailSlice].map(({ key }) => key),
     omitted: repeatsOmitted || !whole || middleOmitted || lineCut,
+    controlsOmitted: nonRowRepeatOmitted || nonRowMiddleOmitted || nonRowLineCut,
   };
 }
 
@@ -522,9 +542,11 @@ export class PageAtlas {
   readonly addresses = new Map<string, AddressBucket>();
   readonly common = new Map<string, number>();
   readonly whole = new Map<string, number>();
+  readonly sessionOrdinals = new Map<string, number>();
   sites: SiteChromeFrame[] = [];
   readonly words: (text: string) => Set<string>;
   private readonly countTokens: (text: string) => number;
+  private maxOrdinal = 0;
   private settled: SettledPage[] | undefined;
   private family: { pages: SettledPage[]; list: PageKindGroup[] } | undefined;
   private chosen: { pages: SettledPage[]; of: Map<SettledPage, AttachedSessionOutline | undefined> } | undefined;
@@ -542,6 +564,14 @@ export class PageAtlas {
     this.settled = undefined;
     this.family = undefined;
     this.chosen = undefined;
+    const existingOrdinal = this.sessionOrdinals.get(session.id);
+    const insertOrdinal =
+      session.insertOrdinal ?? existingOrdinal ?? ++this.maxOrdinal;
+    if (insertOrdinal > this.maxOrdinal) {
+      this.maxOrdinal = insertOrdinal;
+    }
+    this.sessionOrdinals.set(session.id, insertOrdinal);
+    const sessionRef: AtlasSessionRef = { id: session.id, insertOrdinal };
     for (const entry of session.recorded) {
       const normalizedKind = place(entry.kind);
       const normalizedEntry: RecordedPageEntry = { ...entry, kind: normalizedKind };
@@ -557,8 +587,8 @@ export class PageAtlas {
         address.titled.set(name, titledPage);
         this.whole.set(name, (this.whole.get(name) ?? 0) + 1);
       }
-      this.mergeIntoPage(address.whole, normalizedEntry, session, this.common);
-      this.mergeIntoPage(titledPage, normalizedEntry, session);
+      this.mergeIntoPage(address.whole, normalizedEntry, sessionRef, this.common);
+      this.mergeIntoPage(titledPage, normalizedEntry, sessionRef);
     }
 
     for (const outline of session.outlines) {
@@ -568,10 +598,20 @@ export class PageAtlas {
       const targets = [address.whole, address.titled.get(this.nameOf(outline.title))];
       for (const page of targets) {
         if (page) {
-          page.outlines.push({ ...outline, kind: normalizedKind, session: { id: session.id } });
+          page.outlines.push({ ...outline, kind: normalizedKind, session: sessionRef });
         }
       }
     }
+  }
+
+  /** Total distinct sessions inserted into this atlas. */
+  get sessionCount(): number {
+    return this.sessionOrdinals.size;
+  }
+
+  /** Returns the 1-based monotonic insertion ordinal assigned to `sessionId`. */
+  ordinalOf(sessionId: string): number | undefined {
+    return this.sessionOrdinals.get(sessionId);
   }
 
   /**
@@ -1132,7 +1172,7 @@ export class PageAtlas {
         const seen = page.lines.get(key);
         score += !seen ? 0 : seen.after ? -0.25 : seen.sessions;
       }
-      if (!best || score > (best.score ?? -Infinity)) {
+      if (!best || score >= (best.score ?? -Infinity)) {
         best = { ...outline, score };
       }
     }
@@ -1307,11 +1347,28 @@ export class PageAtlas {
       );
     }
 
+    const joinedExtras = extras.join('\n');
+    const hasInlineOptionOverflow =
+      / \| and \d+ more(?:\b|$)/.test(short.text) ||
+      / \| and \d+ more(?:\b|$)/.test(joinedExtras);
+    const hasInlineRowOverflow =
+      /\(\d+ more rows\)/i.test(short.text) ||
+      /\(\d+ more rows\)/i.test(joinedExtras);
+
     const complete =
       !page.beyond &&
       !short.omitted &&
       !hasOmittedSecondaryState &&
       !hasOmittedGroupControls &&
+      !hasInlineOptionOverflow &&
+      !hasInlineRowOverflow &&
+      unnamed === 0;
+    const controlsComplete =
+      !page.beyond &&
+      !short.controlsOmitted &&
+      !hasOmittedSecondaryState &&
+      !hasOmittedGroupControls &&
+      !hasInlineOptionOverflow &&
       unnamed === 0;
 
     const { id, url, sessions, records } = page;
@@ -1328,9 +1385,9 @@ export class PageAtlas {
           `):\n${short.text}`
         : '') +
       state +
-      (extras.length ? `\nAlso seen on ${pageTitle || url} (${id})\n${extras.join('\n')}` : '');
+      (extras.length ? `\nAlso seen on ${pageTitle || url} (${id})\n${joinedExtras}` : '');
 
-    return { text, complete };
+    return { text, complete, controlsComplete };
   }
 
   /** Renders the merged record text for `page`. */

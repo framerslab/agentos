@@ -59,14 +59,64 @@ export interface BM25Config {
 /** The stop words of the built-in tokenizer, read on first use (natural's list when it is installed). */
 let stopWords: ReadonlySet<string> | undefined;
 
-/** The built-in tokenizer: lower case, split on white space and punctuation, stop words and one-letter tokens dropped. */
+const HAN_CHAR_RE = /\p{Script=Han}/u;
+const HAN_CLUSTER_RE = /\p{Script=Han}\p{M}*/gu;
+const HAN_OR_OTHER_RUN_RE = /(?:\p{Script=Han}\p{M}*)+|[^\p{Script=Han}]+/gu;
+const BASE_TOKEN_SPLIT_RE = /[\s\-_.,;:!?'"()[\]{}<>/\\|@#$%^&*~`+=]+/;
+// CJK & fullwidth punctuation delimiters (preserves Han ideographic zero U+3007, iteration marks U+3005..3006,
+// Hangzhou Han numerals U+3021..3029/U+3038..303B, fullwidth digits U+FF10..FF19, and fullwidth Latin letters)
+const CJK_PUNCT_SPLIT_RE =
+  /[\u3000-\u3004\u3008-\u3020\u3030-\u3037\u303C-\u303F\uFF01-\uFF0F\uFF1A-\uFF20\uFF3B-\uFF40\uFF5B-\uFF65]+/u;
+
+/**
+ * The built-in tokenizer: lower case, split on whitespace and punctuation, stop words and
+ * one-letter Latin tokens dropped, plus Han (`/\p{Script=Han}/u`) character, bigram, and
+ * full-run tokenization (retaining backward compatibility with saved `fromJSON` indexes).
+ */
 function builtInTokenize(text: string): string[] {
   stopWords ??= getNaturalStopWords();
   const stops = stopWords;
-  return text
-    .toLowerCase()
-    .split(/[\s\-_.,;:!?'"()[\]{}<>/\\|@#$%^&*~`+=]+/)
-    .filter((token) => token.length >= 2 && !stops.has(token));
+  const lowered = text.toLowerCase();
+  const baseTokens = lowered.split(BASE_TOKEN_SPLIT_RE);
+  if (!HAN_CHAR_RE.test(lowered)) {
+    return baseTokens.filter((token) => token.length >= 2 && !stops.has(token));
+  }
+
+  const out: string[] = [];
+  for (const baseToken of baseTokens) {
+    if (!baseToken) continue;
+    if (!HAN_CHAR_RE.test(baseToken)) {
+      const subParts = CJK_PUNCT_SPLIT_RE.test(baseToken)
+        ? baseToken.split(CJK_PUNCT_SPLIT_RE)
+        : [baseToken];
+      for (const part of subParts) {
+        if (part.length >= 2 && !stops.has(part)) {
+          out.push(part);
+        }
+      }
+      continue;
+    }
+    for (const chunk of baseToken.split(CJK_PUNCT_SPLIT_RE)) {
+      if (!chunk) continue;
+      for (const run of chunk.match(HAN_OR_OTHER_RUN_RE) ?? []) {
+        if (HAN_CHAR_RE.test(run)) {
+          const chars = run.match(HAN_CLUSTER_RE) ?? Array.from(run);
+          for (let i = 0; i < chars.length; i += 1) {
+            out.push(chars[i]!);
+            if (i + 1 < chars.length) {
+              out.push(chars[i]! + chars[i + 1]!);
+            }
+          }
+          if (chars.length >= 3) {
+            out.push(run);
+          }
+        } else if (run.length >= 2 && !stops.has(run)) {
+          out.push(run);
+        }
+      }
+    }
+  }
+  return out;
 }
 
 /**

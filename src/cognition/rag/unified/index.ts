@@ -51,4 +51,4 @@ export { evaluateRetrievalConfidence } from './confidence.js';
 
 // Core
 export { UnifiedRetriever } from './UnifiedRetriever.js';
-export type { UnifiedRetrieverDeps } from './UnifiedRetriever.js';
+export type { UnifiedRetrieverDeps, UnifiedRetrieveOptions } from './UnifiedRetriever.js';

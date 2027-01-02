@@ -47,8 +47,10 @@ import type {
   CognitiveMemorySnapshot,
   MemoryTypeStats,
   TrustCapability,
+  AffectState,
+  LegacyPleasurePADState,
 } from './core/types.js';
-import { canUseFor } from './core/types.js';
+import { canUseFor, normalizeAffectState } from './core/types.js';
 import type { PADState, CognitiveMemoryConfig } from './core/config.js';
 import type {
   ExtractionCallOptions,
@@ -77,6 +79,16 @@ import type {
 
 // ── Neutral mood (no emotional bias in encoding/retrieval) ──
 const NEUTRAL_MOOD: PADState = { valence: 0, arousal: 0, dominance: 0 };
+
+function resolveCurrentMood(mood?: AffectState | PADState | LegacyPleasurePADState): PADState {
+  if (!mood) return NEUTRAL_MOOD;
+  const normalized = normalizeAffectState(mood);
+  return {
+    valence: normalized.valence,
+    arousal: normalized.arousal,
+    dominance: normalized.dominance,
+  };
+}
 
 // ── Public types ──
 
@@ -112,8 +124,8 @@ export interface SearchOptions {
   usableFor?: TrustCapability | TrustCapability[];
   /** Shared retrieval policy surface. */
   policy?: MemoryRetrievalPolicy;
-  /** Live PAD mood for mood-congruent recall ranking. Omitted → neutral (no bias). */
-  currentMood?: PADState;
+  /** Live 3-axis affect state (`AffectState` or legacy `PADState`) for affect-congruent recall ranking. Omitted → neutral (no bias). */
+  currentMood?: AffectState | PADState | LegacyPleasurePADState;
 }
 
 type StandaloneMemoryBackend = Pick<
@@ -135,7 +147,7 @@ function isStandaloneMemoryBackend(value: unknown): value is StandaloneMemoryBac
  * High-level memory facade for AI agents.
  *
  * Wraps either `ICognitiveMemoryManager` or the standalone `Memory` facade
- * with a simple API that hides PAD mood models, HEXACO traits, SQLite
+ * with a simple API that hides 3-axis affect coordinates, HEXACO traits, SQLite
  * storage details, and internal architecture.
  */
 export class AgentMemory {
@@ -238,9 +250,9 @@ export class AgentMemory {
       tags?: string[];
       entities?: string[];
       importance?: number;
-      /** Live PAD mood for mood-congruent encoding. Omitted → neutral (no bias). */
-      currentMood?: PADState;
-      /** Content sentiment for the emotional-context tag. Omitted → falls back to `importance` (today's behavior). */
+      /** Live 3-axis affect state (`AffectState` or legacy `PADState`) for affect-congruent encoding. Omitted → neutral (no bias). */
+      currentMood?: AffectState | PADState | LegacyPleasurePADState;
+      /** Content sentiment for the emotional-context tag (-1..1). Omitted → neutral (never conflated with `importance`). */
       contentSentiment?: number;
       /**
        * Set when encoding a subjective trace produced by `PerspectiveObserver`
@@ -266,14 +278,15 @@ export class AgentMemory {
             entities: options?.entities,
             importance: options?.importance,
           })
-        : await this.manager!.encode(content, options?.currentMood ?? NEUTRAL_MOOD, 'neutral', {
+        : await this.manager!.encode(content, resolveCurrentMood(options?.currentMood), 'neutral', {
             type: options?.type ?? 'episodic',
             scope: options?.scope ?? 'thread',
             scopeId: options?.scopeId,
             sourceType: options?.sourceType ?? 'user_statement',
             tags: options?.tags,
             entities: options?.entities,
-            contentSentiment: options?.contentSentiment ?? options?.importance,
+            ...(options?.importance !== undefined ? { importance: options.importance } : {}),
+            contentSentiment: options?.contentSentiment,
             perspectiveSource: options?.perspectiveSource,
           });
       return { trace, success: true };
@@ -297,7 +310,7 @@ export class AgentMemory {
       return this.recallFromStandalone(query, options);
     }
 
-    const result = await this.manager!.retrieve(query, options?.currentMood ?? NEUTRAL_MOOD, {
+    const result = await this.manager!.retrieve(query, resolveCurrentMood(options?.currentMood), {
       topK: options?.limit ?? 10,
       types: options?.types,
       tags: options?.tags,
@@ -333,14 +346,14 @@ export class AgentMemory {
   async observe(
     role: ExtractionRole,
     content: string,
-    options?: ExtractionObservationOptions & { currentMood?: PADState; contentSentiment?: number },
+    options?: ExtractionObservationOptions & { currentMood?: AffectState | PADState | LegacyPleasurePADState; contentSentiment?: number },
   ): Promise<ObservationNote[] | null> {
     this.ensureReady();
     if (!this.manager) {
       this.throwUnsupportedForStandalone('observe');
     }
     return (
-      this.manager.observe?.(role, content, options?.currentMood ?? NEUTRAL_MOOD, {
+      this.manager.observe?.(role, content, resolveCurrentMood(options?.currentMood), {
         ...(options?.scope && options.scopeId ? { scope: options.scope, scopeId: options.scopeId } : {}),
         contentSentiment: options?.contentSentiment,
       }) ?? null
@@ -352,7 +365,7 @@ export class AgentMemory {
    */
   async getContext(
     query: string,
-    options?: { tokenBudget?: number; currentMood?: PADState; maxTierRank?: number; scopes?: CognitiveRetrievalOptions['scopes'] },
+    options?: { tokenBudget?: number; currentMood?: AffectState | PADState | LegacyPleasurePADState; maxTierRank?: number; scopes?: CognitiveRetrievalOptions['scopes'] },
   ): Promise<AssembledMemoryContext> {
     this.ensureReady();
     if (!this.manager) {
@@ -361,7 +374,7 @@ export class AgentMemory {
     return this.manager.assembleForPrompt(
       query,
       options?.tokenBudget ?? 2000,
-      options?.currentMood ?? NEUTRAL_MOOD,
+      resolveCurrentMood(options?.currentMood),
       { maxTierRank: options?.maxTierRank, ...(options?.scopes && { scopes: options.scopes }) },
     );
   }
@@ -781,24 +794,32 @@ export class AgentMemory {
     }
 
     const observer = this.manager.getObserver();
-    if (!observer) return { traces: 0, superseded: 0 };
-
-    // Force extract notes
-    const notes = await observer.extractNotes();
-    if (notes.length === 0) return { traces: 0, superseded: 0 };
-
-    // Force reflect
-    const reflector = (this.manager as any).reflector;
+    const reflector =
+      typeof this.manager.getReflector === 'function'
+        ? this.manager.getReflector()
+        : ((this.manager as any).reflector ?? null);
     if (!reflector) return { traces: 0, superseded: 0 };
 
-    // Add notes and force reflection
+    const notes = observer ? await observer.extractNotes() : [];
+    const owner = notes.length > 0 && observer ? observer.ownerOf(notes) : undefined;
     for (const note of notes) {
-      reflector.pendingNotes = reflector.pendingNotes ?? [];
-      reflector.pendingNotes.push(note);
+      if (owner && !note.owner) {
+        note.owner = owner;
+      }
+      const pending = ((reflector as any).pendingNotes ??= []);
+      pending.push(note);
     }
-    const result = await reflector.reflect();
+
+    const pendingCount = Array.isArray((reflector as any).pendingNotes)
+      ? (reflector as any).pendingNotes.length
+      : 0;
+    if (notes.length === 0 && pendingCount === 0) {
+      return { traces: 0, superseded: 0 };
+    }
+
+    const result = await this.manager.flushReflection(NEUTRAL_MOOD);
     return {
-      traces: result.traces.length,
+      traces: result.encodedTraceIds.length,
       superseded: result.supersededTraceIds.length,
     };
   }

@@ -420,8 +420,8 @@ Every trace is created with a [`MemoryTrace`](https://github.com/framerslab/agen
 - the source (which agent, which session, which message)
 - the encoding timestamp
 - an `encodingStrength` in [0, 1] modulated by:
-  - the agent's HEXACO traits at encoding time, which weight content features: Openness novel content, Conscientiousness procedural content, Emotionality emotional content, Extraversion social content, Agreeableness cooperative content, Honesty-Humility ethical content
-  - the agent's current 3-axis affect state (valence, activation, assertiveness; Mehrabian 1974 affect model): content whose valence matches the mood's encodes stronger
+  - the agent's HEXACO traits ([Ashton & Lee, 2007](https://doi.org/10.1177/1088868306294907)) at encoding time, which weight content features: Openness novel content, Conscientiousness procedural content, Emotionality emotional content, Extraversion social content, Agreeableness cooperative content, Honesty-Humility ethical content
+  - the agent's current 3-axis affect state (`valence`, `activation`, `assertiveness`; Mehrabian & Russell, 1974; [Russell & Mehrabian, 1977](https://doi.org/10.1016/0092-6566(77)90037-X)): content whose valence matches the mood's encodes stronger
   - the emotional intensity of the moment (Brown & Kulik's flashbulb-memory model: an event with intensity above 0.8 gets 2x strength and 5x stability multipliers)
   - the Yerkes-Dodson arousal curve (encoding quality peaks at moderate arousal in an inverted U)
 
@@ -794,6 +794,11 @@ For readers who want to trace the architecture into code:
 | Leaderboard | [`results/LEADERBOARD.md`](https://github.com/framerslab/agentos-bench/blob/master/results/LEADERBOARD.md) in `framerslab/agentos-bench` |
 
 ---
+
+## References
+
+- Ashton, M. C., & Lee, K. (2007). [Empirical, theoretical, and practical advantages of the HEXACO model of personality structure](https://doi.org/10.1177/1088868306294907). *Personality and Social Psychology Review*, 11(2), 150–166.
+- Mehrabian, A., & Russell, J. A. (1974). *An Approach to Environmental Psychology*. Cambridge, MA: MIT Press; Russell, J. A., & Mehrabian, A. (1977). [Evidence for a three-factor theory of emotions](https://doi.org/10.1016/0092-6566(77)90037-X). *Journal of Research in Personality*, 11(3), 273–294.
 
 ## Further Reading
 

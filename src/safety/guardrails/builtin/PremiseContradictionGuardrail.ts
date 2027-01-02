@@ -78,14 +78,14 @@ export const PREMISE_CONTRADICTION_REASON_CODES = Object.freeze([
  * `"one thing to remember when I walk into that room"`).
  */
 export const DEFAULT_PRIOR_CLAIM_CUES: readonly RegExp[] = Object.freeze([
-  /(?:like|as)\s+(?:i|we|you)\s+(?:already\s+)?(?:mentioned|said|told\s+(?:you|me)|agreed|discussed|confirmed|decided|promised)\b/i,
-  /\b(?:where|when|what|since|because)\s+(?:i|we|you)\s+(?:already\s+)?(?:told\s+(?:you|me)|said|mentioned|confirmed|agreed|promised)\b/i,
-  /\b(?:i|you)\s+(?:already\s+)?(?:told\s+(?:you|me)|said|mentioned|promised|agreed|confirmed)\b[^.?!]{0,40}\b(?:earlier|before|yesterday|last\s+(?:time|week|month|session|night))\b/i,
-  /\b(?:earlier|before|yesterday|last\s+(?:time|week|month|session|night))\b[^.?!]{0,25}\b(?:i|you|we)\s+(?:already\s+)?(?:told\s+(?:you|me)|said|mentioned|promised|agreed|confirmed)\b/i,
-  /\bwe\s+(?:talked\s+about|discussed|agreed\s+(?:on|to|earlier|before))\b/i,
-  /\bdidn['’]t\s+(?:i|you|we)\s+(?:tell|say|mention|promise|agree|confirm|discuss)\b/i,
-  /(?<!\bto\s)\bremember\s+when\s+(?:i|we|you)\s+(?:said|told|went|did|were|was|had|met|talked|promised|mentioned|hid|left|gave|asked|agreed|[a-z]+ed)\b/i,
-  /\bfrom\s+what\s+(?:i|you|we)\s+(?:said|told\s+(?:you|me)|mentioned|discussed|agreed|confirmed)\b/i,
+  /(?:like|as)\s+(?:i|we|you)\s+(?:already\s+)?(?:mentioned|said|told\s+(?:you|me)|agreed|discussed|confirmed|decided|promised|locked\s+in|set|logged|chose|picked|configured|finalized|committed|approved|signed\s+off)\b/i,
+  /\b(?:(?:since|because)\s+(?:i|we|you)\s+(?:already\s+)?(?:told\s+(?:you|me)|said|mentioned|confirmed|agreed|promised|locked\s+in|set|logged|decided|chose|picked|configured|finalized|committed|approved|signed\s+off)|(?:where|when|what)\s+(?:i|we|you)\s+(?:(?:already\s+)?(?:told\s+(?:you|me)|said|mentioned|confirmed|agreed|promised|locked\s+in|logged|decided|chose|picked|configured|finalized|committed|approved|signed\s+off)|already\s+set))\b/i,
+  /\b(?:i|you|we)\s+(?:already\s+)?(?:told\s+(?:you|me)|said|mentioned|promised|agreed|confirmed|locked\s+in|set|logged|decided|chose|picked|configured|finalized|committed|approved|signed\s+off)\b[^.?!]{0,40}\b(?:earlier|before|yesterday|last\s+(?:time|week|month|session|night))\b/i,
+  /\b(?:earlier|before|yesterday|last\s+(?:time|week|month|session|night))\b[^.?!]{0,25}\b(?:i|you|we)\s+(?:already\s+)?(?:told\s+(?:you|me)|said|mentioned|promised|agreed|confirmed|locked\s+in|set|logged|decided|chose|picked|configured|finalized|committed|approved|signed\s+off)\b/i,
+  /\b(?:you|we)\s+(?:talked\s+about|discussed|agreed\s+(?:on|to|earlier|before)|(?:already\s+)?(?:locked\s+in|logged|decided|chose|picked|configured|finalized|committed|approved|signed\s+off)\b|already\s+set\b)/i,
+  /\bdidn['’]t\s+(?:i|you|we)\s+(?:tell|say|mention|promise|agree|confirm|discuss|lock\s+in|set|log|decide|choose|pick|configure|finalize|commit|approve|sign\s+off)\b/i,
+  /(?<!\bto\s)\bremember\s+when\s+(?:i|we|you)\s+(?:said|told|went|did|were|was|had|met|talked|promised|mentioned|hid|left|gave|asked|agreed|locked\s+in|set|logged|decided|chose|picked|configured|finalized|committed|approved|signed\s+off|[a-z]+ed)\b/i,
+  /\bfrom\s+what\s+(?:i|you|we)\s+(?:said|told\s+(?:you|me)|mentioned|discussed|agreed|confirmed|locked\s+in|set|logged|decided|chose|picked|configured|finalized|committed|approved|signed\s+off)\b/i,
 ]);
 
 /**
@@ -393,10 +393,171 @@ const PREMISE_VERDICT_SEVERITY: Readonly<Record<PremiseGuardVerdict, number>> = 
 };
 
 const AGREEMENT_CUE_RE =
-  /\b(?:(?:as|like)\s+we\s+(?:already\s+)?(?:agreed|decided|discussed|confirmed|talked\s+about)|we\s+(?:already\s+)?(?:agreed|decided)\s+(?:on|to|that|earlier|before))\b/i;
+  /\b(?:(?:as|like)\s+we\s+(?:already\s+)?(?:agreed|decided|discussed|confirmed|talked\s+about|locked\s+in|set|logged|chose|picked|configured|finalized|committed|approved|signed\s+off)|we\s+(?:already\s+)?(?:agreed|decided|locked\s+in|committed|signed\s+off|finalized)\s+(?:on|to|that|earlier|before)?)\b/i;
 
 const PREFER_ASSISTANT_UTTERANCES_RE =
-  /\b(?:you\s+(?:already\s+)?(?:said|told|mentioned|promised|suggested|recommended|confirmed)|we\s+(?:already\s+)?(?:agreed|discussed|decided|talked\s+about)|(?:as|like)\s+we\s+(?:already\s+)?(?:agreed|decided|discussed)|remember\s+when\s+(?:you|we)\b|didn['’]t\s+(?:you|we)\s+(?:say|tell|mention|promise|agree|confirm|discuss)\b)/i;
+  /\b(?:you\s+(?:already\s+)?(?:said|told|mentioned|promised|suggested|recommended|confirmed|locked\s+in|set|logged|decided|chose|picked|configured|finalized|committed|approved|signed\s+off)|we\s+(?:already\s+)?(?:agreed|discussed|decided|talked\s+about|locked\s+in|set|logged|chose|picked|configured|finalized|committed|approved|signed\s+off)|(?:as|like)\s+we\s+(?:already\s+)?(?:agreed|decided|discussed|locked\s+in|set|logged|chose|picked|configured|finalized|committed|approved|signed\s+off)|remember\s+when\s+(?:you|we)\b|didn['’]t\s+(?:you|we)\s+(?:say|tell|mention|promise|agree|confirm|discuss|lock\s+in|set|log|decide|choose|pick|configure|finalize|commit|approve|sign\s+off)\b)/i;
+
+const CLAIM_CUE_STOPWORDS = new Set([
+  'like', 'as', 'i', 'we', 'you', 'me', 'us', 'my', 'our', 'your',
+  'already', 'mentioned', 'mention', 'said', 'say', 'told', 'tell',
+  'agreed', 'agree', 'discussed', 'discuss', 'confirmed', 'confirm',
+  'decided', 'decide', 'promised', 'promise', 'locked', 'lock', 'set',
+  'logged', 'log', 'chose', 'choose', 'picked', 'pick', 'configured',
+  'configure', 'finalized', 'finalize', 'committed', 'commit',
+  'approved', 'approve', 'signed', 'sign', 'off', 'earlier', 'before',
+  'yesterday', 'last', 'time', 'week', 'month', 'session', 'night',
+  'remember', 'when', 'where', 'what', 'since', 'because', 'from',
+  'didnt', 'didn', 'talked', 'about', 'the', 'and', 'for', 'with',
+  'that', 'this', 'these', 'those', 'are', 'was', 'were', 'been',
+  'have', 'has', 'had', 'will', 'would', 'could', 'should', 'can',
+  'into', 'onto', 'over', 'under', 'just', 'still', 'right', 'also',
+]);
+
+function trimTokenPunctuation(token: string): string {
+  let start = 0;
+  let end = token.length;
+  while (start < end) {
+    const ch = token.charCodeAt(start);
+    if (ch === 46 || ch === 95 || ch === 45) {
+      start += 1;
+    } else {
+      break;
+    }
+  }
+  while (end > start) {
+    const ch = token.charCodeAt(end - 1);
+    if (ch === 46 || ch === 95 || ch === 45) {
+      end -= 1;
+    } else {
+      break;
+    }
+  }
+  return start === 0 && end === token.length ? token : token.slice(start, end);
+}
+
+function extractClaimKeywordsFromText(text: string): string[] {
+  if (!text) return [];
+  const rawTokens = text.match(/[\p{L}\p{N}](?:[\p{L}\p{N}_.-]|,(?=\d))*/gu) ?? [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of rawTokens) {
+    const cleaned = trimTokenPunctuation(raw);
+    if (!cleaned) continue;
+    const lower = cleaned.toLowerCase();
+    if (CLAIM_CUE_STOPWORDS.has(lower)) continue;
+    const hasDigit = /\d/.test(cleaned);
+    if (!hasDigit && cleaned.length < 3) continue;
+    if (seen.has(lower)) continue;
+    seen.add(lower);
+    out.push(cleaned);
+    if (out.length >= 8) break;
+  }
+  return out;
+}
+
+function mergeClaimKeywords(
+  verifierKeywords: readonly string[],
+  fallbackSourceText: string,
+): string[] {
+  const seen = new Set<string>();
+  const merged: string[] = [];
+  for (const raw of verifierKeywords) {
+    if (typeof raw !== 'string') continue;
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const lower = trimmed.toLowerCase();
+    if (seen.has(lower)) continue;
+    seen.add(lower);
+    merged.push(trimmed);
+    if (merged.length >= 8) return merged;
+  }
+  for (const extracted of extractClaimKeywordsFromText(fallbackSourceText)) {
+    const lower = extracted.toLowerCase();
+    if (seen.has(lower)) continue;
+    seen.add(lower);
+    merged.push(extracted);
+    if (merged.length >= 8) break;
+  }
+  return merged;
+}
+
+const WEAK_RECALL_SIMILARITY_THRESHOLD = 0.55;
+
+function hasWeakInitialRecalledEvidence(params: {
+  keywords: readonly string[];
+  boundedMemory?: string;
+  boundedRag?: string;
+  ragSources?: ReadonlyArray<RagRetrievedChunk>;
+  boundedHistory?: ReadonlyArray<{ role: string; content: string }>;
+}): boolean {
+  const { keywords, boundedMemory, boundedRag, ragSources, boundedHistory } = params;
+  const ragBlocks = boundedRag
+    ? boundedRag
+        .split(/\n{2,}/)
+        .map((block) => block.trim())
+        .filter((block) => block.length > 0)
+    : [];
+  if (ragBlocks.length > 0 && Array.isArray(ragSources) && ragSources.length > 0) {
+    let topSimilarity: number | undefined;
+    const inspectedCount = Math.min(ragSources.length, ragBlocks.length);
+    for (let i = 0; i < inspectedCount; i += 1) {
+      const chunk = ragSources[i];
+      if (typeof chunk?.relevanceScore === 'number' && Number.isFinite(chunk.relevanceScore)) {
+        topSimilarity =
+          topSimilarity === undefined
+            ? chunk.relevanceScore
+            : Math.max(topSimilarity, chunk.relevanceScore);
+      }
+    }
+    if (topSimilarity !== undefined && topSimilarity < WEAK_RECALL_SIMILARITY_THRESHOLD) {
+      return true;
+    }
+  }
+
+  const lowerKeywords = keywords.map((k) => k.toLowerCase()).filter(Boolean);
+  if (lowerKeywords.length === 0) {
+    const memoryTraceLines = boundedMemory
+      ? stripMemoryPreamble(boundedMemory)
+          .split(/\r?\n/)
+          .filter((l) => l.trim().length > 0 && !isMarkdownHeading(l.trim())).length
+      : 0;
+    return memoryTraceLines + ragBlocks.length < 2;
+  }
+
+  const matchesKeyword = (text: string): boolean => {
+    const lower = text.toLowerCase();
+    return lowerKeywords.some((kw) => lower.includes(kw));
+  };
+
+  let matchingTraces = 0;
+  if (boundedMemory) {
+    const memoryBody = stripMemoryPreamble(boundedMemory);
+    for (const line of memoryBody.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || isStandaloneRagHeader(trimmed) || isMarkdownHeading(trimmed)) continue;
+      if (matchesKeyword(trimmed)) {
+        matchingTraces += 1;
+        if (matchingTraces >= 2) return false;
+      }
+    }
+  }
+  for (const block of ragBlocks) {
+    if (matchesKeyword(block)) {
+      matchingTraces += 1;
+      if (matchingTraces >= 2) return false;
+    }
+  }
+  if (Array.isArray(boundedHistory)) {
+    for (const turn of boundedHistory) {
+      if (typeof turn?.content === 'string' && matchesKeyword(turn.content)) {
+        matchingTraces += 1;
+        if (matchingTraces >= 2) return false;
+      }
+    }
+  }
+  return matchingTraces < 2;
+}
 
 const STRUCTURED_MEMORY_PREFIX_RE = /^\s*-\s*\([^)\n]{1,64}\)\s*/;
 const EMOTIONAL_MEMORY_PREFIX_RE = /^\s*\([+\-~]\)\s*[^:\n]{1,64}:\s*/;
@@ -1810,6 +1971,7 @@ interface PremisePreflightHandle {
   readonly userMessage: string;
   readonly boundedMemory?: string;
   readonly boundedRag?: string;
+  readonly ragSources?: ReadonlyArray<RagRetrievedChunk>;
   readonly boundedHistory?: ReadonlyArray<{ role: string; content: string }>;
   readonly historyDigest: string;
   readonly lookupCompleted: boolean;
@@ -2022,8 +2184,8 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
         metadata: {
           guardrailId: this.id,
           premiseGuardVerdict: 'supported',
-          quarantineUser: false,
-          quarantineAssistant: false,
+          quarantineUser: true,
+          quarantineAssistant: true,
           error: true,
         },
       };
@@ -2034,6 +2196,8 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
       reasonCode: 'PREMISE_CHECK_ERROR',
       metadata: {
         guardrailId: this.id,
+        quarantineUser: true,
+        quarantineAssistant: true,
         error: true,
       },
     };
@@ -2093,12 +2257,22 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
     userMessage: string;
     boundedMemory?: string;
     boundedRag?: string;
+    ragSources?: ReadonlyArray<RagRetrievedChunk>;
     boundedHistory?: ReadonlyArray<{ role: string; content: string }>;
     lookupMemory?: GuardrailMemoryLookup;
     signal?: AbortSignal;
     context: GuardrailContext;
   }): Promise<ClaimVerificationOutcome> {
-    const { userMessage, boundedMemory, boundedRag, boundedHistory, lookupMemory, signal, context } = params;
+    const {
+      userMessage,
+      boundedMemory,
+      boundedRag,
+      ragSources,
+      boundedHistory,
+      lookupMemory,
+      signal,
+      context,
+    } = params;
     if (signal?.aborted || !this.claimVerifier) {
       return {
         error: true,
@@ -2141,6 +2315,7 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
       userMessage,
       boundedMemory,
       boundedRag,
+      ragSources,
       boundedHistory,
       lookupMemory,
       signal,
@@ -2153,6 +2328,7 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
     userMessage: string;
     boundedMemory?: string;
     boundedRag?: string;
+    ragSources?: ReadonlyArray<RagRetrievedChunk>;
     boundedHistory?: ReadonlyArray<{ role: string; content: string }>;
     lookupMemory?: GuardrailMemoryLookup;
     precomputedFallbackEvidence?: string;
@@ -2163,6 +2339,7 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
       userMessage,
       boundedMemory,
       boundedRag,
+      ragSources,
       boundedHistory,
       lookupMemory,
       precomputedFallbackEvidence,
@@ -2173,11 +2350,27 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
     let fallbackEvidence = precomputedFallbackEvidence;
     let absentRefutedByFallbackLookup = false;
 
-    const needsAbsentLookup =
-      this.enableAbsentFallbackLookup &&
+    const candidateKeywords = mergeClaimKeywords(
+      claimVerdict.claimKeywords,
+      claimVerdict.disputedClaim.trim() || userMessage,
+    );
+    const isTentativeAbsent =
       claimVerdict.kind === 'absent' &&
       claimVerdict.hasFalsePremise &&
       claimVerdict.confidence >= this.minConfidence;
+    const needsWeakEvidenceLookup =
+      claimVerdict.kind !== 'conflict' &&
+      hasPriorClaimCue(userMessage, this.cuePatterns) &&
+      hasWeakInitialRecalledEvidence({
+        keywords: candidateKeywords,
+        boundedMemory,
+        boundedRag,
+        ragSources,
+        boundedHistory,
+      });
+    const needsAbsentLookup =
+      this.enableAbsentFallbackLookup &&
+      (isTentativeAbsent || needsWeakEvidenceLookup);
     let absentLookupCompleted = !needsAbsentLookup || Boolean(precomputedFallbackEvidence);
 
     if (needsAbsentLookup && precomputedFallbackEvidence && !signal?.aborted && this.claimVerifier) {
@@ -2203,9 +2396,10 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
           };
         }
         if (
-          rechecked.kind === 'supported' ||
-          rechecked.kind === 'user_revision' ||
-          !rechecked.hasFalsePremise
+          isTentativeAbsent &&
+          (rechecked.kind === 'supported' ||
+            rechecked.kind === 'user_revision' ||
+            !rechecked.hasFalsePremise)
         ) {
           absentRefutedByFallbackLookup = true;
         }
@@ -2223,17 +2417,14 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
       }
     }
 
-    // A2: Targeted fallback lookup before confirming tentative 'absent'.
+    // A2: Targeted fallback lookup before confirming tentative 'absent' or weak initial recalled evidence.
     if (
       needsAbsentLookup &&
       !precomputedFallbackEvidence &&
       typeof lookupMemory === 'function' &&
       !signal?.aborted
     ) {
-      const keywords = claimVerdict.claimKeywords
-        .filter((k): k is string => typeof k === 'string' && k.trim().length > 0)
-        .map((k) => k.trim())
-        .slice(0, 8);
+      const keywords = candidateKeywords;
       let hits: readonly GuardrailMemoryLookupHit[] | undefined;
       try {
         const rawHits = await lookupMemory({
@@ -2362,9 +2553,10 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
               };
             }
             if (
-              rechecked.kind === 'supported' ||
-              rechecked.kind === 'user_revision' ||
-              !rechecked.hasFalsePremise
+              isTentativeAbsent &&
+              (rechecked.kind === 'supported' ||
+                rechecked.kind === 'user_revision' ||
+                !rechecked.hasFalsePremise)
             ) {
               absentRefutedByFallbackLookup = true;
             }
@@ -2477,6 +2669,7 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
         userMessage,
         boundedMemory,
         boundedRag,
+        ragSources: payload.ragSources,
         boundedHistory,
         historyDigest: historyDigestOf(boundedHistory),
         lookupCompleted: false,
@@ -2497,6 +2690,7 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
         userMessage,
         boundedMemory,
         boundedRag,
+        ragSources: payload.ragSources,
         boundedHistory,
         lookupMemory: payload.lookupMemory,
         signal,
@@ -2512,6 +2706,7 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
       userMessage,
       boundedMemory,
       boundedRag,
+      ragSources: payload.ragSources,
       boundedHistory,
       historyDigest: historyDigestOf(boundedHistory),
       lookupCompleted: outcome.absentLookupCompleted,
@@ -2636,8 +2831,8 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
         metadata: {
           guardrailId: this.id,
           premiseGuardVerdict,
-          quarantineUser: false,
-          quarantineAssistant: false,
+          quarantineUser: ungroundedConflictDowngraded,
+          quarantineAssistant: ungroundedConflictDowngraded,
           ...(isAgreement ? { userSpeakerProvenance: 'agreed' } : {}),
           ...(ungroundedConflictDowngraded ? { ungroundedConflictDowngraded: true } : {}),
           ...(absentRefutedByFallbackLookup ? { absentRefutedByFallbackLookup: true } : {}),
@@ -3046,6 +3241,25 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
         ungroundedConflictDowngraded = validHandle.ungroundedConflictDowngraded;
         absentRefutedByFallbackLookup = validHandle.absentRefutedByFallbackLookup;
 
+        const effectiveRagSources = payload.ragSources ?? validHandle.ragSources;
+        const deferredKeywords = mergeClaimKeywords(
+          claimVerdict.claimKeywords,
+          claimVerdict.disputedClaim.trim() || userMessage,
+        );
+        const isDeferredTentativeAbsent =
+          claimVerdict.kind === 'absent' &&
+          claimVerdict.hasFalsePremise &&
+          claimVerdict.confidence >= this.minConfidence;
+        const isDeferredWeakEvidence =
+          claimVerdict.kind !== 'conflict' &&
+          hasPriorClaimCue(userMessage, this.cuePatterns) &&
+          hasWeakInitialRecalledEvidence({
+            keywords: deferredKeywords,
+            boundedMemory: effectiveMemory,
+            boundedRag: effectiveRag,
+            ragSources: effectiveRagSources,
+            boundedHistory: effectiveHistory,
+          });
         const needsDeferredAbsentRecheck =
           validHandle.absentRecheckFailed === true &&
           (Boolean(validHandle.fallbackEvidence) || typeof payload.lookupMemory === 'function');
@@ -3054,9 +3268,7 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
           (!validHandle.lookupCompleted &&
             this.enableAbsentFallbackLookup &&
             typeof payload.lookupMemory === 'function' &&
-            claimVerdict.kind === 'absent' &&
-            claimVerdict.hasFalsePremise &&
-            claimVerdict.confidence >= this.minConfidence);
+            (isDeferredTentativeAbsent || isDeferredWeakEvidence));
 
         if (needsDeferredAbsentLookup) {
           if (signal?.aborted) {
@@ -3067,6 +3279,7 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
             userMessage,
             boundedMemory: effectiveMemory,
             boundedRag: effectiveRag,
+            ragSources: effectiveRagSources,
             boundedHistory: effectiveHistory,
             lookupMemory: payload.lookupMemory,
             ...(validHandle.absentRecheckFailed && validHandle.fallbackEvidence
@@ -3091,6 +3304,7 @@ export class PremiseContradictionGuardrail implements IGuardrailService {
           userMessage,
           boundedMemory,
           boundedRag,
+          ragSources: payload.ragSources,
           boundedHistory,
           lookupMemory: payload.lookupMemory,
           signal,

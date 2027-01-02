@@ -179,4 +179,73 @@ describe('BM25Index', () => {
       expect(stats.avgDocLength).toBeGreaterThan(0);
     });
   });
+
+  describe('CJK and bilingual Han character + bigram tokenization', () => {
+    it('indexes unspaced Chinese clauses and mixed Han/Latin phrases via characters and bigrams', () => {
+      const index = new BM25Index();
+      index.addDocuments([
+        {
+          id: 'zh-order',
+          text: '我昨天在上海静安区购买了一台MacBook Pro，订单号ORD-9021。',
+        },
+        {
+          id: 'zh-travel',
+          text: '下周二计划乘高铁去杭州西湖出差，预订了湖畔酒店。',
+        },
+        {
+          id: 'zh-tea',
+          text: '用户喜欢喝龙井茶，对海鲜过敏。',
+        },
+      ]);
+
+      const shanghaiHits = index.search('上海购买MacBook');
+      expect(shanghaiHits.length).toBeGreaterThan(0);
+      expect(shanghaiHits[0]!.id).toBe('zh-order');
+
+      const allergyHits = index.search('海鲜过敏');
+      expect(allergyHits.length).toBeGreaterThan(0);
+      expect(allergyHits[0]!.id).toBe('zh-tea');
+
+      // Single-character Han query ("茶") also matches via character token
+      const singleCharHits = index.search('茶');
+      expect(singleCharHits.map((r) => r.id)).toContain('zh-tea');
+    });
+
+    it('preserves fullwidth alphanumeric tokens and consistent non-Han punctuation across mixed and pure queries', () => {
+      const index = new BM25Index();
+      index.addDocuments([
+        { id: 'fw-doc', text: '中文 ＡＢ１２' },
+        { id: 'em-doc', text: '中文 alpha—beta' },
+      ]);
+
+      expect(index.search('ＡＢ１２').map((r) => r.id)).toContain('fw-doc');
+      expect(index.search('alpha—beta').map((r) => r.id)).toContain('em-doc');
+    });
+
+    it('preserves Han numerals (〇〇 / 二〇〇八) and matches pre-existing serialized whole-run fromJSON indexes', () => {
+      const index = new BM25Index();
+      index.addDocuments([
+        { id: 'han-zero', text: '二〇〇八年北京〇〇档案' },
+      ]);
+      expect(index.search('〇〇').map((r) => r.id)).toContain('han-zero');
+      expect(index.search('二〇〇八').map((r) => r.id)).toContain('han-zero');
+
+      // Simulate a legacy pre-change serialized index whose postings stored only the whole Han run "上海静安"
+      const legacyIndex = new BM25Index({
+        tokenize: (text) => text.toLowerCase().split(/\s+/).filter((t) => t.length >= 2),
+      });
+      legacyIndex.addDocument('legacy-doc', '上海静安');
+      const restored = BM25Index.fromJSON(legacyIndex.toJSON());
+      expect(restored.search('上海静安').map((r) => r.id)).toContain('legacy-doc');
+
+      // Combining tone marks stay attached to their base Han character
+      const markedIndex = new BM25Index();
+      markedIndex.addDocuments([
+        { id: 'tone-a', text: '漢\u302A字' },
+        { id: 'tone-b', text: '漢\u302B字' },
+      ]);
+      expect(markedIndex.search('漢\u302A')[0]!.id).toBe('tone-a');
+      expect(markedIndex.search('漢\u302B')[0]!.id).toBe('tone-b');
+    });
+  });
 });

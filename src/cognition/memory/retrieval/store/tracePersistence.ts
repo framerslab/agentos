@@ -768,6 +768,14 @@ async function deleteTraceRowsInTx(
       const params = [brainId, ...chunk];
       await runner.run(`DELETE FROM ${tables.retrieval_feedback} WHERE brain_id = ? AND trace_id IN (${placeholders})`, params);
       await runner.run(`UPDATE ${tables.document_chunks} SET trace_id = NULL WHERE brain_id = ? AND trace_id IN (${placeholders})`, params);
+      await runner.run(
+        `DELETE FROM ${tables.knowledge_edges} WHERE brain_id = ? AND (source_id IN (${placeholders}) OR target_id IN (${placeholders}))`,
+        [brainId, ...chunk, ...chunk],
+      );
+      await runner.run(
+        `DELETE FROM ${tables.knowledge_nodes} WHERE brain_id = ? AND id IN (${placeholders})`,
+        params,
+      );
       deleted += (await runner.run(`DELETE FROM ${tables.memory_traces} WHERE brain_id = ? AND id IN (${placeholders})`, params)).changes;
       if (withReminders) await deleteTraceReminders(runner, tables.prospective_items, brainId, chunk);
     }
