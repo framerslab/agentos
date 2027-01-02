@@ -1296,6 +1296,12 @@ describe('page-atlas module', () => {
           'Does the Invoice Editor page filter the list when I click the "Send Invoice" button?',
         ),
       ).toBeUndefined();
+      expect(
+        checkControlPremise(
+          [siblingTitledSession],
+          'On the Invoice Editor page, can I click the Send Quote button a second time?',
+        ),
+      ).toContain('Invoice Editor does not show “Send Quote” in memory.');
       const bracketedLabelCheck = verifyCitedQuotes(
         '- [P1] shows button "Archive [P99]".',
         [{ id: 'P1', text: 'button "Archive [P99]"' }],

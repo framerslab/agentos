@@ -89,9 +89,13 @@ const CONTROL_ROLES_PATTERN =
 const PAGE_TARGETS_PATTERN =
   'page|screen|view|form|table|grid|list|dialog|dashboard|modal';
 const PAGE_TARGET_SET = new Set(PAGE_TARGETS_PATTERN.split('|'));
-// When an ambiguous role word such as "filter", "link", "switch", or "toggle" is followed by a direct
-// object determiner ("filter the list", "switch the view"), treat it as a verb rather than a trailing control role.
-const CONTROL_NOUN_ROLE_PATTERN = `(?:${CONTROL_ROLES_PATTERN})(?!\\s+(?:the|a|an|all|any|this|these|those|my|our|your|its)\\b)`;
+// Only ambiguous role words that double as transitive verbs ("filter the list", "switch the view",
+// "toggle the panel", "link the account") get the direct-object determiner guard; pure noun roles
+// such as "button" still match in "click the Archive button a second time".
+const CONTROL_PURE_NOUN_ROLES =
+  'button|tab|module|status|option|menu|checkbox|column|dropdown|section|panel|radio|action|icon|textbox';
+const CONTROL_AMBIGUOUS_VERB_ROLES = 'field|link|filter|toggle|switch|input';
+const CONTROL_NOUN_ROLE_PATTERN = `(?:${CONTROL_PURE_NOUN_ROLES}|(?:${CONTROL_AMBIGUOUS_VERB_ROLES})(?!\\s+(?:the|a|an|all|any|this|these|those|my|our|your|its)\\b))`;
 const PAGE_TARGET_AFTER_RE = new RegExp(
   `^\\s*(?:${PAGE_TARGETS_PATTERN})\\b(?!\\s+${CONTROL_NOUN_ROLE_PATTERN}\\b)`,
   'i',
