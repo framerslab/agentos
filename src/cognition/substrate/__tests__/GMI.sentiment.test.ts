@@ -1682,6 +1682,10 @@ describe('Metaprompts v2 — Adaptive Turn Posture & Pragmatic Friction', () => 
       expect(turn1Adaptation).toBeDefined();
       expect(turn1Adaptation?.stability).toBe('turn');
       expect(turn1Adaptation?.priority).toBe(65);
+      expect(turn1Adaptation?.content).toContain(
+        'acknowledging the concrete friction or format problem',
+      );
+      expect(turn1Adaptation?.content).toContain('Honor every explicit user instruction literally');
 
       // Wait for post-turn background metaprompt to settle
       await (gmi as any).metapromptExecutor.whenIdle();
@@ -1711,6 +1715,7 @@ describe('Metaprompts v2 — Adaptive Turn Posture & Pragmatic Friction', () => 
       expect(turn2Adaptation?.content).toContain(
         'Reflective strategy: Reply in 3 plain bullets with zero filler.',
       );
+      expect(turn2Adaptation?.content).toContain('Keep verbosity and unglossed jargon low');
 
       // Turn 3: Explicit user satisfaction clears active adaptation immediately (0 posture bytes)
       for await (const _chunk of gmi.processTurnStream({
