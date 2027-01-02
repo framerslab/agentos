@@ -138,6 +138,47 @@ function hasPragmaticFrustrationCue(userInput: string): boolean {
   );
 }
 
+const IMMEDIATE_LEXICAL_FRUSTRATION_RE =
+  /\b(?:terrible|awful|horrible|pathetic|ridiculous|unacceptable|broken again|wrong again)\b/i;
+
+const IMMEDIATE_SATISFACTION_RE =
+  /\b(?:thank you|thanks(?: so much| a lot|!)|awesome|perfect|wonderful|super helpful|worked great|that fixed it|makes (?:total |complete )?sense|crystal clear)\b/i;
+
+/**
+ * Synchronous, zero-I/O fallback posture cue detector used when `method: 'llm'` (or an async
+ * working-memory backend) is still running beside the first model call at prompt-construction time.
+ */
+export function probeImmediateTurnPostureCues(
+  userInput: string | null | undefined,
+  hasPriorAssistantTurn: boolean,
+): { hasFrustration: boolean; hasConfusion: boolean; hasSatisfaction: boolean } {
+  if (!userInput) {
+    return { hasFrustration: false, hasConfusion: false, hasSatisfaction: false };
+  }
+  const chunks = collectPragmaticProbeChunks(userInput);
+  if (chunks.length === 0) {
+    return { hasFrustration: false, hasConfusion: false, hasSatisfaction: false };
+  }
+  const hasFrustration =
+    chunks.some((chunk) => PRAGMATIC_FRUSTRATION_PATTERNS.some((pattern) => pattern.test(chunk))) ||
+    chunks.some((chunk) => IMMEDIATE_LEXICAL_FRUSTRATION_RE.test(chunk));
+  const lowerChunks = chunks.map((chunk) => chunk.toLowerCase());
+  const hasUnambiguousConfusion =
+    UNAMBIGUOUS_CONFUSION_KEYWORDS.some((kw) => lowerChunks.some((chunk) => chunk.includes(kw))) ||
+    lowerChunks.some(
+      (chunk) => chunk.includes('huh') && !/\buh-huh\b/.test(chunk) && /\bhuh\b/.test(chunk),
+    );
+  const hasContextualConfusion =
+    hasPriorAssistantTurn &&
+    CONTEXTUAL_INQUIRY_KEYWORDS.some((kw) => lowerChunks.some((chunk) => chunk.includes(kw)));
+  const hasConfusion = hasUnambiguousConfusion || hasContextualConfusion;
+  const hasSatisfaction =
+    !hasFrustration &&
+    !hasConfusion &&
+    chunks.some((chunk) => IMMEDIATE_SATISFACTION_RE.test(chunk));
+  return { hasFrustration, hasConfusion, hasSatisfaction };
+}
+
 /**
  * The consecutive counter a sentiment score moves: frustration below the frustration threshold, satisfaction above
  * the satisfaction threshold, confusion between them.

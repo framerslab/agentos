@@ -1958,22 +1958,51 @@ describe('Metaprompts v2 — Adaptive Turn Posture & Pragmatic Friction', () => 
       );
       expect((gmi as any).currentMetapromptAdaptation).toBeNull();
 
-      // 5. replaceHistory([]) and non-empty replaceHistory([...]) both purge stored currentMetapromptAdaptation
-      await (gmi as any).metapromptExecutor.applyMetapromptUpdates(
-        { recoveryStrategy: 'Use bullet points.' },
-        'gmi_frustration_recovery',
-      );
-      expect(wm._store.get('currentMetapromptAdaptation')?.strategy).toBe('Use bullet points.');
-      gmi.replaceHistory([]);
-      await (gmi as any).historyForgetting;
-      expect((gmi as any).currentMetapromptAdaptation).toBeNull();
-      expect(wm._store.get('currentMetapromptAdaptation')).toBeUndefined();
-
+      // 5. Routine session history hydration (replaying the active conversation with Turn 1 intact, as gmiSession.ts does)
+      // preserves active adaptations, whereas replacing with empty or unrelated history purges them.
       await (gmi as any).metapromptExecutor.applyMetapromptUpdates(
         { recoveryStrategy: 'Keep examples short.' },
         'gmi_frustration_recovery',
       );
       expect(wm._store.get('currentMetapromptAdaptation')?.strategy).toBe('Keep examples short.');
+      for await (const _chunk of gmi.processTurnStream({
+        interactionId: 'hydrate-seed-1',
+        userId: 'user-1',
+        type: GMIInteractionType.TEXT,
+        content: 'Seed turn for session hydration check.',
+      })) {
+        /* consume */
+      }
+      await (gmi as any).metapromptExecutor.applyMetapromptUpdates(
+        { recoveryStrategy: 'Preserve across same-session hydration.' },
+        'gmi_frustration_recovery',
+      );
+      gmi.replaceHistory([
+        createConversationMessage(MessageRole.USER, 'Seed turn for session hydration check.'),
+        createConversationMessage(MessageRole.ASSISTANT, 'Mock response.'),
+      ]);
+      await (gmi as any).historyForgetting;
+      expect((gmi as any).currentMetapromptAdaptation?.strategy).toBe(
+        'Preserve across same-session hydration.',
+      );
+
+      gmi.replaceHistory([]);
+      await (gmi as any).historyForgetting;
+      expect((gmi as any).currentMetapromptAdaptation).toBeNull();
+      expect(wm._store.get('currentMetapromptAdaptation')).toBeUndefined();
+
+      for await (const _chunk of gmi.processTurnStream({
+        interactionId: 'hydrate-seed-2',
+        userId: 'user-1',
+        type: GMIInteractionType.TEXT,
+        content: 'Second seed turn before unrelated replacement.',
+      })) {
+        /* consume */
+      }
+      await (gmi as any).metapromptExecutor.applyMetapromptUpdates(
+        { recoveryStrategy: 'Purge on unrelated conversation.' },
+        'gmi_frustration_recovery',
+      );
       gmi.replaceHistory([
         createConversationMessage(MessageRole.USER, 'Fresh unrelated conversation'),
       ]);

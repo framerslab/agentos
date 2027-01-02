@@ -90,7 +90,7 @@ import { effectiveRecallBudget, estimateMemoryTokens } from '../memory/retrieval
 import { ConversationHistoryManager, inCallOrder } from './ConversationHistoryManager';
 import { scopeIdOf, taggedScopeId } from '../learning/scopes.js';
 import { CognitiveMemoryBridge, captureWithoutBlock, type CognitiveMemoryTurnLearning, type CognitiveMemoryTurnScope } from './CognitiveMemoryBridge';
-import { SentimentTracker } from './SentimentTracker';
+import { SentimentTracker, probeImmediateTurnPostureCues } from './SentimentTracker';
 import { createGMIEvent, GMIEventType } from './GMIEvent';
 import type { RelationshipEngine } from '../relationship/RelationshipEngine.js';
 import type { RelationshipTurnPrepResult } from '../relationship/types.js';
@@ -1635,7 +1635,7 @@ export class GMI implements IGMI {
    *
    * @param history - The conversation history after the replacement.
    */
-  private forgetTurnsOutside(history: readonly ChatMessage[]): void {
+  private forgetTurnsOutside(history: readonly ChatMessage[]): ReadonlySet<string> {
     const unclaimed = new Map<string, number>();
     for (const message of history) {
       if (message.role !== 'user') continue;
@@ -1665,6 +1665,7 @@ export class GMI implements IGMI {
           error: error instanceof Error ? error.message : String(error),
         });
       });
+    return kept;
   }
 
   private stringifyTurnContent(content: GMITurnInput['content']): string | null {
@@ -1981,11 +1982,18 @@ export class GMI implements IGMI {
   }
 
   public replaceHistory(messages: ConversationMessage[]): void {
-    this.resetActiveAdaptationForHistoryChange(true);
+    const latestRecordedTurnId =
+      this.turnInputs.size > 0 ? Array.from(this.turnInputs.keys()).pop() : undefined;
     this.conversationHistoryManager.clear();
     this.pendingHostTurn = undefined;
     if (messages.length > 0) this.conversationHistoryManager.hydrate(messages);
-    this.forgetTurnsOutside(this.conversationHistoryManager.history);
+    const kept = this.forgetTurnsOutside(this.conversationHistoryManager.history);
+    // Routine session hydration (`gmiSession.ts`) replays the active conversation including its
+    // latest recorded turn; preserve in-flight metaprompts and active adaptations in that case,
+    // and purge them only when history is emptied or replaced with a conversation missing that turn.
+    if (messages.length === 0 || !latestRecordedTurnId || !kept.has(latestRecordedTurnId)) {
+      this.resetActiveAdaptationForHistoryChange(true);
+    }
   }
 
   /** Empties the conversation history, and drops what the GMI recorded about its turns, as {@link GMI.replaceHistory} does. */
@@ -2157,22 +2165,30 @@ export class GMI implements IGMI {
    */
   private resolveTurnAdaptationPromptBlock(
     turnId: string,
-    isUserInitiatedTurn: boolean,
+    consumeRemaining: boolean,
+    fallbackProbeInput?: { text: string | null; hasPriorAssistantTurn: boolean },
   ): string | undefined {
     const sentimentEnabled = Boolean(this.activePersona?.sentimentTracking?.enabled);
     const hasAdaptationHandlers = Boolean(
       this.activePersona?.metaPrompts && this.activePersona.metaPrompts.length > 0,
     );
     const turnEvents = sentimentEnabled ? this.sentimentTracker.getEventsForTurn(turnId) : [];
-    const hasFrustration = turnEvents.some(
-      (event) => event.eventType === GMIEventType.USER_FRUSTRATED,
-    );
-    const hasConfusion = turnEvents.some(
-      (event) => event.eventType === GMIEventType.USER_CONFUSED,
-    );
-    const hasSatisfaction = turnEvents.some(
-      (event) => event.eventType === GMIEventType.USER_SATISFIED,
-    );
+    const fallbackCues =
+      sentimentEnabled && turnEvents.length === 0 && fallbackProbeInput
+        ? probeImmediateTurnPostureCues(
+            fallbackProbeInput.text,
+            fallbackProbeInput.hasPriorAssistantTurn,
+          )
+        : undefined;
+    const hasFrustration =
+      turnEvents.some((event) => event.eventType === GMIEventType.USER_FRUSTRATED) ||
+      Boolean(fallbackCues?.hasFrustration);
+    const hasConfusion =
+      turnEvents.some((event) => event.eventType === GMIEventType.USER_CONFUSED) ||
+      Boolean(fallbackCues?.hasConfusion);
+    const hasSatisfaction =
+      turnEvents.some((event) => event.eventType === GMIEventType.USER_SATISFIED) ||
+      Boolean(fallbackCues?.hasSatisfaction);
 
     // User satisfaction clears prior friction/confusion recovery immediately and emits 0 bytes.
     if (hasSatisfaction && !hasFrustration && !hasConfusion) {
@@ -2193,7 +2209,7 @@ export class GMI implements IGMI {
         }
         return undefined;
       }
-      if (isUserInitiatedTurn) {
+      if (consumeRemaining) {
         const nextRemaining = prior.remainingTurns - 1;
         if (nextRemaining <= 0) {
           this.currentMetapromptAdaptation = null;
@@ -3040,13 +3056,41 @@ export class GMI implements IGMI {
               await Promise.resolve();
             }
             if (ownsState() && !stop.signal.aborted) {
+              const fallbackProbe =
+                sentimentWork && !sentimentDone()
+                  ? {
+                      text: this.stringifyTurnContent(turnInput.content),
+                      hasPriorAssistantTurn:
+                        this.conversationHistoryManager.history.some(
+                          (msg) => msg.role === 'assistant',
+                        ) ||
+                        Boolean(
+                          Array.isArray(turnInput.metadata?.conversationHistoryForPrompt) &&
+                            turnInput.metadata.conversationHistoryForPrompt.some(
+                              (msg: { role?: unknown }) => msg?.role === 'assistant',
+                            ),
+                        ),
+                    }
+                  : undefined;
               turnAdaptationPromptBlock = this.resolveTurnAdaptationPromptBlock(
                 turnId,
-                isUserInitiatedTurn,
+                Boolean(isUserInitiatedTurn),
+                fallbackProbe,
               );
               this.turnAdaptationBlock = turnAdaptationPromptBlock;
             }
           }
+        } else if (
+          safetyBreak > 1 &&
+          !continuesTurn &&
+          soulAnswer?.sentiment !== false &&
+          sentimentDone() &&
+          ownsState() &&
+          !stop.signal.aborted
+        ) {
+          // Refresh posture on post-tool steps without consuming another TTL turn once async sentiment settles.
+          turnAdaptationPromptBlock = this.resolveTurnAdaptationPromptBlock(turnId, false);
+          this.turnAdaptationBlock = turnAdaptationPromptBlock;
         }
 
         const promptExecContext = this.buildPromptExecutionContext();
