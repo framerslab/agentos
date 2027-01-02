@@ -80,6 +80,39 @@ Outside the turn:
   - runConsolidation   — periodic background sweep (timer-based when consolidation is enabled)
 ```
 
+### Hybrid Recall: Architecture, Defaults & Configuration
+
+Pure vector search (`retrieval: 'dense'`) matches paraphrased meaning (`30–31 / 32` on our zero-overlap paraphrase suite) while occasionally blurring exact identifiers, SKUs, dates, and error strings; pure keyword search catches exact strings (`14 / 32` on paraphrases). **Hybrid Recall** (`memory.recall.retrieval: 'hybrid'`) executes **parallel local retrieval legs** over the same SQLite, PostgreSQL, or custom store from **one** query embedding and zero external search or rerank vendor calls after embedding when `rerank` is `'none'` or `'local'` *(opting into `rerank: { kind: 'llm', ... }` invokes your configured judge model)*:
+
+1. **Dense semantic leg** — cosine vector search scored by the cognitive composite (`similarity`, Ebbinghaus `strength`, `recency`, 3-axis affect `emotionalCongruence`, and `importance`, plus optional `graphActivation` when enabled; or pure cosine under `order: 'relevance'`).
+2. **Lexical exact-words leg** — full-text lexical search (`FTS5` or `FTS4` on SQLite by adapter, `tsvector` on PostgreSQL, or an in-process lexical fallback when no SQL `Brain` store is attached), plus a dedicated exact-words reserve slot on memory questions.
+3. **Recency leg** — recent traces so newly established context stays represented.
+4. **Optional Layer-2 GraphRAG leg (`graphRag: true`)** — per-scope entity and relationship expansion ([`STACKED_GRAPHRAG.md`](./STACKED_GRAPHRAG.md)), appended as a fourth RRF list when enabled.
+
+After the active legs complete, the pipeline fuses and deduplicates candidates via **Reciprocal Rank Fusion (`RRF`)**, optionally re-orders the fused pool in-process with the **`$0` local ONNX cross-encoder worker pool** (`0.7 × normalized fused + 0.3 × cross-encoder`), and finally expands top conversational hits with **`±1` adjacent turns** (`neighborExpansion: {}`) inside the `6,400`-token (`≤ 20%` model context) recall budget.
+
+**Is Hybrid Recall on by default?** No — `gmi({ memory: true })` and `gmi({ cognition: 'full' })` default to `retrieval: 'dense'`, `rerank: 'none'`, and `neighborExpansion: undefined` for backward compatibility. Enable the full Hybrid Recall stack via `memory.recall`:
+
+```typescript
+import { gmi } from '@framers/agentos';
+
+const assistant = gmi({
+  model: 'openai:gpt-4o-mini',
+  cognition: 'full',
+  memory: {
+    store: { path: './assistant-memory.sqlite' },
+    embedding: { provider: 'openai', model: 'text-embedding-3-small' },
+    recall: {
+      retrieval: 'hybrid',          // default is 'dense'
+      neighborExpansion: {},        // pulls ±1 adjacent user/assistant turn context
+      // Optional $0 local ONNX cross-encoder reranker (pinned 40-char HF commit SHA):
+      // rerank: { kind: 'local', model: 'cross-encoder/ms-marco-MiniLM-L6-v2', revision: '233902d25c440f23af6f7d6e94d2946bac0bee0a' },
+    },
+  },
+  learning: { agentKey: 'support-assistant', mode: 'off' },
+});
+```
+
 ---
 
 ## Memory Types

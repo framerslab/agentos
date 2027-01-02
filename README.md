@@ -39,6 +39,10 @@ const copilot = gmi({
   memory: {
     store: { path: './copilot.sqlite' },
     embedding: { provider: 'openai', model: 'text-embedding-3-small' },
+    recall: {
+      retrieval: 'hybrid',    // fuses dense vectors + SQLite FTS5 / Postgres BM25 + recency (default: 'dense')
+      neighborExpansion: {},  // pulls ±1 adjacent user/assistant turn context from the same session
+    },
   },
   learning: { agentKey: 'release-copilot', mode: 'off' },
 });
@@ -52,6 +56,24 @@ console.log(reply.text);
 
 await copilot.close();
 ```
+
+#### What is Hybrid Recall? (Architecture, Defaults & Configuration)
+
+Pure vector search (`retrieval: 'dense'`) matches paraphrased meaning (`30–31 / 32` on our zero-overlap paraphrase suite) but can blur exact IDs, SKUs, dates, and error codes; pure keyword search catches exact strings (`14 / 32` on paraphrases). **Hybrid Recall** (`memory.recall.retrieval: 'hybrid'`) runs **parallel local retrieval legs** over the same SQLite, PostgreSQL, or custom store using **one** query embedding and zero external search or rerank vendor calls after embedding when `rerank` is `'none'` or `'local'` *(opting into `rerank: { kind: 'llm', ... }` invokes your configured judge model)*:
+
+1. **Dense semantic leg** — cosine vector search scored with cognitive signals (`similarity`, Ebbinghaus `strength`, `recency`, 3-axis affect `emotionalCongruence`, and `importance`, plus optional `graphActivation` when `memory.graphActivation` is enabled; or pure cosine under `order: 'relevance'`).
+2. **Lexical exact-words leg** — full-text lexical search (`FTS5` or `FTS4` on SQLite by adapter, `tsvector` on PostgreSQL, or an in-process lexical fallback when no SQL `Brain` store is attached) plus an exact-words reserve slot on memory questions.
+3. **Recency leg** — recent episodic and semantic traces so newly established context stays represented.
+4. **Optional Layer-2 GraphRAG leg (`graphRag: true`)** — per-scope entity and relationship expansion ([`STACKED_GRAPHRAG.md`](./docs/memory/STACKED_GRAPHRAG.md)), appended as a separate RRF list when enabled.
+
+After the active legs return, the recall pipeline fuses and deduplicates candidates via **Reciprocal Rank Fusion (`RRF`)**, optionally re-orders the fused pool in-process with the **`$0` local ONNX cross-encoder worker pool** (`0.7 × normalized fused + 0.3 × cross-encoder`; see [`examples/rerank-local-cross-encoder.mjs`](https://github.com/framerslab/agentos/blob/master/examples/rerank-local-cross-encoder.mjs)), and finally expands top conversational hits with **`±1` adjacent turns** (`neighborExpansion: {}`) inside a `6,400`-token (`≤ 20%` model context) memory budget.
+
+| `memory.recall` / `memory` Option | Built-In Default (`gmi({ memory: true })`) | Benchmark Hybrid Stack (`AgentOS Hybrid`) |
+| --- | --- | --- |
+| `memory.recall.retrieval` | `'dense'` *(dense cosine + cognitive priority order)* | `'hybrid'` *(Dense + lexical FTS/tsvector + Recency RRF fusion)* |
+| `memory.recall.neighborExpansion` | `undefined` *(off)* | `{}` *(expands top `4` seed hits with up to `4` `±1` adjacent turns)* |
+| `memory.recall.rerank` | `'none'` | `{ kind: 'local', model: 'cross-encoder/ms-marco-MiniLM-L6-v2', revision: '233902d25c440f23af6f7d6e94d2946bac0bee0a' }` *(or `'none'`)* |
+| `memory.graphRag` | `undefined` *(off)* | `true` *(optional Layer-2 per-scope entity & relationship GraphRAG leg)* |
 
 ### 2. Multi-agent team across providers (`agency()`)
 
@@ -263,6 +285,6 @@ AGENTOS_PROVIDER=anthropic pnpm example agency-graph
 
 - **Packages:** [`@framers/agentos`](https://www.npmjs.com/package/@framers/agentos) · [`@framers/agentos-extensions`](https://www.npmjs.com/package/@framers/agentos-extensions) (`100+` channel, tool & guardrail packs) · [`@framers/agentos-skills`](https://www.npmjs.com/package/@framers/agentos-skills) (`88` curated `SKILL.md` skills) · [`@framers/sql-storage-adapter`](https://www.npmjs.com/package/@framers/sql-storage-adapter) · [`framerslab/agentos-bench`](https://github.com/framerslab/agentos-bench) · [AgentOS Workbench](https://github.com/framerslab/agentos-workbench)
 - **Built on AgentOS:** [Wilds.ai](https://wilds.ai) · [Paracosm](https://paracosm.agentos.sh) ([live demo](https://paracosm.agentos.sh/sim)) · [Wunderland](https://wunderland.sh)
-- **Contributing:** See [CONTRIBUTING.md](./CONTRIBUTING.md), [Adding a Provider](./docs/contributing/new-provider.md), [Security Policy](./.github/SECURITY.md), [Code of Conduct](./.github/CODE_OF_CONDUCT.md), and [SPONSORS.md](./SPONSORS.md) (`team@frame.dev`). Supported by the [Deepgram Startup Program](https://deepgram.com/startup-program) and [NVIDIA Inception](https://www.nvidia.com/en-us/startups/).
+- **Contributing:** See [CONTRIBUTING.md](./CONTRIBUTING.md), [Adding a Provider](./docs/contributing/new-provider.md), [Security Policy](./.github/SECURITY.md), [Code of Conduct](./.github/CODE_OF_CONDUCT.md), and [SPONSORS.md](./SPONSORS.md) (`team@frame.dev`).
 
 **License:** [Apache 2.0](./LICENSE) · Built by [Frame.dev](https://frame.dev)

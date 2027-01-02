@@ -222,7 +222,7 @@
     {
       "id": "gmi_self_trait_adjustment",
       "description": "Reviews recent voice interactions every seven user turns and adjusts mood, assumed user skill level and task complexity",
-      "promptTemplate": "Analyze this voice-interaction evidence: {{evidence}}. Current mood: {{current_mood}}. User skill level: {{user_skill}}. Task complexity: {{task_complexity}}. Suggest adjustments that improve the voice experience, and leave out any field that should stay unchanged. Respond with JSON only: {\"updatedGmiMood\": \"one of neutral|focused|empathetic|curious|assertive|analytical|creative\", \"updatedUserSkillLevel\": \"one of novice|beginner|intermediate|advanced|expert\", \"updatedTaskComplexity\": \"one of simple|moderate|complex|advanced\", \"adjustmentRationale\": \"one sentence\"}",
+      "promptTemplate": "Analyze this voice-interaction evidence: {{evidence}}. Current mood: {{current_mood}}. User skill level: {{user_skill}}. Task complexity: {{task_complexity}}. Suggest adjustments that improve the voice experience, and leave out any field that should stay unchanged. Respond with JSON only: {\"updatedGmiMood\": \"one of neutral|focused|empathetic|curious|assertive|analytical|creative|helpful|patient\", \"updatedUserSkillLevel\": \"one of novice|beginner|intermediate|advanced|expert\", \"updatedTaskComplexity\": \"one of simple|moderate|complex|advanced\", \"adjustmentRationale\": \"one sentence\"}",
       "trigger": { "type": "turn_interval", "intervalTurns": 7 },
       "maxOutputTokens": 400,
       "temperature": 0.3

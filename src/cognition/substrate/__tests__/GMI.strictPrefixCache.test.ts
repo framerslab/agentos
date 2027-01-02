@@ -367,4 +367,95 @@ describe('strict prefix GMI requests', () => {
     }] });
     expect(markers(wire.messages)).toBe(1);
   });
+
+  it('keeps static prefix byte-identical when ActiveMetapromptAdaptation injects Adaptive Turn Posture across tool continuations', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'gmi-prefix-adapt-'));
+    const memory = await memoryForTest();
+    const file = new MarkdownWorkingMemory(join(dir, 'MEMORY.md'));
+    memory.manager.getConfig().persistentMemory = file;
+    await new UpdateWorkingMemoryTool(file).execute({ content: written }, {} as never);
+    const script = scriptedProvider(
+      [
+        textReply('First'),
+        toolCallReply([{ id: 'call', name: 'lookup', args: { q: 'pier' } }]),
+        textReply('Second'),
+        textReply('Third'),
+      ],
+      'anthropic',
+    );
+    const { gmi } = await createScriptedGmi({
+      provider: script.provider,
+      persona: {
+        baseSystemPrompt: 'Policy. '.repeat(2400),
+        hardLimits: ['Final limit.'],
+        defaultModelId: 'claude-sonnet-4-6',
+      },
+      config: { ...strict, cognitiveMemory: memory.manager.forSession() },
+    });
+    vi.spyOn(gmi['toolOrchestrator'], 'listAvailableTools').mockImplementation(async () => [LOOKUP_TOOL]);
+    try {
+      await memory.manager.encode('Ferry record leaves at dawn.', neutral, 'neutral', { type: 'episodic' });
+      // Turn 1: calm baseline (no adaptation)
+      await runTurn(gmi, textTurn('1', 'Question 1', { applicationNote: 'Host 1' } as never));
+      // Turn 2: active metaprompt adaptation with tool call + continuation (remainingTurns: 1 -> expires after Turn 2)
+      Object.assign(gmi, {
+        currentMetapromptAdaptation: {
+          sourceMetapromptId: 'gmi_frustration_recovery',
+          kind: 'frustration_recovery',
+          strategy: 'Lead with 3 plain bullets grounded in the ferry schedule.',
+          mood: GMIMood.PATIENT,
+          userSkillLevel: 'beginner',
+          taskComplexity: 'simple',
+          remainingTurns: 1,
+        },
+      });
+      await runTurn(
+        gmi,
+        textTurn('2', 'Question 2', {
+          applicationNote: 'Host 2',
+          conversationHistoryForPrompt: [
+            { role: 'user', content: 'Question 1' },
+            { role: 'assistant', content: 'First' },
+          ],
+        } as never),
+      );
+      // Turn 3: adaptation TTL has expired -> back to zero posture bytes
+      await runTurn(
+        gmi,
+        textTurn('3', 'Question 3', {
+          applicationNote: 'Host 3',
+          conversationHistoryForPrompt: [
+            { role: 'user', content: 'Question 1' },
+            { role: 'assistant', content: 'First' },
+            { role: 'user', content: 'Question 2' },
+            { role: 'assistant', content: 'Second' },
+          ],
+        } as never),
+      );
+
+      expect(script.received).toHaveLength(4);
+      for (const messages of script.received) {
+        expect(JSON.stringify(messages.slice(0, 2))).toBe(
+          JSON.stringify(script.received[0].slice(0, 2)),
+        );
+        expect(systemTextOf(messages)).not.toContain('## Adaptive Turn Posture');
+      }
+      const noteOf = (msgs: ChatMessage[]) => {
+        const at = msgs.findIndex((msg) => String(msg.content).startsWith(APPLICATION_NOTE_FRAME));
+        return String(msgs[at]?.content ?? '');
+      };
+      expect(noteOf(script.received[0])).not.toContain('## Adaptive Turn Posture');
+      expect(noteOf(script.received[1])).toContain('## Adaptive Turn Posture');
+      expect(noteOf(script.received[1])).toContain(
+        'Reflective strategy: Lead with 3 plain bullets grounded in the ferry schedule.',
+      );
+      expect(noteOf(script.received[2])).toContain('## Adaptive Turn Posture');
+      expect(script.received[2].slice(0, script.received[1].length)).toEqual(script.received[1]);
+      expect(noteOf(script.received[3])).not.toContain('## Adaptive Turn Posture');
+    } finally {
+      await gmi.shutdown();
+      await memory.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -484,8 +484,8 @@ export class CognitiveMemoryBridge {
     return relCtx;
   }
 
-  public getPadState(targetUserId?: string | null): PADState {
-    const mood = this.getMood();
+  public getPadState(targetUserId?: string | null, moodOverride?: GMIMood): PADState {
+    const mood = moodOverride ?? this.getMood();
     let base: PADState;
     switch (mood) {
       case GMIMood.EMPATHETIC:
@@ -508,6 +508,12 @@ export class CognitiveMemoryBridge {
         break;
       case GMIMood.CREATIVE:
         base = { valence: 0.45, arousal: 0.35, dominance: 0.35 };
+        break;
+      case GMIMood.HELPFUL:
+        base = { valence: 0.45, arousal: 0.15, dominance: 0.35 };
+        break;
+      case GMIMood.PATIENT:
+        base = { valence: 0.4, arousal: -0.15, dominance: 0.25 };
         break;
       case GMIMood.NEUTRAL:
       default:
@@ -1013,7 +1019,11 @@ export class CognitiveMemoryBridge {
    * @param content - The text content to encode.
    * @param options - Encoding options (type, sourceType, scopeId, role, the turn's learning, and a souled agent's view).
    */
-  public async encode(content: string, options: CognitiveMemoryEncodeOptions): Promise<void> {
+  public async encode(
+    content: string,
+    options: CognitiveMemoryEncodeOptions,
+    moodOverride?: GMIMood,
+  ): Promise<void> {
     if (!content.trim()) {
       return;
     }
@@ -1045,7 +1055,8 @@ export class CognitiveMemoryBridge {
       typeof relSalience === 'number' && Number.isFinite(relSalience) && relSalience !== 1
         ? relSalience
         : undefined;
-    const padForWrite = this.getPadState(relCtx ? undefined : null);
+    const moodForWrite = moodOverride ?? this.getMood();
+    const padForWrite = this.getPadState(relCtx ? undefined : null, moodForWrite);
     const filingOptions = this.filingOptions(options);
     const episodeGroupId = nonBlank(options.episodeGroupId);
     const turnUserKey = learning?.turnUserId ?? '';
@@ -1072,7 +1083,7 @@ export class CognitiveMemoryBridge {
           ? this.nextExchangeLink(chainKey, episodeGroupId)
           : undefined;
       linkedPrevId = link?.prevTraceId;
-      const stored = await this.cognitiveMemory.encode(content, padForWrite, this.getMood(), {
+      const stored = await this.cognitiveMemory.encode(content, padForWrite, moodForWrite, {
         ...filingOptions,
         scope: 'user',
         scopeId,
@@ -1205,24 +1216,34 @@ export class CognitiveMemoryBridge {
       return { write: memoryWriteRecordOf(sides) };
     }
 
+    const turnMood = this.getMood();
+
     if (filesInput) {
-      await this.encode(inputText, {
-        type: 'episodic',
-        sourceType: 'user_statement',
-        scopeId: episodeChainScopeId,
-        role: 'user',
-        ...filing,
-      });
+      await this.encode(
+        inputText,
+        {
+          type: 'episodic',
+          sourceType: 'user_statement',
+          scopeId: episodeChainScopeId,
+          role: 'user',
+          ...filing,
+        },
+        turnMood,
+      );
     }
 
     if (responseText.trim()) {
-      await this.encode(responseText, {
-        type: 'semantic',
-        sourceType: 'agent_inference',
-        scopeId: episodeChainScopeId,
-        role: 'assistant',
-        ...filing,
-      });
+      await this.encode(
+        responseText,
+        {
+          type: 'semantic',
+          sourceType: 'agent_inference',
+          scopeId: episodeChainScopeId,
+          role: 'assistant',
+          ...filing,
+        },
+        turnMood,
+      );
     }
     return undefined;
   }

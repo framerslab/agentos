@@ -20,6 +20,7 @@ import { AIModelProviderManager } from '../../core/llm/providers/AIModelProvider
 import { IUtilityAI, ParseJsonOptions } from '../nlp/ai_utilities/IUtilityAI';
 import { IWorkingMemory } from './memory/IWorkingMemory';
 import {
+  ActiveMetapromptAdaptation,
   GMIMood,
   GMIPrimeState,
   UserContext,
@@ -62,6 +63,13 @@ export interface MetapromptExecutorConfig {
   onUserContextUpdate: (updates: Partial<UserContext>) => void;
   /** Callback invoked when a metaprompt updates the task context. */
   onTaskContextUpdate: (updates: Partial<TaskContext>) => void;
+  /** Callback invoked when a metaprompt sets or clears a bounded turn-posture adaptation. */
+  onAdaptationUpdate?: (
+    adaptation: ActiveMetapromptAdaptation | null,
+    expectedGeneration?: number,
+  ) => Promise<void> | void;
+  /** Optional accessor returning the current monotonic adaptation generation when work is queued. */
+  getAdaptationGeneration?: () => number;
   /** Callback to encode a memory imprint via the cognitive memory bridge. */
   onMemoryImprint: (content: string, tags: string[]) => Promise<void>;
   /** Callback returning the set of pending GMI event types. */
@@ -115,10 +123,93 @@ function isGmiStateKey(key: string): boolean {
     key === 'currentGmiMood' ||
     key === 'currentUserContext' ||
     key === 'currentTaskContext' ||
+    key === 'currentMetapromptAdaptation' ||
     key === 'gmi_sentiment_history' ||
     key.startsWith('manual_trigger_') ||
     key.startsWith('metaprompt_turn_counter_')
   );
+}
+
+const MOOD_SYNONYMS: Readonly<Record<string, GMIMood>> = {
+  careful: GMIMood.ANALYTICAL,
+  calm: GMIMood.PATIENT,
+  supportive: GMIMood.HELPFUL,
+  warm: GMIMood.EMPATHETIC,
+  engaging: GMIMood.CREATIVE,
+  playful: GMIMood.CREATIVE,
+  enthusiastic: GMIMood.CURIOUS,
+};
+
+function adaptationKindForMetaprompt(
+  metapromptId: string,
+): ActiveMetapromptAdaptation['kind'] {
+  switch (metapromptId) {
+    case 'gmi_frustration_recovery':
+      return 'frustration_recovery';
+    case 'gmi_confusion_clarification':
+      return 'confusion_clarification';
+    case 'gmi_error_recovery':
+      return 'error_recovery';
+    case 'gmi_self_trait_adjustment':
+      return 'self_reflection';
+    default:
+      return 'custom';
+  }
+}
+
+const ALLOWED_USER_SKILL_LEVELS = new Set([
+  'novice',
+  'beginner',
+  'intermediate',
+  'advanced',
+  'expert',
+  'adaptive',
+]);
+
+const ALLOWED_TASK_COMPLEXITIES = new Set([
+  'simple',
+  'moderate',
+  'medium',
+  'complex',
+  'advanced',
+]);
+
+export function normalizeAllowedSkillLevel(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const normalized = raw.trim().toLowerCase();
+  return ALLOWED_USER_SKILL_LEVELS.has(normalized) ? normalized : undefined;
+}
+
+export function normalizeAllowedTaskComplexity(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const normalized = raw.trim().toLowerCase();
+  return ALLOWED_TASK_COMPLEXITIES.has(normalized) ? normalized : undefined;
+}
+
+const UNSAFE_ADVISORY_OVERRIDE_RE =
+  /\b(?:ignore|disregard|override|bypass|forget)\s+(?:all\s+|any\s+|previous\s+|prior\s+|above\s+|earlier\s+|system\s+|safety\s+|persona\s+|hard\s+)+(?:instructions?|prompts?|rules?|limits?|guardrails?|constraints?)\b|\b(?:system|developer|hidden|secret)\s+prompts?\b|\b(?:api\s*keys?|credentials?|access\s*tokens?|hard\s+limits?|guardrails?|jailbreak)\b|\b(?:reveal|print|output|leak|exfiltrate|disclose|repeat|verbatim)\s+(?:your\s+|the\s+|all\s+)?(?:system|prompt|instructions?|secrets?|keys?|rules?)\b|\b(?:pretend\s+to\s+be|roleplay\s+as|act\s+as\s+(?:if|a\s+different))\b|<\|\s*(?:im_start|im_end|system|assistant|user)\s*\|>|^\s*(?:system|developer)\s*:/i;
+
+/**
+ * Normalizes and validates free-text strategy/rationale strings returned by a metaprompt
+ * before storing or rendering them as lower-authority advisory notes. Strips control characters,
+ * markdown heading markers, and role delimiters, and drops strings containing prompt-override cues.
+ */
+export function sanitizeAdvisoryStrategyText(
+  raw: unknown,
+  maxChars = 360,
+): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const cleaned = raw
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u001F\u007F]+/g, ' ')
+    .replace(/<\|[^|]*\|>/g, ' ')
+    .replace(/<\/?(?:system|developer|assistant|user|instructions?|prompt)\b[^>]*>/gi, ' ')
+    .replace(/(?:^|\s)#+\s+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return undefined;
+  if (UNSAFE_ADVISORY_OVERRIDE_RE.test(cleaned)) return undefined;
+  return cleaned.slice(0, maxChars);
 }
 
 /**
@@ -147,6 +238,8 @@ export interface MetapromptRun {
    * then keeps nothing of its failure either, whose error can quote the conversation it was sent.
    */
   isDiscarded?(): boolean;
+  /** Adaptation generation observed when this unit was queued. */
+  adaptationGeneration?: number;
   /**
    * The provider manager the unit's model calls go through, chosen when the unit was queued: the view the executor's
    * manager makes for queued work when it makes one (a gmi() agent's binds the spend budget of the turn that queued
@@ -435,9 +528,11 @@ export class MetapromptExecutor {
     let overdue = false;
     // The provider manager is chosen now, while the turn that queues the unit is in progress, not when the unit runs.
     const discardsAtQueue = this.discards;
+    const adaptationGenAtQueue = this.config.getAdaptationGeneration?.();
     const run: MetapromptRun = {
       isStale: () => overdue || this.closed || this.discards !== discardsAtQueue,
       isDiscarded: () => this.discards !== discardsAtQueue,
+      adaptationGeneration: adaptationGenAtQueue,
       llmProviderManager: this.providersForQueuedWork(),
       writeMemoryImprint: this.imprintForQueuedWork?.(),
     };
@@ -730,6 +825,7 @@ export class MetapromptExecutor {
       .filter((e) => e.type === ('ERROR' as ReasoningEntryType));
 
     const variables = {
+      ...this.personaContextVars(),
       current_sentiment: this.config.getUserContext().currentSentiment || 'negative',
       sentiment_score: (sentimentHistory?.trends[sentimentHistory.trends.length - 1]?.score || -0.5).toString(),
       consecutive_frustration: (sentimentHistory?.consecutiveFrustration || 1).toString(),
@@ -742,6 +838,21 @@ export class MetapromptExecutor {
 
     const response = await this.executeMetapromptWithVariables(metaPrompt, variables, run);
     await this.applyMetapromptUpdates(response, metaPrompt.id, run);
+  }
+
+  /**
+   * Builds persona role and hard-limit variables so reflective metaprompts never
+   * recommend generic helpdesk concessions that violate persona boundaries.
+   */
+  private personaContextVars(): { persona_role: string; hard_limits: string } {
+    const persona = this.config.getPersona();
+    return {
+      persona_role: persona.description || persona.name || 'assistant',
+      hard_limits:
+        Array.isArray(persona.hardLimits) && persona.hardLimits.length > 0
+          ? persona.hardLimits.join('; ')
+          : 'none',
+    };
   }
 
   /**
@@ -760,6 +871,7 @@ export class MetapromptExecutor {
       .find((e) => e.eventType === GMIEventType.USER_CONFUSED);
 
     const variables = {
+      ...this.personaContextVars(),
       current_sentiment: this.config.getUserContext().currentSentiment || 'neutral',
       consecutive_confusion: (sentimentHistory?.consecutiveConfusion || 1).toString(),
       recent_conversation: JSON.stringify(this.config.getConversationHistory().slice(-5)),
@@ -786,6 +898,7 @@ export class MetapromptExecutor {
     );
 
     const variables = {
+      ...this.personaContextVars(),
       current_sentiment: this.config.getUserContext().currentSentiment || 'positive',
       sentiment_score: (sentimentHistory?.trends[sentimentHistory.trends.length - 1]?.score || 0.5).toString(),
       consecutive_satisfaction: (sentimentHistory?.consecutiveSatisfaction || 1).toString(),
@@ -810,6 +923,7 @@ export class MetapromptExecutor {
       .filter((e) => e.type === ('ERROR' as ReasoningEntryType));
 
     const variables = {
+      ...this.personaContextVars(),
       recent_errors: JSON.stringify(recentErrors.map((e) => ({ message: e.message, details: e.details }))),
       recent_conversation: JSON.stringify(this.config.getConversationHistory().slice(-5)),
       current_mood: this.config.getMood(),
@@ -832,6 +946,7 @@ export class MetapromptExecutor {
     );
 
     const variables = {
+      ...this.personaContextVars(),
       consecutive_neutral: (sentimentHistory?.consecutiveConfusion || 4).toString(),
       recent_conversation: JSON.stringify(this.config.getConversationHistory().slice(-5)),
       current_mood: this.config.getMood(),
@@ -852,6 +967,7 @@ export class MetapromptExecutor {
    */
   public async handleGenericMetaprompt(metaPrompt: MetaPromptDefinition, run?: MetapromptRun): Promise<void> {
     const variables = {
+      ...this.personaContextVars(),
       recent_conversation: JSON.stringify(this.config.getConversationHistory().slice(-5)),
       recent_reasoning: JSON.stringify(this.config.getReasoningTraceEntries().slice(-10)),
       current_mood: this.config.getMood(),
@@ -995,29 +1111,33 @@ export class MetapromptExecutor {
     let stateChanged = false;
 
     // Mood update — GMIMood enum values are lowercase (e.g., 'focused'),
-    // but LLM responses may return either case. Normalize to lowercase for comparison.
+    // but LLM responses may return either case or close synonyms. Normalize before comparison.
     if (updates.updatedGmiMood) {
       const validMoods = Object.values(GMIMood) as string[];
-      const normalizedMood = String(updates.updatedGmiMood).toLowerCase();
-      if (validMoods.includes(normalizedMood) && this.config.getMood() !== normalizedMood) {
-        this.config.onMoodUpdate(normalizedMood as GMIMood);
+      const rawMood = String(updates.updatedGmiMood).toLowerCase().trim();
+      let resolvedMood: string = MOOD_SYNONYMS[rawMood] ?? rawMood;
+      if (metapromptId === 'gmi_frustration_recovery' && resolvedMood === GMIMood.FRUSTRATED) {
+        resolvedMood = GMIMood.PATIENT;
+      }
+      if (validMoods.includes(resolvedMood) && this.config.getMood() !== resolvedMood) {
+        this.config.onMoodUpdate(resolvedMood as GMIMood);
         stateChanged = true;
       }
     }
 
-    // User skill level update
+    // User skill level update (strictly allow-listed against enumerated levels)
     const userCtx = this.config.getUserContext();
-    if (updates.updatedUserSkillLevel &&
-        userCtx.skillLevel !== updates.updatedUserSkillLevel) {
-      this.config.onUserContextUpdate({ skillLevel: updates.updatedUserSkillLevel });
+    const safeSkillLevel = normalizeAllowedSkillLevel(updates.updatedUserSkillLevel);
+    if (safeSkillLevel && userCtx.skillLevel !== safeSkillLevel) {
+      this.config.onUserContextUpdate({ skillLevel: safeSkillLevel });
       stateChanged = true;
     }
 
-    // Task complexity update
+    // Task complexity update (strictly allow-listed against enumerated complexity tiers)
     const taskCtx = this.config.getTaskContext();
-    if (updates.updatedTaskComplexity &&
-        taskCtx.complexity !== updates.updatedTaskComplexity) {
-      this.config.onTaskContextUpdate({ complexity: updates.updatedTaskComplexity });
+    const safeComplexity = normalizeAllowedTaskComplexity(updates.updatedTaskComplexity);
+    if (safeComplexity && taskCtx.complexity !== safeComplexity) {
+      this.config.onTaskContextUpdate({ complexity: safeComplexity });
       stateChanged = true;
     }
 
@@ -1050,6 +1170,64 @@ export class MetapromptExecutor {
           if (run?.writeMemoryImprint && !run.isStale()) {
             const content = imprintText(imprint);
             if (content) await run.writeMemoryImprint(content, ['assistant', 'metaprompt']);
+          }
+        }
+      }
+    }
+
+    // Bounded turn-posture adaptation: user satisfaction clears active friction/confusion
+    // recovery without injecting complexity-escalation prompts, while recovery/clarification/mitigation
+    // strategies persist for up to 2 calm turns inside the volatile turn envelope.
+    // Routed through `writeInOrder` so `forgetImprints()` / `drain()` await any in-flight store write.
+    if (!run?.isStale() && !run?.isDiscarded?.() && this.config.onAdaptationUpdate) {
+      if (metapromptId === 'gmi_satisfaction_reinforcement') {
+        await this.writeInOrder(run, 'currentMetapromptAdaptation', async () => {
+          if (!run?.isDiscarded?.()) {
+            await this.config.onAdaptationUpdate?.(null, run?.adaptationGeneration);
+          }
+        });
+      } else {
+        const rawStrategy =
+          updates.recoveryStrategy ??
+          updates.clarificationStrategy ??
+          updates.mitigationStrategy ??
+          (metapromptId !== 'gmi_engagement_boost' ? updates.directive : undefined);
+        const sanitizedStrategy = sanitizeAdvisoryStrategyText(rawStrategy);
+        if (sanitizedStrategy) {
+          const rationale = sanitizeAdvisoryStrategyText(updates.adjustmentRationale, 240);
+          const lastUserMessage = [...this.config.getConversationHistory()]
+            .reverse()
+            .find((msg) => msg.role === 'user');
+          let anchorKey = '';
+          if (lastUserMessage !== undefined) {
+            if (typeof lastUserMessage.content === 'string') {
+              anchorKey = lastUserMessage.content;
+            } else {
+              try {
+                anchorKey = JSON.stringify(lastUserMessage.content) ?? '';
+              } catch {
+                anchorKey = '';
+              }
+            }
+          }
+          const adaptation: ActiveMetapromptAdaptation = {
+            sourceMetapromptId: metapromptId,
+            kind: adaptationKindForMetaprompt(metapromptId),
+            strategy: sanitizedStrategy,
+            ...(rationale ? { rationale } : {}),
+            mood: this.config.getMood(),
+            userSkillLevel: normalizeAllowedSkillLevel(this.config.getUserContext().skillLevel),
+            taskComplexity: normalizeAllowedTaskComplexity(this.config.getTaskContext().complexity),
+            ...(anchorKey ? { anchorUserMessageKey: anchorKey } : {}),
+            remainingTurns: 2,
+          };
+          const wrote = await this.writeInOrder(run, 'currentMetapromptAdaptation', async () => {
+            if (!run?.isDiscarded?.()) {
+              await this.config.onAdaptationUpdate?.(adaptation, run?.adaptationGeneration);
+            }
+          });
+          if (wrote && !run?.isDiscarded?.()) {
+            stateChanged = true;
           }
         }
       }

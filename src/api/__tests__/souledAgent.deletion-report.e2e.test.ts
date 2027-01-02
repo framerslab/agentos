@@ -702,6 +702,38 @@ describe("a deletion and the open sessions, on runtime 'gmi' with sentiment on a
     expect(JSON.stringify([held, gmi.getReasoningTrace()])).not.toMatch(/LARK-7|attic/);
   });
 
+  it('erases active metaprompt turn-posture adaptations quoting the person on forgetUser', async () => {
+    const gmis = builtGmis();
+    const adaptationReply = reply.text(
+      JSON.stringify({
+        updatedGmiMood: 'patient',
+        adjustmentRationale: 'Clarify LARK-7 care steps.',
+        clarificationStrategy: 'Give 3 plain steps for LARK-7 without jargon.',
+        newMemoryImprints: [],
+      }),
+    );
+    const a = await openGmi({}, [reply.text('Noted first.'), adaptationReply, ...spare()]);
+    const session = a.session('s1', { userId: 'alice' });
+    await session.send('My canary is LARK-7??');
+    const gmi = gmis[0];
+    await vi.waitFor(
+      async () =>
+        expect(await gmi.getWorkingMemorySnapshot()).toHaveProperty(
+          'currentMetapromptAdaptation.strategy',
+          'Give 3 plain steps for LARK-7 without jargon.',
+        ),
+      { timeout: 4_000 },
+    );
+
+    const report = await a.forgetUser!('alice');
+
+    expect(report.parts[3]).toEqual({ part: 'sessions', reached: true, deleted: 1 });
+    expect(report.complete).toBe(true);
+    const held = await gmi.getWorkingMemorySnapshot();
+    expect(held).not.toHaveProperty('currentMetapromptAdaptation');
+    expect(JSON.stringify([held, gmi.getReasoningTrace()])).not.toContain('LARK-7');
+  });
+
   it('keeps nothing of a metaprompt that fails once the person is forgotten', async () => {
     const gmis = builtGmis();
     let release!: () => void;
