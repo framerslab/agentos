@@ -41,6 +41,7 @@ type SentimentSnapshot = {
   config: IPersonaDefinition['sentimentTracking'];
   trace: readonly ReasoningTraceEntry[];
   history: readonly ChatMessage[];
+  hasPriorAssistantTurn?: boolean;
 };
 
 /**
@@ -55,20 +56,24 @@ type StandingHistory = { history: SentimentHistoryState | undefined; writer?: ob
  */
 const DROPPED_TURNS_KEPT = 64;
 
-/** Maximum slice length inspected by pragmatic friction / confusion detectors to guarantee O(1) bounded matching. */
+/** Maximum window length per chunk and total scan cap inspected by pragmatic friction / confusion detectors. */
 const MAX_PRAGMATIC_PROBE_CHARS = 1000;
+const MAX_PRAGMATIC_TOTAL_SCAN_CHARS = 32_768;
+const PRAGMATIC_CHUNK_STEP = 940;
 
 /**
  * Domain-agnostic conversational friction and format-repair patterns that lexical
  * AFINN/VADER normalization either scores below intensity 0.6 (single -2 terms)
  * or masks when polite tokens ("please", "clear", "help") appear in the same message.
+ * Anchored to assistant-directed phrasing so routine technical questions
+ * ("how do I make this stop throwing on null?", "I just asked my team lead") do not match.
  */
 const PRAGMATIC_FRUSTRATION_PATTERNS: readonly RegExp[] = [
   /\b(?:frustrat(?:ed|ing)|exasperat(?:ed|ing)|infuriat(?:ed|ing)|fed up|sick of|waste of time|completely useless|totally unhelpful)\b/i,
-  /\bstop (?:giving|dumping|repeating|overcomplicating|lecturing|rambling|ignoring|throwing|writing)\b/i,
+  /\b(?:please |just |can you |could you )?stop (?:giving(?:\s+me)?|dumping|repeating(?:\s+yourself)?|overcomplicating|lecturing|rambling|ignoring (?:me|my|what i))\b/i,
   /\b(?:you're|you are|this is) (?:still )?(?:overcomplicating|ignoring|missing the point|not answering|not listening|making (?:this|it) (?:way )?too (?:hard|complicated))\b/i,
   /\b(?:wall of text|walls of text|cut the (?:jargon|fluff|filler|lecture)|skip the (?:jargon|fluff|filler|lecture)|too (?:much jargon|wordy|verbose|convoluted))\b/i,
-  /\bi (?:already|just) (?:told|asked|said)(?: you)?\b/i,
+  /\bi (?:already|just) (?:told|asked|said to) you\b|\bas i (?:already )?(?:told you|said earlier)\b/i,
   /\bstill (?:doesn't make sense|doesnt make sense|not working|doesn't work|doesnt work|unhelpful|wrong)\b/i,
 ];
 
@@ -104,19 +109,33 @@ const CONTEXTUAL_INQUIRY_KEYWORDS: readonly string[] = [
   'walk me through',
 ];
 
-function normalizePragmaticProbe(userInput: string): string {
-  const sliced =
-    userInput.length > MAX_PRAGMATIC_PROBE_CHARS
-      ? userInput.slice(0, MAX_PRAGMATIC_PROBE_CHARS)
+function collectPragmaticProbeChunks(userInput: string): string[] {
+  if (!userInput) return [];
+  const bounded =
+    userInput.length > MAX_PRAGMATIC_TOTAL_SCAN_CHARS
+      ? userInput.slice(0, MAX_PRAGMATIC_TOTAL_SCAN_CHARS)
       : userInput;
-  return sliced.replace(/\s+/g, ' ').trim();
+  if (bounded.length <= MAX_PRAGMATIC_PROBE_CHARS) {
+    const single = bounded.replace(/\s+/g, ' ').trim();
+    return single ? [single] : [];
+  }
+  const chunks: string[] = [];
+  for (let offset = 0; offset < bounded.length; offset += PRAGMATIC_CHUNK_STEP) {
+    const slice = bounded
+      .slice(offset, offset + MAX_PRAGMATIC_PROBE_CHARS)
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (slice) chunks.push(slice);
+  }
+  return chunks;
 }
 
 function hasPragmaticFrustrationCue(userInput: string): boolean {
-  if (!userInput) return false;
-  const probe = normalizePragmaticProbe(userInput);
-  if (!probe) return false;
-  return PRAGMATIC_FRUSTRATION_PATTERNS.some((pattern) => pattern.test(probe));
+  const chunks = collectPragmaticProbeChunks(userInput);
+  if (chunks.length === 0) return false;
+  return chunks.some((chunk) =>
+    PRAGMATIC_FRUSTRATION_PATTERNS.some((pattern) => pattern.test(chunk)),
+  );
 }
 
 /**
@@ -326,13 +345,15 @@ export class SentimentTracker {
     const stConfig = persona.sentimentTracking ? { ...persona.sentimentTracking } : undefined;
     // The user's language, else the persona's; with neither, the utility class scores in its own default.
     const language = (this.getUserContext().language as string) || persona.defaultLanguage || undefined;
+    const fullHistory = this.getConversationHistory();
     const snapshot: SentimentSnapshot = {
       config: stConfig,
       trace: this.getReasoningTraceEntries().slice(-10).map((entry) => ({ ...entry })),
-      history: this.getConversationHistory().slice(-5).map((message) => ({
+      history: fullHistory.slice(-5).map((message) => ({
         ...message,
         content: Array.isArray(message.content) ? message.content.map((part) => ({ ...part })) : message.content,
       })),
+      hasPriorAssistantTurn: fullHistory.some((message) => message.role === 'assistant'),
     };
     // Set while the scrub runs again after a forget: a failure there is logged even once the turn is forgotten.
     let scrubbingAgain = false;
@@ -662,25 +683,28 @@ export class SentimentTracker {
       );
     }
 
-    // Confusion detection (unambiguous keywords on any turn; contextual inquiry verbs only after >= 1 assistant turn)
-    const lowerProbe = normalizePragmaticProbe(userInput).toLowerCase();
+    // Confusion detection across bounded overlapping windows covering the full message
+    const lowerChunks = collectPragmaticProbeChunks(userInput).map((chunk) => chunk.toLowerCase());
     const unambiguousMatches = UNAMBIGUOUS_CONFUSION_KEYWORDS.filter((keyword) =>
-      lowerProbe.includes(keyword),
+      lowerChunks.some((chunk) => chunk.includes(keyword)),
     );
     if (
-      lowerProbe.includes('huh') &&
-      !/\buh-huh\b/.test(lowerProbe) &&
-      /\bhuh\b/.test(lowerProbe)
+      lowerChunks.some(
+        (chunk) => chunk.includes('huh') && !/\buh-huh\b/.test(chunk) && /\bhuh\b/.test(chunk),
+      )
     ) {
       unambiguousMatches.push('huh');
     }
-    const priorHistory = snapshot?.history ?? this.getConversationHistory();
-    const hasPriorAssistantTurn = priorHistory.some((msg) => msg.role === 'assistant');
+    const hasPriorAssistantTurn =
+      snapshot?.hasPriorAssistantTurn ??
+      this.getConversationHistory().some((msg) => msg.role === 'assistant');
     const hasNegativeTokens =
       Array.isArray(sentimentResult.negativeTokens) && sentimentResult.negativeTokens.length > 0;
     const contextualMatches =
       hasPriorAssistantTurn || unambiguousMatches.length > 0 || hasNegativeTokens
-        ? CONTEXTUAL_INQUIRY_KEYWORDS.filter((keyword) => lowerProbe.includes(keyword))
+        ? CONTEXTUAL_INQUIRY_KEYWORDS.filter((keyword) =>
+            lowerChunks.some((chunk) => chunk.includes(keyword)),
+          )
         : [];
     const triggerKeywords = [...unambiguousMatches, ...contextualMatches];
     const hasConfusionKeyword = triggerKeywords.length > 0;

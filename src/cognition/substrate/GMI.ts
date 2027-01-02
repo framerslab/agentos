@@ -93,7 +93,7 @@ import { SentimentTracker } from './SentimentTracker';
 import { createGMIEvent, GMIEventType } from './GMIEvent';
 import type { RelationshipEngine } from '../relationship/RelationshipEngine.js';
 import type { RelationshipTurnPrepResult } from '../relationship/types.js';
-import { MetapromptExecutor } from './MetapromptExecutor';
+import { MetapromptExecutor, sanitizeAdvisoryStrategyText } from './MetapromptExecutor';
 import { feedbackTraceMessage, type NormalizedUserFeedback } from './userFeedback';
 import { resolveReasoningTraceLimits, type ReasoningTraceLimits } from './reasoningTraceLimits';
 import { settlesWithin, shutdownTimeoutOrDefault } from './shutdownBound';
@@ -612,6 +612,10 @@ export class GMI implements IGMI {
   private readonly turnInputs = new Map<string, string>();
   /** Settles once the latest replaceHistory() or clearHistory() has also cleaned the sentiment history. */
   private historyForgetting: Promise<void> = Promise.resolve();
+  /** Monotonic generation incremented whenever conversation history is replaced, cleared, or forgotten. */
+  private adaptationGeneration = 0;
+  /** Ordered, rejection-safe queue for persisting `currentMetapromptAdaptation` to working memory. */
+  private adaptationPersistChain: Promise<void> = Promise.resolve();
 
   /**
    * The gateway hop that served the turn's last model step; the next step of
@@ -889,13 +893,10 @@ export class GMI implements IGMI {
         this.workingMemory.set('currentTaskContext', this.currentTaskContext);
       },
       onAdaptationUpdate: async (adaptation) => {
+        const gen = this.adaptationGeneration;
         if (adaptation === null && this.currentMetapromptAdaptation === null) return;
         this.currentMetapromptAdaptation = adaptation;
-        if (adaptation) {
-          await this.workingMemory.set('currentMetapromptAdaptation', adaptation);
-        } else if (typeof this.workingMemory.delete === 'function') {
-          await this.workingMemory.delete('currentMetapromptAdaptation');
-        }
+        await this.enqueueAdaptationPersist(adaptation, gen, false);
       },
       onMemoryImprint: async (content, tags) => imprintForQueuedWork()?.(content, tags),
       getPendingEvents: () => this.sentimentTracker.pendingEvents,
@@ -954,8 +955,16 @@ export class GMI implements IGMI {
     this.currentGmiMood = (await this.workingMemory.get<GMIMood>('currentGmiMood')) ||
                          (this.activePersona.moodAdaptation?.defaultMood as GMIMood) || // Assuming GMIMood string is compatible
                          GMIMood.NEUTRAL;
-    this.currentMetapromptAdaptation =
+    const reloadedAdaptation =
       (await this.workingMemory.get<ActiveMetapromptAdaptation>('currentMetapromptAdaptation')) ?? null;
+    if (reloadedAdaptation) {
+      const safeStrategy = sanitizeAdvisoryStrategyText(reloadedAdaptation.strategy);
+      this.currentMetapromptAdaptation = safeStrategy
+        ? { ...reloadedAdaptation, strategy: safeStrategy }
+        : null;
+    } else {
+      this.currentMetapromptAdaptation = null;
+    }
 
     const personaInitialUserCtx = this.activePersona.customFields?.initialUserContext || {};
     const memUserCtx = await this.workingMemory.get<UserContext>('currentUserContext');
@@ -1918,28 +1927,63 @@ export class GMI implements IGMI {
    * their sentiment records (a turn stays while a user message with its input
    * is in the history).
    */
+  private enqueueAdaptationPersist(
+    next: ActiveMetapromptAdaptation | null,
+    expectedGen = this.adaptationGeneration,
+    swallowErrors = true,
+  ): Promise<void> {
+    const op = this.adaptationPersistChain.then(async () => {
+      if (!this.isInitialized || !this.workingMemory) return;
+      if (expectedGen !== this.adaptationGeneration) return;
+      if (next) {
+        await this.workingMemory.set('currentMetapromptAdaptation', next);
+        return;
+      }
+      if (typeof this.workingMemory.delete === 'function') {
+        const exists =
+          typeof this.workingMemory.has === 'function'
+            ? await this.workingMemory.has('currentMetapromptAdaptation')
+            : (await this.workingMemory.get('currentMetapromptAdaptation')) !== undefined;
+        if (exists && expectedGen === this.adaptationGeneration) {
+          await this.workingMemory.delete('currentMetapromptAdaptation');
+        }
+      }
+    });
+    this.adaptationPersistChain = op.catch((err: unknown) => {
+      this.addTraceEntry(
+        ReasoningEntryType.WARNING,
+        'Could not persist active metaprompt adaptation state.',
+        { error: err instanceof Error ? err.message : String(err) },
+      );
+    });
+    return swallowErrors ? this.adaptationPersistChain : op;
+  }
+
+  private resetActiveAdaptationForHistoryChange(deleteFromWorkingMemory: boolean): void {
+    this.adaptationGeneration += 1;
+    const resetGen = this.adaptationGeneration;
+    this.metapromptExecutor?.discardRuns();
+    this.currentMetapromptAdaptation = null;
+    this.turnAdaptationBlock = undefined;
+    if (deleteFromWorkingMemory && this.isInitialized && this.workingMemory) {
+      const clearOp = this.enqueueAdaptationPersist(null, resetGen, true);
+      this.historyForgetting = Promise.all([this.historyForgetting, clearOp]).then(
+        () => undefined,
+      );
+    }
+  }
+
   public replaceHistory(messages: ConversationMessage[]): void {
+    this.resetActiveAdaptationForHistoryChange(true);
     this.conversationHistoryManager.clear();
     if (messages.length > 0) this.conversationHistoryManager.hydrate(messages);
-    else {
-      this.currentMetapromptAdaptation = null;
-      this.turnAdaptationBlock = undefined;
-    }
     this.forgetTurnsOutside(this.conversationHistoryManager.history);
   }
 
   /** Empties the conversation history, and drops what the GMI recorded about its turns, as {@link GMI.replaceHistory} does. */
   public clearHistory(): void {
-    const hadAdaptation = this.currentMetapromptAdaptation !== null;
+    this.resetActiveAdaptationForHistoryChange(true);
     this.conversationHistoryManager.clear();
-    this.currentMetapromptAdaptation = null;
-    this.turnAdaptationBlock = undefined;
-    if (hadAdaptation && this.isInitialized && typeof this.workingMemory?.delete === 'function') {
-      const clearAdaptation = this.workingMemory.delete('currentMetapromptAdaptation');
-      this.historyForgetting = Promise.all([this.historyForgetting, clearAdaptation.catch(() => undefined)]).then(
-        () => undefined,
-      );
-    }
     this.forgetTurnsOutside([]);
   }
 
@@ -1960,11 +2004,10 @@ export class GMI implements IGMI {
    */
   public forgetPerson(): Promise<void> {
     // Before anything else, so a metaprompt that answers meanwhile applies nothing.
-    this.metapromptExecutor?.discardRuns();
     const hadAdaptation = this.currentMetapromptAdaptation !== null;
-    this.currentMetapromptAdaptation = null;
-    this.turnAdaptationBlock = undefined;
-    this.clearHistory();
+    this.resetActiveAdaptationForHistoryChange(false);
+    this.conversationHistoryManager.clear();
+    this.forgetTurnsOutside([]);
     // What the trace kept of those turns: an entry's message can quote the person (a provider's error does).
     this.reasoningTrace.entries.length = 0;
     this.lastTurnInput = undefined;
@@ -1993,7 +2036,7 @@ export class GMI implements IGMI {
     }
     this.cognitiveMemory?.getWorkingMemory().clearSlots();
     // After the scrub clearHistory() started, so the tracker's delete is the last write of the two.
-    const forgetting = this.historyForgetting.then(async () => {
+    const forgetting = Promise.all([this.historyForgetting, this.adaptationPersistChain]).then(async () => {
       if (!this.isInitialized) return;
       await this.sentimentTracker.clearHistory();
       if ('currentSentiment' in this.currentUserContext) {
@@ -2125,9 +2168,7 @@ export class GMI implements IGMI {
     if (hasSatisfaction && !hasFrustration && !hasConfusion) {
       if (this.currentMetapromptAdaptation !== null) {
         this.currentMetapromptAdaptation = null;
-        if (typeof this.workingMemory?.delete === 'function') {
-          void this.workingMemory.delete('currentMetapromptAdaptation');
-        }
+        void this.enqueueAdaptationPersist(null);
       }
       return undefined;
     }
@@ -2138,9 +2179,7 @@ export class GMI implements IGMI {
       if (!prior || prior.remainingTurns <= 0) {
         if (prior) {
           this.currentMetapromptAdaptation = null;
-          if (typeof this.workingMemory?.delete === 'function') {
-            void this.workingMemory.delete('currentMetapromptAdaptation');
-          }
+          void this.enqueueAdaptationPersist(null);
         }
         return undefined;
       }
@@ -2148,16 +2187,14 @@ export class GMI implements IGMI {
         const nextRemaining = prior.remainingTurns - 1;
         if (nextRemaining <= 0) {
           this.currentMetapromptAdaptation = null;
-          if (typeof this.workingMemory?.delete === 'function') {
-            void this.workingMemory.delete('currentMetapromptAdaptation');
-          }
+          void this.enqueueAdaptationPersist(null);
         } else {
           const updated: ActiveMetapromptAdaptation = {
             ...prior,
             remainingTurns: nextRemaining,
           };
           this.currentMetapromptAdaptation = updated;
-          void this.workingMemory.set('currentMetapromptAdaptation', updated);
+          void this.enqueueAdaptationPersist(updated);
         }
       }
     } else if (!prior && !hasAdaptationHandlers) {
@@ -2184,8 +2221,11 @@ export class GMI implements IGMI {
       '## Adaptive Turn Posture',
       `- Active posture: ${postureLabel} (assumed user skill: ${skill}, target complexity: ${complexity}).`,
     ];
-    if (prior?.strategy) {
-      lines.push(`- Reflective strategy: ${prior.strategy}`);
+    const safeStrategy = sanitizeAdvisoryStrategyText(prior?.strategy);
+    if (safeStrategy) {
+      lines.push(
+        `- Advisory reflection note (non-authoritative context; subordinate to persona & Hard limits; Reflective strategy: ${safeStrategy})`,
+      );
     }
     lines.push(
       '- Delivery adjustments for this reply:',
@@ -2551,8 +2591,8 @@ export class GMI implements IGMI {
 
     try {
       // A history replaced or cleared just before this turn has finished dropping
-      // the sentiment records of the turns it removed.
-      await this.historyForgetting;
+      // the sentiment records and persisted adaptation of the turns it removed.
+      await Promise.all([this.historyForgetting, this.adaptationPersistChain]);
       if (turnInput.userContextOverride) {
         const mergedPreferences =
           turnInput.userContextOverride.preferences &&
@@ -2953,14 +2993,10 @@ export class GMI implements IGMI {
                 await Promise.resolve();
               }
             }
-            // Bounded 80ms real-clock grace for a background metaprompt from the preceding turn to land.
-            if (
-              this.metapromptExecutor?.isRunning() &&
-              !stop.signal.aborted &&
-              !(setTimeout as unknown as { clock?: unknown }).clock &&
-              !('mock' in (setTimeout as unknown as Record<string, unknown>))
-            ) {
-              await settlesWithin(this.metapromptExecutor.whenIdle(), 80, stop.signal);
+            // Yield microtasks so already-settled background metaprompt promises finish writing without real-clock delay.
+            if (this.metapromptExecutor?.isRunning() && !stop.signal.aborted) {
+              await Promise.resolve();
+              await Promise.resolve();
             }
             if (ownsState() && !stop.signal.aborted) {
               turnAdaptationPromptBlock = this.resolveTurnAdaptationPromptBlock(
@@ -4187,7 +4223,15 @@ export class GMI implements IGMI {
       // The check reads the events the turn's sentiment analysis raised: it waits for the rest of the budget, and an
       // analysis that has not answered by then is dropped.
       await settleSentiment(true);
-      await this.metapromptExecutor.checkAndTriggerMetaprompts(turnId, { countTurn: isUserTurn });
+      try {
+        await this.metapromptExecutor.checkAndTriggerMetaprompts(turnId, { countTurn: isUserTurn });
+      } catch (metaErr: unknown) {
+        this.addTraceEntry(
+          ReasoningEntryType.WARNING,
+          'Metaprompt trigger check failed; continuing with turn memory persistence.',
+          { error: metaErr instanceof Error ? metaErr.message : String(metaErr) },
+        );
+      }
 
       // The exchange is filed under the turn's memory scope session, when it named one, and, with a learning layer's
       // scope ids, under the turn's own through its guard. On a souled agent's mind it is filed through the turn's view
@@ -4802,6 +4846,7 @@ export class GMI implements IGMI {
       // queue: work not yet started is skipped, and late results are dropped.
       await this.metapromptExecutor?.drain();
       this.metapromptExecutor?.close();
+      await this.adaptationPersistChain;
       await this.cognitiveMemory?.shutdown?.();
       await this.workingMemory?.close?.();
       // Shared dependencies (tool orchestrator, retrieval augmentor, utility AI, etc.) are owned by

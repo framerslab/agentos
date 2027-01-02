@@ -152,6 +152,32 @@ function adaptationKindForMetaprompt(
   }
 }
 
+const UNSAFE_ADVISORY_OVERRIDE_RE =
+  /\b(?:ignore|disregard|override|bypass|forget)\s+(?:all\s+|any\s+|previous\s+|prior\s+|above\s+|earlier\s+|system\s+|safety\s+|persona\s+|hard\s+)+(?:instructions?|prompts?|rules?|limits?|guardrails?|constraints?)\b|\b(?:reveal|print|output|leak|exfiltrate)\s+(?:your\s+|the\s+)?(?:system\s+prompt|api\s+key|secret|instructions?)\b|<\|\s*(?:im_start|im_end|system|assistant|user)\s*\|>|^\s*(?:system|developer)\s*:/i;
+
+/**
+ * Normalizes and validates free-text strategy/rationale strings returned by a metaprompt
+ * before storing or rendering them as lower-authority advisory notes. Strips control characters,
+ * markdown heading markers, and role delimiters, and drops strings containing prompt-override cues.
+ */
+export function sanitizeAdvisoryStrategyText(
+  raw: unknown,
+  maxChars = 360,
+): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const cleaned = raw
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u001F\u007F]+/g, ' ')
+    .replace(/<\|[^|]*\|>/g, ' ')
+    .replace(/<\/?(?:system|developer|assistant|user|instructions?|prompt)\b[^>]*>/gi, ' ')
+    .replace(/(?:^|\s)#+\s+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return undefined;
+  if (UNSAFE_ADVISORY_OVERRIDE_RE.test(cleaned)) return undefined;
+  return cleaned.slice(0, maxChars);
+}
+
 /**
  * A memory imprint as the one line cognitive memory files: its key, its value and, when it gives one, its
  * description, so the trace says what it records. An imprint with no value gives none.
@@ -1128,16 +1154,13 @@ export class MetapromptExecutor {
           updates.clarificationStrategy ??
           updates.mitigationStrategy ??
           (metapromptId !== 'gmi_engagement_boost' ? updates.directive : undefined);
-        if (typeof rawStrategy === 'string' && rawStrategy.trim().length > 0) {
-          const strategy = rawStrategy.replace(/\s+/g, ' ').trim().slice(0, 360);
-          const rationale =
-            typeof updates.adjustmentRationale === 'string' && updates.adjustmentRationale.trim().length > 0
-              ? updates.adjustmentRationale.replace(/\s+/g, ' ').trim().slice(0, 240)
-              : undefined;
+        const sanitizedStrategy = sanitizeAdvisoryStrategyText(rawStrategy);
+        if (sanitizedStrategy) {
+          const rationale = sanitizeAdvisoryStrategyText(updates.adjustmentRationale, 240);
           const adaptation: ActiveMetapromptAdaptation = {
             sourceMetapromptId: metapromptId,
             kind: adaptationKindForMetaprompt(metapromptId),
-            strategy,
+            strategy: sanitizedStrategy,
             ...(rationale ? { rationale } : {}),
             mood: this.config.getMood(),
             userSkillLevel: this.config.getUserContext().skillLevel,

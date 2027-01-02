@@ -59,11 +59,14 @@ await copilot.close();
 
 #### What is Hybrid Recall? (Architecture, Defaults & Configuration)
 
-Pure vector search (`retrieval: 'dense'`) matches paraphrased meaning (`30–31 / 32` on our zero-overlap paraphrase suite) but can blur exact IDs, SKUs, dates, and error codes; pure keyword search (`FTS5` / `BM25`) catches exact strings (`14 / 32` on paraphrases). **Hybrid Recall** (`memory.recall.retrieval: 'hybrid'`) runs **three parallel local retrieval legs** over the same SQLite, PostgreSQL, or in-memory store using **one** query embedding and zero external search or rerank vendor calls after embedding:
+Pure vector search (`retrieval: 'dense'`) matches paraphrased meaning (`30–31 / 32` on our zero-overlap paraphrase suite) but can blur exact IDs, SKUs, dates, and error codes; pure keyword search catches exact strings (`14 / 32` on paraphrases). **Hybrid Recall** (`memory.recall.retrieval: 'hybrid'`) runs **parallel local retrieval legs** over the same SQLite, PostgreSQL, or custom store using **one** query embedding and zero external search or rerank vendor calls after embedding:
 
 1. **Dense semantic leg** — cosine vector search scored with six cognitive signals (`similarity`, Ebbinghaus `strength`, `recency`, 3-axis affect `emotionalCongruence`, `graphActivation`, and `importance`, or pure cosine under `order: 'relevance'`).
-2. **Lexical exact-words leg** — full-text `BM25` (`FTS5` on SQLite, `tsvector` on PostgreSQL, or an in-process lexical index when in-memory) plus an exact-words reserve slot for identifier and code queries.
-3. **Recency leg** *(+ optional Layer-2 [`graphRag: true`](./docs/memory/STACKED_GRAPHRAG.md) entity/relationship expansion)* — fused and deduplicated via **Reciprocal Rank Fusion (`RRF`)**, optionally re-ordered in-process by the **`$0` local ONNX cross-encoder worker pool** (`0.7 × normalized fused + 0.3 × cross-encoder`; see [`examples/rerank-local-cross-encoder.mjs`](https://github.com/framerslab/agentos/blob/master/examples/rerank-local-cross-encoder.mjs)), and expanded with **`±1` adjacent conversational turns** (`neighborExpansion: {}`) inside a `6,400`-token (`≤ 20%` model context) memory budget.
+2. **Lexical exact-words leg** — full-text lexical search (`FTS5` or `FTS4` on SQLite by adapter, `tsvector` on PostgreSQL, or an in-process lexical fallback when no SQL `Brain` store is attached) plus an exact-words reserve slot on memory questions.
+3. **Recency leg** — recent episodic and semantic traces so newly established context stays represented.
+4. **Optional Layer-2 GraphRAG leg (`graphRag: true`)** — per-scope entity and relationship expansion ([`STACKED_GRAPHRAG.md`](./docs/memory/STACKED_GRAPHRAG.md)), appended as a separate RRF list when enabled.
+
+After the active legs return, the recall pipeline fuses and deduplicates candidates via **Reciprocal Rank Fusion (`RRF`)**, optionally re-orders the fused pool in-process with the **`$0` local ONNX cross-encoder worker pool** (`0.7 × normalized fused + 0.3 × cross-encoder`; see [`examples/rerank-local-cross-encoder.mjs`](https://github.com/framerslab/agentos/blob/master/examples/rerank-local-cross-encoder.mjs)), and finally expands top conversational hits with **`±1` adjacent turns** (`neighborExpansion: {}`) inside a `6,400`-token (`≤ 20%` model context) memory budget.
 
 | `memory.recall` / `memory` Option | Built-In Default (`gmi({ memory: true })`) | Benchmark Hybrid Stack (`AgentOS Hybrid`) |
 | --- | --- | --- |
