@@ -1862,10 +1862,15 @@ describe('Metaprompts v2 — Adaptive Turn Posture & Pragmatic Friction', () => 
     const metapromptGate = new Promise<void>((resolve) => {
       releaseMetaprompt = resolve;
     });
+    let markMetapromptEntered!: () => void;
+    const metapromptEntered = new Promise<void>((resolve) => {
+      markMetapromptEntered = resolve;
+    });
 
     const delayedProvider: IProvider = {
       ...mockProvider,
       generateCompletion: vi.fn().mockImplementation(async () => {
+        markMetapromptEntered();
         await metapromptGate;
         const body = {
           updatedGmiMood: 'patient',
@@ -1941,7 +1946,8 @@ describe('Metaprompts v2 — Adaptive Turn Posture & Pragmatic Friction', () => 
       }>;
       expect(longEvents.map((e) => e.eventType)).toContain(GMIEventType.USER_CONFUSED);
 
-      // 3. In-flight metaprompt started before clearHistory() cannot restore adaptation after resolving
+      // 3. In-flight metaprompt guaranteed to have entered generateCompletion before clearHistory() cannot restore adaptation
+      await metapromptEntered;
       gmi.clearHistory();
       releaseMetaprompt();
       await (gmi as any).metapromptExecutor.whenIdle();
@@ -2009,6 +2015,69 @@ describe('Metaprompts v2 — Adaptive Turn Posture & Pragmatic Friction', () => 
       await (gmi as any).historyForgetting;
       expect((gmi as any).currentMetapromptAdaptation).toBeNull();
       expect(wm._store.get('currentMetapromptAdaptation')).toBeUndefined();
+
+      // 6. Freshly rebuilt GMI reloading adaptation from working memory preserves it when replaceHistory replays the anchored session
+      for await (const _chunk of gmi.processTurnStream({
+        interactionId: 'rebuild-anchor-1',
+        userId: 'user-1',
+        type: GMIInteractionType.TEXT,
+        content: 'Anchor turn persisted across GMI rebuild.',
+      })) {
+        /* consume */
+      }
+      await (gmi as any).metapromptExecutor.applyMetapromptUpdates(
+        { recoveryStrategy: 'Survive GMI rebuild hydration.' },
+        'gmi_frustration_recovery',
+      );
+      expect(wm._store.get('currentMetapromptAdaptation')?.anchorUserMessageKey).toBe(
+        'Anchor turn persisted across GMI rebuild.',
+      );
+
+      const rebuiltGmi = new GMI('test-metaprompt-rebuilt');
+      await rebuiltGmi.initialize(persona, {
+        workingMemory: wm as any,
+        promptEngine: mockPromptEngine,
+        llmProviderManager: delayedManager,
+        utilityAI,
+        toolOrchestrator: mockToolOrchestrator,
+        retrievalAugmentor: mockRetrievalAugmentor,
+        defaultLlmModelId: 'mock-model',
+        defaultLlmProviderId: 'mock-llm-provider',
+      });
+      try {
+        rebuiltGmi.replaceHistory([
+          createConversationMessage(MessageRole.USER, 'Anchor turn persisted across GMI rebuild.'),
+          createConversationMessage(MessageRole.ASSISTANT, 'Mock response.'),
+        ]);
+        await (rebuiltGmi as any).historyForgetting;
+        expect((rebuiltGmi as any).currentMetapromptAdaptation?.strategy).toBe(
+          'Survive GMI rebuild hydration.',
+        );
+
+        // 7. A stale pre-satisfaction metaprompt run finishing after USER_SATISFIED cannot overwrite cleared recovery
+        const staleGen = (rebuiltGmi as any).adaptationGeneration as number;
+        for await (const _chunk of rebuiltGmi.processTurnStream({
+          interactionId: 'satisfied-bump',
+          userId: 'user-1',
+          type: GMIInteractionType.TEXT,
+          content: 'Awesome, thank you so much! That worked great and is super helpful!',
+        })) {
+          /* consume */
+        }
+        expect((rebuiltGmi as any).currentMetapromptAdaptation).toBeNull();
+        await (rebuiltGmi as any).metapromptExecutor.config.onAdaptationUpdate(
+          {
+            sourceMetapromptId: 'gmi_frustration_recovery',
+            kind: 'frustration_recovery',
+            strategy: 'Stale late recovery from before satisfaction.',
+            remainingTurns: 2,
+          },
+          staleGen,
+        );
+        expect((rebuiltGmi as any).currentMetapromptAdaptation).toBeNull();
+      } finally {
+        await rebuiltGmi.shutdown();
+      }
     } finally {
       await gmi.shutdown();
     }

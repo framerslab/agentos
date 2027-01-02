@@ -64,7 +64,12 @@ export interface MetapromptExecutorConfig {
   /** Callback invoked when a metaprompt updates the task context. */
   onTaskContextUpdate: (updates: Partial<TaskContext>) => void;
   /** Callback invoked when a metaprompt sets or clears a bounded turn-posture adaptation. */
-  onAdaptationUpdate?: (adaptation: ActiveMetapromptAdaptation | null) => Promise<void> | void;
+  onAdaptationUpdate?: (
+    adaptation: ActiveMetapromptAdaptation | null,
+    expectedGeneration?: number,
+  ) => Promise<void> | void;
+  /** Optional accessor returning the current monotonic adaptation generation when work is queued. */
+  getAdaptationGeneration?: () => number;
   /** Callback to encode a memory imprint via the cognitive memory bridge. */
   onMemoryImprint: (content: string, tags: string[]) => Promise<void>;
   /** Callback returning the set of pending GMI event types. */
@@ -233,6 +238,8 @@ export interface MetapromptRun {
    * then keeps nothing of its failure either, whose error can quote the conversation it was sent.
    */
   isDiscarded?(): boolean;
+  /** Adaptation generation observed when this unit was queued. */
+  adaptationGeneration?: number;
   /**
    * The provider manager the unit's model calls go through, chosen when the unit was queued: the view the executor's
    * manager makes for queued work when it makes one (a gmi() agent's binds the spend budget of the turn that queued
@@ -521,9 +528,11 @@ export class MetapromptExecutor {
     let overdue = false;
     // The provider manager is chosen now, while the turn that queues the unit is in progress, not when the unit runs.
     const discardsAtQueue = this.discards;
+    const adaptationGenAtQueue = this.config.getAdaptationGeneration?.();
     const run: MetapromptRun = {
       isStale: () => overdue || this.closed || this.discards !== discardsAtQueue,
       isDiscarded: () => this.discards !== discardsAtQueue,
+      adaptationGeneration: adaptationGenAtQueue,
       llmProviderManager: this.providersForQueuedWork(),
       writeMemoryImprint: this.imprintForQueuedWork?.(),
     };
@@ -1174,7 +1183,7 @@ export class MetapromptExecutor {
       if (metapromptId === 'gmi_satisfaction_reinforcement') {
         await this.writeInOrder(run, 'currentMetapromptAdaptation', async () => {
           if (!run?.isDiscarded?.()) {
-            await this.config.onAdaptationUpdate?.(null);
+            await this.config.onAdaptationUpdate?.(null, run?.adaptationGeneration);
           }
         });
       } else {
@@ -1186,6 +1195,21 @@ export class MetapromptExecutor {
         const sanitizedStrategy = sanitizeAdvisoryStrategyText(rawStrategy);
         if (sanitizedStrategy) {
           const rationale = sanitizeAdvisoryStrategyText(updates.adjustmentRationale, 240);
+          const lastUserMessage = [...this.config.getConversationHistory()]
+            .reverse()
+            .find((msg) => msg.role === 'user');
+          let anchorKey = '';
+          if (lastUserMessage !== undefined) {
+            if (typeof lastUserMessage.content === 'string') {
+              anchorKey = lastUserMessage.content;
+            } else {
+              try {
+                anchorKey = JSON.stringify(lastUserMessage.content) ?? '';
+              } catch {
+                anchorKey = '';
+              }
+            }
+          }
           const adaptation: ActiveMetapromptAdaptation = {
             sourceMetapromptId: metapromptId,
             kind: adaptationKindForMetaprompt(metapromptId),
@@ -1194,11 +1218,12 @@ export class MetapromptExecutor {
             mood: this.config.getMood(),
             userSkillLevel: normalizeAllowedSkillLevel(this.config.getUserContext().skillLevel),
             taskComplexity: normalizeAllowedTaskComplexity(this.config.getTaskContext().complexity),
+            ...(anchorKey ? { anchorUserMessageKey: anchorKey } : {}),
             remainingTurns: 2,
           };
           const wrote = await this.writeInOrder(run, 'currentMetapromptAdaptation', async () => {
             if (!run?.isDiscarded?.()) {
-              await this.config.onAdaptationUpdate?.(adaptation);
+              await this.config.onAdaptationUpdate?.(adaptation, run?.adaptationGeneration);
             }
           });
           if (wrote && !run?.isDiscarded?.()) {

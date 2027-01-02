@@ -109,6 +109,8 @@ export interface ActiveMetapromptAdaptation {
   mood?: GMIMood;
   userSkillLevel?: string;
   taskComplexity?: string;
+  /** Content key of the latest user turn when the adaptation was recorded, used to preserve state across rebuilt GMI session hydration. */
+  anchorUserMessageKey?: string;
   /** Remaining calm user turns before automatic decay to baseline. */
   remainingTurns: number;
 }

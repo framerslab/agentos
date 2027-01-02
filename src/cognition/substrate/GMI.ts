@@ -902,8 +902,10 @@ export class GMI implements IGMI {
         Object.assign(this.currentTaskContext, updates);
         this.workingMemory.set('currentTaskContext', this.currentTaskContext);
       },
-      onAdaptationUpdate: async (adaptation) => {
-        const gen = this.adaptationGeneration;
+      getAdaptationGeneration: () => this.adaptationGeneration,
+      onAdaptationUpdate: async (adaptation, expectedGeneration) => {
+        const gen = expectedGeneration ?? this.adaptationGeneration;
+        if (gen !== this.adaptationGeneration) return;
         if (adaptation === null && this.currentMetapromptAdaptation === null) return;
         this.currentMetapromptAdaptation = adaptation;
         await this.enqueueAdaptationPersist(adaptation, gen, false);
@@ -1991,14 +1993,25 @@ export class GMI implements IGMI {
   public replaceHistory(messages: ConversationMessage[]): void {
     const latestRecordedTurnId =
       this.turnInputs.size > 0 ? Array.from(this.turnInputs.keys()).pop() : undefined;
+    const anchorKey = this.currentMetapromptAdaptation?.anchorUserMessageKey;
     this.conversationHistoryManager.clear();
     this.pendingHostTurn = undefined;
     if (messages.length > 0) this.conversationHistoryManager.hydrate(messages);
     const kept = this.forgetTurnsOutside(this.conversationHistoryManager.history);
+    const restoredConversationMatchesAnchor =
+      !latestRecordedTurnId &&
+      Boolean(anchorKey) &&
+      this.conversationHistoryManager.history.some(
+        (msg) => msg.role === 'user' && contentKey(msg.content) === anchorKey,
+      );
     // Routine session hydration (`gmiSession.ts`) replays the active conversation including its
-    // latest recorded turn; preserve in-flight metaprompts and active adaptations in that case,
-    // and purge them only when history is emptied or replaced with a conversation missing that turn.
-    if (messages.length === 0 || !latestRecordedTurnId || !kept.has(latestRecordedTurnId)) {
+    // latest recorded turn (or, on a freshly rebuilt GMI, the persisted adaptation's anchor turn);
+    // preserve in-flight metaprompts and active adaptations in that case, and purge them only when
+    // history is emptied or replaced with a conversation missing that turn.
+    if (
+      messages.length === 0 ||
+      (latestRecordedTurnId ? !kept.has(latestRecordedTurnId) : !restoredConversationMatchesAnchor)
+    ) {
       this.resetActiveAdaptationForHistoryChange(true);
     }
   }
@@ -2173,6 +2186,7 @@ export class GMI implements IGMI {
     turnId: string,
     consumeRemaining: boolean,
     fallbackProbeInput?: { text: string | null; hasPriorAssistantTurn: boolean },
+    priorOverride?: ActiveMetapromptAdaptation | null,
   ): string | undefined {
     const sentimentEnabled = Boolean(this.activePersona?.sentimentTracking?.enabled);
     const hasAdaptationHandlers = Boolean(
@@ -2196,16 +2210,19 @@ export class GMI implements IGMI {
       turnEvents.some((event) => event.eventType === GMIEventType.USER_SATISFIED) ||
       Boolean(fallbackCues?.hasSatisfaction);
 
-    // User satisfaction clears prior friction/confusion recovery immediately and emits 0 bytes.
+    // User satisfaction clears prior friction/confusion recovery immediately, invalidates older
+    // in-flight recovery runs via adaptationGeneration, and emits 0 bytes.
     if (hasSatisfaction && !hasFrustration && !hasConfusion) {
+      this.adaptationGeneration += 1;
+      const clearGen = this.adaptationGeneration;
       if (this.currentMetapromptAdaptation !== null) {
         this.currentMetapromptAdaptation = null;
-        void this.enqueueAdaptationPersist(null);
+        void this.enqueueAdaptationPersist(null, clearGen);
       }
       return undefined;
     }
 
-    const prior = this.currentMetapromptAdaptation;
+    const prior = priorOverride !== undefined ? priorOverride : this.currentMetapromptAdaptation;
 
     if (!hasFrustration && !hasConfusion) {
       if (!prior || prior.remainingTurns <= 0) {
@@ -2929,6 +2946,7 @@ export class GMI implements IGMI {
       let turnRetrievedContext = continuedTurnContext ?? "";
       let turnAdaptationPromptBlock: string | undefined =
         continuesTurn || paused ? this.turnAdaptationBlock : undefined;
+      let turnPriorAdaptationSnapshot: ActiveMetapromptAdaptation | null | undefined = undefined;
       main_processing_loop: while (safetyBreak < maxToolLoopIterations || schemaRepairPrompt !== undefined) {
         if (stop.signal.aborted) break;
         safetyBreak++;
@@ -3068,6 +3086,7 @@ export class GMI implements IGMI {
               await Promise.resolve();
             }
             if (ownsState() && !stop.signal.aborted) {
+              turnPriorAdaptationSnapshot = this.currentMetapromptAdaptation;
               const fallbackProbe =
                 sentimentWork && !sentimentDone()
                   ? {
@@ -3089,6 +3108,9 @@ export class GMI implements IGMI {
                 Boolean(isUserInitiatedTurn),
                 fallbackProbe,
               );
+              if (turnAdaptationPromptBlock === undefined && this.currentMetapromptAdaptation === null) {
+                turnPriorAdaptationSnapshot = null;
+              }
               this.turnAdaptationBlock = turnAdaptationPromptBlock;
             }
           }
@@ -3101,8 +3123,16 @@ export class GMI implements IGMI {
           ownsState() &&
           !stop.signal.aborted
         ) {
-          // Refresh posture on post-tool steps without consuming another TTL turn once async sentiment settles.
-          turnAdaptationPromptBlock = this.resolveTurnAdaptationPromptBlock(turnId, false);
+          // Refresh posture on post-tool steps without consuming another TTL turn or dropping a final-turn snapshot.
+          turnAdaptationPromptBlock = this.resolveTurnAdaptationPromptBlock(
+            turnId,
+            false,
+            undefined,
+            turnPriorAdaptationSnapshot,
+          );
+          if (turnAdaptationPromptBlock === undefined && this.currentMetapromptAdaptation === null) {
+            turnPriorAdaptationSnapshot = null;
+          }
           this.turnAdaptationBlock = turnAdaptationPromptBlock;
         }
 
