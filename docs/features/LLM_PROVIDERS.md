@@ -1,6 +1,6 @@
 # LLM Providers — multi-provider configuration & routing
 
-AgentOS abstracts every LLM behind a single [`IProvider`](https://github.com/framerslab/agentos/blob/master/src/core/llm/providers/IProvider.ts) interface. Seventeen providers are wired in directly: fifteen reached with an API key or a base URL, and two local CLI bridges: Claude Code in bare mode, which authenticates with `ANTHROPIC_API_KEY`, an `apiKeyHelper` or cloud provider credentials, and the Gemini CLI on a Google account login. Four of the seventeen are gateways: OpenRouter, Requesty and Opper route to models from many vendors, and LiteLLM is a proxy you host. Every provider speaks the same streaming protocol, supports the same tool-call shape (with the documented exceptions below), and reports each call's token usage in the same shape; [Prices and Cost Reporting](#prices-and-cost-reporting) says which providers also report the call's cost. The fallback chain is auto-built from whichever keys are set in the environment and is overridable per agent.
+AgentOS abstracts every LLM behind a single [`IProvider`](https://github.com/framerslab/agentos/blob/master/src/core/llm/providers/IProvider.ts) interface. Eighteen providers are wired in directly: sixteen reached with an API key or a base URL, and two local CLI bridges: Claude Code in bare mode, which authenticates with `ANTHROPIC_API_KEY`, an `apiKeyHelper` or cloud provider credentials, and the Gemini CLI on a Google account login. Five of the eighteen are gateways: OpenRouter, Requesty, Opper and Voight route to models from many vendors, and LiteLLM is a proxy you host. Every provider speaks the same streaming protocol, supports the same tool-call shape (with the documented exceptions below), and reports each call's token usage in the same shape; [Prices and Cost Reporting](#prices-and-cost-reporting) says which providers also report the call's cost. The fallback chain is auto-built from whichever keys are set in the environment and is overridable per agent.
 
 ---
 
@@ -26,6 +26,7 @@ AgentOS abstracts every LLM behind a single [`IProvider`](https://github.com/fra
    - [OpenRouter](#openrouter)
    - [Requesty](#requesty)
    - [Opper](#opper)
+   - [Voight](#voight)
    - [LiteLLM](#litellm)
    - [Ollama](#ollama)
 9. [Programmatic Configuration](#programmatic-configuration)
@@ -41,7 +42,7 @@ AgentOS abstracts LLM access behind a unified [`IProvider`](https://github.com/f
 
 **Key features:**
 
-- **17 providers** supported out of the box (15 by API key or base URL, 2 CLI-based)
+- **18 providers** supported out of the box (16 by API key or base URL, 2 CLI-based)
 - **CLI providers**: Run a local CLI. Claude Code runs in bare mode and needs `ANTHROPIC_API_KEY`, an `apiKeyHelper` or cloud provider credentials, not the subscription login; the Gemini CLI uses your Google account login
 - **Auto-detection**: Set an API key or install a CLI and the provider is available
 - **Fallback**: Automatic retry with alternate providers on failure (`fallbackProviders`)
@@ -68,6 +69,7 @@ AgentOS abstracts LLM access behind a unified [`IProvider`](https://github.com/f
 | **OpenRouter** | `OPENROUTER_API_KEY` | `openai/gpt-6-luna` | Yes | Yes | Yes* | Yes* | $0.10 / $0.50 |
 | **Requesty** | `REQUESTY_API_KEY` | `openai/gpt-6.2-sol` | Yes | Yes | Yes* | Yes* | $2.00 / $10.00 |
 | **Opper** | `OPPER_API_KEY` | `gpt-6.2-sol` | Yes | Yes | Yes* | Yes* | $2.00 / $10.00 |
+| **Voight** | `VOIGHT_API_KEY` | `z-ai/glm-5.4` | Yes | Yes | Yes* | No | See [Voight models](https://voight.xyz/models) |
 | **LiteLLM** | _(none read; pass `apiKey`)_ | _(none; pass `model`)_ | Yes | Yes* | Yes* | Yes* | Your proxy's upstream prices |
 | **Ollama** | `OLLAMA_BASE_URL` | `llama3.2` | Yes | Partial | Model-dep. | Yes | Free |
 | **Claude Code CLI** | _(PATH detection)_ | `claude-sonnet-5-5` | Yes | Yes | Yes | No | Billed to the key bare mode uses* |
@@ -80,7 +82,7 @@ Prices are the vendors' list prices, read on 2026-10-12 (OpenRouter's, Requesty'
 
 > **Gemini CLI ToS Warning**: Google's Gemini CLI ToS may prohibit third-party subprocess invocation with OAuth auth. Use `gemini` with API key for production. See [CLI Providers](../getting-started/CLI_PROVIDERS.md) for details.
 
-*OpenRouter, Requesty, Opper and LiteLLM capabilities depend on the underlying model selected.
+*OpenRouter, Requesty, Opper, Voight and LiteLLM capabilities depend on the underlying model selected.
 
 ---
 
@@ -138,6 +140,7 @@ order and uses the first one found:
 14. `which claude` → Claude Code CLI (PATH detection — bare mode: `ANTHROPIC_API_KEY`, an `apiKeyHelper` or cloud provider credentials, not the subscription login)
 15. `which gemini` → Gemini CLI (PATH detection — no API key, uses Google account)
 16. `OLLAMA_BASE_URL` → Ollama
+17. `VOIGHT_API_KEY` → Voight
 
 An `OLLAMA_BASE_URL` that is empty or whitespace alone is unset, as the call reads it, so detection passes over Ollama.
 
@@ -315,6 +318,8 @@ MiniMax MiniMax-M3.1-Flash                        (if MINIMAX_API_KEY is set)
   ↓ fails
 Opper gpt-6.2-sol                                 (if OPPER_API_KEY is set)
   ↓ fails
+Voight z-ai/glm-5.4                               (if VOIGHT_API_KEY is set)
+  ↓ fails
 Error returned to caller
 ```
 
@@ -324,7 +329,7 @@ leaves out the primary's own provider: OpenAI `gpt-6.3-astra`, Anthropic
 `claude-sonnet-5-5` (effort `low`, 1024 tokens of output headroom), OpenRouter
 `openai/gpt-6.3-astra` (effort `low`), Gemini `gemini-3.1-pro-preview` (effort
 `low`, 1024 tokens of output headroom), then Groq, Together, Mistral, xAI,
-Venice, bf16.ai, Requesty, MiniMax and Opper (Requesty and Opper at effort
+Venice, bf16.ai, Requesty, MiniMax, Opper and Voight (Requesty and Opper at effort
 `low`, with 1024 tokens of output headroom), each on its provider's default text
 model
 ([`PROVIDER_DEFAULTS`](https://github.com/framerslab/agentos/blob/master/src/api/runtime/provider-defaults.ts)),
@@ -332,7 +337,7 @@ the order auto-detection reads their keys in. The walk passes over a leg that
 cannot serve the call, with an `llm.fallback_skipped` line: one naming a model
 the call excludes, or one without a capability the call requires
 (`routerParams.requiredCapabilities` or the host policy's; passing `tools` alone
-does not add `function_calling` to this filter). Those nine legs are checked
+does not add `function_calling` to this filter). Those ten legs are checked
 against the capabilities their provider publishes for the model, so a call that
 explicitly requires `vision_input` skips Groq's `llama-3.3-70b-versatile` and
 Venice's default `z-ai-glm-5-3-flash` (which lists `chat`, `tool_use`, and
@@ -398,6 +403,7 @@ Every provider reports each call's token usage. Whether the result also carries 
 | OpenAI, Anthropic, Gemini | Priced from the provider's own table of the vendor's list prices ([`openaiPricing.ts`](https://github.com/framerslab/agentos/blob/master/src/core/llm/providers/implementations/openaiPricing.ts), [`anthropicCatalog.ts`](https://github.com/framerslab/agentos/blob/master/src/core/llm/providers/implementations/anthropicCatalog.ts), [`geminiCatalog.ts`](https://github.com/framerslab/agentos/blob/master/src/core/llm/providers/implementations/geminiCatalog.ts)). A model the table has no row for reports no cost. |
 | OpenRouter, Requesty | The cost the gateway returns with the response |
 | Opper | The cost Opper reports with the response (the `X-Opper-Cost` header, or `cost` on a streamed answer's usage chunk); none when the response reports none. A spend budget prices a call with no reported cost at the row a host registered for `opper` with `registerModelPricing()`, where it registered one |
+| Voight | The cost Voight reports in the answer's `usage.cost`, on a streamed answer in its last chunk; none when the answer reports none |
 | bf16.ai | The cost bf16.ai reports: on a whole answer the `X-BF16-Cost-USD` header, else the body's `cost` or `usage.cost`; on a streamed one the figure a chunk carries, else the header. None when the response reports none |
 | Ollama, Claude Code CLI, Gemini CLI | `0` |
 | Groq, Together, Mistral, xAI, Venice, LiteLLM, MiniMax | These providers send their calls through the OpenAI provider (MiniMax extends it), which prices a call from OpenAI's table ([`openaiPricing.ts`](https://github.com/framerslab/agentos/blob/master/src/core/llm/providers/implementations/openaiPricing.ts)) by the model id the response names, exact or with a trailing `-YYYY-MM-DD` removed; an id the table has no row for reports no cost. The table lists only OpenAI's models, so a call to the default model of Groq, Together, Mistral, xAI, Venice or MiniMax reports no cost, and a LiteLLM call whose response names an OpenAI model, such as `gpt-6-luna`, is priced at OpenAI's list price. A spend budget charges such a call at the row a host registered for the provider with `registerModelPricing()`, where it registered one, instead of the cost reported. |
@@ -419,6 +425,7 @@ These rates are in USD per million tokens. GPT-6.3 Astra comes from OpenAI's mod
 | OpenAI | `gpt-6.3-astra` | $8.00 | $40.00 | [OpenAI: GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra) |
 | Requesty | `openai/gpt-6.2-sol` | $2.00 | $10.00 | [Requesty model list](https://router.requesty.ai/v1/models) |
 | Opper | `gpt-6.2-sol` | $2.00 | $10.00 | [Opper model list](https://api.opper.ai/v3/models?search=gpt-6.2-sol) |
+| Voight | `z-ai/glm-5.4` | See source | See source | [Voight models](https://voight.xyz/models) ([Voight](#voight)) |
 | Groq | `llama-3.3-70b-versatile` | On request | On request | [Groq models](https://console.groq.com/docs/models): enterprise contracts only ([Groq](#groq)) |
 | xAI | `grok-4.20-0309-non-reasoning` | See source | See source | [xAI models](https://docs.x.ai/developers/models) ([xAI](#xai-grok)) |
 | Venice AI | `z-ai-glm-5-3-flash` | See source | See source | [Venice models](https://docs.venice.ai/overview/models) ([Venice AI](#venice-ai)) |
@@ -842,6 +849,50 @@ the call, which OpenAI's price table does not hold. Retries, malformed
 streams and the other transport events are logged under the provider
 `opper`.
 
+### Voight
+
+```bash
+export VOIGHT_API_KEY=vk_...
+```
+
+Voight is a gateway with an OpenAI-compatible API at
+`https://gateway.voight.xyz/v1` ([Voight's quickstart](https://docs.voight.xyz/gateway/quickstart)).
+It names models `maker/model`:
+
+```typescript
+import { generateText } from '@framers/agentos';
+
+const { text } = await generateText({
+  provider: 'voight',
+  model: 'qwen/qwen4-35b-a3b',
+  prompt: 'Summarize this changelog in three lines.',
+});
+```
+
+`provider: 'voight'` without a model uses `z-ai/glm-5.4` (cheap tier:
+`qwen/qwen4-35b-a3b`). The provider lists a few models with their
+capabilities; any other id at [voight.xyz/models](https://voight.xyz/models)
+can be passed as `model`. Keys are created at
+[dashboard.voight.xyz/keys](https://dashboard.voight.xyz/keys).
+
+A `maker/model` id goes to Voight when the call names Voight, with
+`provider: 'voight'` or as `voight:qwen/qwen4-35b-a3b`. An `effort` is not
+translated for Voight, since its models take different levels: pass the
+model's own field in `customModelParams`, such as
+`{ reasoning_effort: 'low' }`. Reasoning tokens count toward `maxTokens`.
+
+Voight's model list is public and answers any key, so `initialize()`,
+`checkHealth()` and the key pool's recheck of a refused key ask `GET /key`,
+which answers 401 to a key Voight does not accept. `VOIGHT_API_KEY` can hold
+several keys separated by commas, ordered by
+`AGENTOS_KEY_POOL_STRATEGY_VOIGHT`.
+
+A call's `usage.costUSD` is the cost Voight reported for it in `usage.cost`,
+which a streamed answer carries in its last chunk. An answer that reports none
+has no cost. A Gemini model's thought signature on a tool call is kept and
+sent back on the next turn, as it is for [Opper](#opper). Voight publishes no
+embeddings endpoint.
+
 ### LiteLLM
 
 [LiteLLM](https://docs.litellm.ai/) is a proxy you host; it exposes the models
@@ -994,7 +1045,7 @@ does not cover:
    For streaming, end each event with a blank line and flush it right away so callers see each piece as it arrives (LF, CRLF and CR all work, with or without a space after `data:`).
 
 2. **A gateway.** [OpenRouter](#openrouter), [Requesty](#requesty),
-   [Opper](#opper) and a self-hosted [LiteLLM](#litellm) proxy each put many
+   [Opper](#opper), [Voight](#voight) and a self-hosted [LiteLLM](#litellm) proxy each put many
    vendors behind one provider id.
 
 3. **A new provider in AgentOS.** Implement `IProvider` (`providerId`,
@@ -1059,7 +1110,7 @@ excluded model (`routerParams.excludedModelIds`: a bare id, a
 agentos knows, read as that provider's model) skips every entry that names it
 as written, as the model resolves (the provider's default for an entry with no
 model, the id after a `provider:` or `provider/` prefix) or as it is sent; on
-a gateway that names models `vendor/model` (OpenRouter, Requesty, bf16) the sent id
+a gateway that names models `vendor/model` (OpenRouter, Requesty, bf16, Voight) the sent id
 is also read after the vendor, and every id also without a `-YYYYMMDD` release
 date and with a Claude version written in dashes, so an exclusion names a model
 by either spelling: `claude-sonnet-5.5` (OpenRouter's) skips
@@ -1189,7 +1240,7 @@ whose tools the model router took off.
 
 The Structured Output column is about a Zod schema. A stored JSON Schema is never sent as a strict format or a forced
 tool: `generateObject()` and `streamObject()` write it into the prompt, with JSON-object mode on OpenAI, OpenRouter,
-Opper, bf16.ai, Gemini, Mistral, xAI, Venice and Ollama.
+Opper, Voight, bf16.ai, Gemini, Mistral, xAI, Venice and Ollama.
 
 | Provider | Structured Output | Tool Choice |
 |----------|-------------------|-------------|
@@ -1199,6 +1250,7 @@ Opper, bf16.ai, Gemini, Mistral, xAI, Venice and Ollama.
 | OpenRouter | Strict `json_schema` when the schema fits, otherwise JSON-object mode. On a Claude model (`anthropic/...`), whose strict schema OpenRouter sends on to Anthropic's JSON output format, a strict schema over Anthropic's limits (16 union-typed parameters, each nullable property among them, and 24 optional ones) is sent in JSON-object mode, since Anthropic refuses it with an HTTP 400. When OpenRouter finds no endpoint that serves the strict schema (HTTP 404, "No endpoints found"), the request is sent once more in JSON-object mode with the schema written into its system prompt, unless the system prompt states a schema already. The same holds when a Claude model's endpoint refuses the strict schema as too large for Anthropic's grammar (HTTP 400, streamed or not, "Provider returned error" with Anthropic's "The compiled grammar is too large" in `metadata.raw`); that refusal is remembered for the process by model and schema, so later requests go in JSON-object mode at once, and it writes one `llm.schema_format_refused` line | Sent as `tool_choice`; the routed model decides |
 | Requesty | None | Sent as `tool_choice`; the routed model decides |
 | Opper | JSON-object mode | Sent as `tool_choice`; the routed model decides |
+| Voight | Strict `json_schema` when the schema fits OpenAI's strict rules, otherwise JSON-object mode; the routed model decides how closely it is held to it | Sent as `tool_choice` |
 | bf16.ai | Strict `json_schema` when the schema fits OpenAI's strict rules, otherwise JSON-object mode | Sent as `tool_choice` |
 | Groq, Together, Mistral, xAI, Venice, LiteLLM | None | Sent as `tool_choice`; the vendor decides which values it accepts |
 | Ollama | None | Not sent |
@@ -1213,7 +1265,7 @@ Opper, bf16.ai, Gemini, Mistral, xAI, Venice and Ollama.
 | Mistral | `mistral-embed` | 1024 | 512 |
 | Ollama | `nomic-embed-text`, `mxbai-embed-large` | 768–1024 | 512 |
 
-`embedText()` posts an OpenAI, OpenRouter, Mistral, Requesty or Opper call to that provider's own `/embeddings` endpoint, or to the base URL the caller set, so a key never goes to another provider's host. It refuses Anthropic, Groq, Together, xAI, Venice, bf16, MiniMax, the image providers and the CLIs before their key is read, and a provider id agentos does not know needs `baseUrl`. [embedText()](../orchestration/STRUCTURED_OUTPUT_API.md#embedtext) lists each provider's endpoint and the documentation it comes from.
+`embedText()` posts an OpenAI, OpenRouter, Mistral, Requesty or Opper call to that provider's own `/embeddings` endpoint, or to the base URL the caller set, so a key never goes to another provider's host. It refuses Anthropic, Groq, Together, xAI, Venice, bf16, Voight, MiniMax, the image providers and the CLIs before their key is read, and a provider id agentos does not know needs `baseUrl`. [embedText()](../orchestration/STRUCTURED_OUTPUT_API.md#embedtext) lists each provider's endpoint and the documentation it comes from.
 
 ---
 

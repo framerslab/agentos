@@ -170,6 +170,7 @@ describe('ProviderAssignmentEngine', () => {
       ['opper', 'gpt-6.2-sol', 'gpt-6-luna'],
       ['claude-code-cli', 'claude-sonnet-5-5', 'claude-haiku-5-5'],
       ['gemini-cli', 'gemini-3.5-flash', 'gemini-3.5-flash-lite'],
+      ['voight', 'z-ai/glm-5.4', 'qwen/qwen4-35b-a3b'],
     ])('%s runs on its own models, alone and beside another provider', (provider, strong, cheap) => {
       const nodes = [makeGmiNode('first', 0.5), makeGmiNode('second', 0.5)];
       for (const [strategy, model] of [['best', strong], ['cheapest', cheap]] as const) {
@@ -189,6 +190,7 @@ describe('ProviderAssignmentEngine', () => {
       ['opper', 'ollama'],
       ['claude-code-cli', 'ollama'],
       ['gemini-cli', 'minimax'],
+      ['voight', 'gemini-cli'],
     ])('is not moved by %s: a step beside %s stays there', (learned, before) => {
       for (const strategy of ['best', 'cheapest', 'balanced'] as const) {
         for (const complexity of [0.1, 0.5, 0.9]) {

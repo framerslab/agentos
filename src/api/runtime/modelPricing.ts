@@ -506,8 +506,8 @@ function tokenCount(value: unknown): number {
 /**
  * Providers built on the OpenAI provider (Groq, LiteLLM, Mistral, Together and xAI send through it, MiniMax
  * extends it), which reports OpenAI's list price for a model id OpenAI's table holds (`openaiPricing.ts`): a cost the client
- * computed, not one the gateway or the vendor billed. Opper sends through the OpenAI provider too and is not among
- * them: its calls carry the cost Opper's API reported, or none.
+ * computed, not one the gateway or the vendor billed. Opper and Voight send through the OpenAI provider too and are not
+ * among them: their calls carry the cost the gateway's API reported, or none.
  */
 const OPENAI_CLIENT_PRICED = new Set(['groq', 'litellm', 'mistral', 'together', 'xai', 'venice', 'minimax']);
 
@@ -517,8 +517,8 @@ const OPENAI_CLIENT_PRICED = new Set(['groq', 'litellm', 'mistral', 'together', 
  * known. A reported cost that is not a finite number, zero or more, is not used: a budget would record nothing for a
  * cost of NaN. For a provider built on the OpenAI provider (Groq, LiteLLM, Mistral, Together, xAI, MiniMax), a row
  * the host registered prices the call before the cost it reports, which is OpenAI's list price for the
- * model id: the call is charged at the rate it was estimated at. A bill the provider's API returned (OpenRouter's and
- * Requesty's `usage.cost`, Opper's `X-Opper-Cost` header and `cost`) stands; an Opper call whose answer reports no
+ * model id: the call is charged at the rate it was estimated at. A bill the provider's API returned (OpenRouter's,
+ * Requesty's and Voight's `usage.cost`, Opper's `X-Opper-Cost` header and `cost`) stands; an Opper call whose answer reports no
  * cost is priced at a row the host registered for `opper`, an estimate at the host's rate, and has no cost without
  * one, since Opper bills the rate of the route that served the call.
  *

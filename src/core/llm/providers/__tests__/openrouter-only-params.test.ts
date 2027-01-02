@@ -27,6 +27,7 @@ import { AnthropicProvider } from '../implementations/AnthropicProvider';
 import { GeminiProvider } from '../implementations/GeminiProvider';
 import { OpenAIProvider } from '../implementations/OpenAIProvider';
 import { OpperProvider } from '../implementations/OpperProvider';
+import { VoightProvider } from '../implementations/VoightProvider';
 import { VeniceProvider } from '../implementations/VeniceProvider';
 import { XAIProvider } from '../implementations/XAIProvider';
 import type { ChatMessage } from '../IProvider';
@@ -242,6 +243,21 @@ describe('Venice and xAI vendor-specific parameter stripping', () => {
     ) as Record<string, unknown>;
 
     const asSent = customModelParamsAsSent('opper', MIXED_PARAMS);
+    expect(asSent).toEqual({ params: { metadata: { user_id: 'u1' } }, atRoot: true });
+    for (const key of Object.keys(MIXED_PARAMS)) expect(key in payload, key).toBe(key in asSent.params!);
+  });
+
+  it('counts of a Voight request what VoightProvider writes into it', async () => {
+    const voight = new VoightProvider();
+    await voight.initialize({ apiKey: 'test-voight-key' });
+    const payload = (voight as any).delegate.buildChatCompletionPayload(
+      'z-ai/glm-5.4',
+      MESSAGES,
+      { customModelParams: { ...MIXED_PARAMS } },
+      false,
+    ) as Record<string, unknown>;
+
+    const asSent = customModelParamsAsSent('voight', MIXED_PARAMS);
     expect(asSent).toEqual({ params: { metadata: { user_id: 'u1' } }, atRoot: true });
     for (const key of Object.keys(MIXED_PARAMS)) expect(key in payload, key).toBe(key in asSent.params!);
   });

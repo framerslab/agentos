@@ -127,7 +127,7 @@ export interface CoordinatorRoute {
 
 /**
  * Where each of the runtime's providers sends its requests when its entry names no base URL, as the provider's own
- * initialize sets it (the OpenAI, OpenRouter, Requesty, Mistral and Opper providers export theirs, OPENAI_DEFAULT_BASE_URL and
+ * initialize sets it (the OpenAI, OpenRouter, Requesty, Mistral, Opper and Voight providers export theirs, OPENAI_DEFAULT_BASE_URL and
  * the like). Ollama has none: its provider does not start without a base URL. The two CLI providers send no key. A
  * provider missing here gives the coordinator its entry's key only beside the entry's own base URL.
  */
@@ -136,6 +136,7 @@ const OWN_ENDPOINTS: Readonly<Record<string, string>> = {
   openrouter: 'https://openrouter.ai/api/v1',
   requesty: 'https://router.requesty.ai/v1',
   opper: 'https://api.opper.ai/v3/compat',
+  voight: 'https://gateway.voight.xyz/v1',
   anthropic: 'https://api.anthropic.com',
   groq: 'https://api.groq.com/openai/v1',
   together: 'https://api.together.xyz/v1',

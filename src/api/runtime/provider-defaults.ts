@@ -103,6 +103,9 @@ const AUTO_DETECT_ORDER: AutoDetectProbe[] = [
   probeOf('claude-code-cli'),
   probeOf('gemini-cli'),
   probeOf('ollama'),
+  // Voight comes after every text runtime above, the CLIs and Ollama included,
+  // so a setup that detects one of them today keeps it.
+  probeOf('voight'),
   probeOf('stability'),
   probeOf('replicate'),
   probeOf('stable-diffusion-local'),
@@ -169,7 +172,7 @@ const PROBE_BY_PROVIDER: Record<string, AutoDetectProbe> = Object.fromEntries(
  * PATH, or `undefined` when no recognisable runtime is present.
  *
  * Default priority: openrouter → openai → anthropic → gemini → groq → together → mistral → xai → venice → bf16 → requesty →
- * minimax (text only) → opper → claude-code-cli → gemini-cli → ollama → the image providers, minimax last among them.
+ * minimax (text only) → opper → claude-code-cli → gemini-cli → ollama → voight → the image providers, minimax last among them.
  *
  * The order can be overridden process-wide via `setProviderPriority(['anthropic', 'openai', ...])`.
  * When a custom list is installed, only the providers in that list are

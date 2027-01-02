@@ -402,6 +402,11 @@ export interface OpenAITransportIdentity {
    */
   reportedCostHeader?: string;
   /**
+   * The provider's API reports a call's cost in the answer alone, with no header (Voight's `usage.cost`). When set, a
+   * call's `costUSD` is that figure, as with {@link reportedCostHeader}, and is absent when the answer reports none.
+   */
+  reportsCostInBody?: boolean;
+  /**
    * The provider's API takes a model id as `vendor/model`, a pin to one vendor's route (Opper's does). The transport's
    * model-family rules (the reasoning parameters, the output-token field, the Responses route, the output clamp) judge
    * the model name after the `vendor/` prefix, so `openai/gpt-5-mini` is sent as `gpt-5-mini` would be; the request
@@ -428,6 +433,12 @@ export interface OpenAITransportIdentity {
    * billing probes while still answering health checks on `/models`.
    */
   healthCheckListsModels?: boolean;
+  /**
+   * A path under the base URL that refuses a key the API does not accept, for a provider whose `GET /models` is public
+   * and answers 200 to any key (Voight's `/key`). When set, `initialize()`, `checkHealth()` and the pool's recheck of a
+   * refused key ask it where they would list the models.
+   */
+  keyCheckPath?: string;
 }
 
 /**
@@ -1251,8 +1262,13 @@ export class OpenAIProvider implements IProvider {
     }
 
     try {
-      // Attempt to list models to verify API key and connectivity.
-      await this.refreshAvailableModels();
+      // Attempt to list models to verify API key and connectivity, or ask the provider's own key route when its
+      // model list is public.
+      if (this.servedAs?.keyCheckPath) {
+        await this.makeApiRequest<unknown>(this.servedAs.keyCheckPath, 'GET', await this.getApiKey());
+      } else {
+        await this.refreshAvailableModels();
+      }
       this.isInitialized = true;
       // Failed keys are probed on the pool's own clock once the provider is up, so a provider the health
       // breaker holds still gets its keys back; the timer never keeps the process alive.
@@ -1479,7 +1495,13 @@ export class OpenAIProvider implements IProvider {
       // Each request of the probe is a call of its own, with its own operation id when the host names a header.
       const headers = (): Record<string, string> => ({ ...baseHeaders, ...operationIdHeaderNamed(operationHeader) });
       const listModels = () => fetch(`${baseURL}/models`, { method: 'GET', headers: headers(), signal: deadline.signal });
-      if (options.kind !== 'billing') return await readKeyProbeAnswer(await listModels(), { apiKey, signal: deadline.signal });
+      if (options.kind !== 'billing') {
+        const keyCheckPath = this.servedAs?.keyCheckPath;
+        const answer = keyCheckPath
+          ? await fetch(`${baseURL}${keyCheckPath}`, { method: 'GET', headers: headers(), signal: deadline.signal })
+          : await listModels();
+        return await readKeyProbeAnswer(answer, { apiKey, signal: deadline.signal });
+      }
       let model = options.model || this.defaultModelId;
       if (!model) {
         const listed = await listModels();
@@ -1527,7 +1549,7 @@ export class OpenAIProvider implements IProvider {
 
   /**
    * The cost the provider's API reported for `answer`, for a transport served as a provider that reports one
-   * in a response header or in `usage.cost`.
+   * in a response header or in the answer's body.
    *
    * @param answer A parsed response body, a stream chunk or a `/responses` result.
    * @returns The cost in USD; undefined for OpenAI's own transport and for an answer that reports none.
@@ -1538,7 +1560,12 @@ export class OpenAIProvider implements IProvider {
       const previous = answer && typeof answer === 'object' ? reportedCosts.get(answer) : undefined;
       return previous === undefined ? cost : previous + (cost ?? 0);
     }
-    return this.servedAs?.reportedCostHeader ? reportedCostOf(answer) : undefined;
+    return this.reportsOwnCost ? reportedCostOf(answer) : undefined;
+  }
+
+  /** Whether the provider behind this transport reports each call's cost, in a header or in the answer. */
+  private get reportsOwnCost(): boolean {
+    return Boolean(this.costInUsage || this.servedAs?.reportedCostHeader || this.servedAs?.reportsCostInBody);
   }
 
   /**
@@ -1898,7 +1925,7 @@ export class OpenAIProvider implements IProvider {
       // Pieces of a tool call are nothing a caller can use yet: a stream that fails after them alone still throws.
       if (mapped.responseTextDelta) textSent = true;
       if (mapped.responseTextDelta || mapped.refusalDelta) delivered = true;
-      if (streamReportedCost !== undefined && mapped.isFinal && !mapped.usage && mapped.choices[0]?.finishReason) {
+      if ((streamReportedCost !== undefined || this.servedAs?.reportsCostInBody) && mapped.isFinal && !mapped.usage && mapped.choices[0]?.finishReason) {
         if (pendingFinishChunk) {
           yield { ...pendingFinishChunk, isFinal: false };
         }
@@ -2459,9 +2486,10 @@ export class OpenAIProvider implements IProvider {
       // no default is set. No model id is assumed, since OpenAI retires them
       // (gpt-3.5-turbo on 2026-10-23).
       await this.makeApiRequest<unknown>(
-          this.defaultModelId && !this.servedAs?.healthCheckListsModels
-            ? `/models/${encodeURIComponent(this.defaultModelId)}`
-            : '/models',
+          this.servedAs?.keyCheckPath ??
+            (this.defaultModelId && !this.servedAs?.healthCheckListsModels
+              ? `/models/${encodeURIComponent(this.defaultModelId)}`
+              : '/models'),
           'GET',
           apiKey, undefined, false, undefined, deadline?.signal,
           deadline ? { max: 1 } : undefined,
@@ -3452,7 +3480,8 @@ export class OpenAIProvider implements IProvider {
    * @param cache The usage's cache counts: tokens read, written, and written
    *   for 12 hours.
    * @returns Cost in USD, or undefined when the model has no price row, and for a transport served as a provider
-   *   that reports its own cost ({@link OpenAITransportIdentity.reportedCostHeader}).
+   *   that reports its own cost ({@link OpenAITransportIdentity.reportedCostHeader},
+   *   {@link OpenAITransportIdentity.reportsCostInBody}).
    * @private
    */
   private calculateCost(
@@ -3464,7 +3493,7 @@ export class OpenAIProvider implements IProvider {
   ): number | undefined {
     // A provider that reports its own cost bills the rate of the route that served the call, which OpenAI's table
     // does not hold: its calls are costed from what it reports (reportedCostUSD), never estimated here.
-    if (this.costInUsage || this.servedAs?.reportedCostHeader) return undefined;
+    if (this.reportsOwnCost) return undefined;
     const pricing = this.resolvePricing(modelId);
     if (!pricing) return undefined; // Pricing info not available
 

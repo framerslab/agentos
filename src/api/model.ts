@@ -408,7 +408,7 @@ function openRouterAnthropicSlug(modelId: string): string {
  * base-URL variable. A call that gives its own `baseUrl` gives its own
  * `apiKey` with it.
  */
-const KEY_BOUND_TO_CONFIGURED_ENDPOINT: ReadonlySet<string> = new Set(['opper']);
+const KEY_BOUND_TO_CONFIGURED_ENDPOINT: ReadonlySet<string> = new Set(['opper', 'voight']);
 
 /**
  * Refuses a call that names an endpoint of its own and no key of its own, for

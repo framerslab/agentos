@@ -56,6 +56,14 @@ describe('buildResponseFormatForProvider', () => {
     ).toEqual({ type: 'json_object' });
   });
 
+  it('voight + plain schema -> strict json_schema; record -> json_object', () => {
+    expect(buildResponseFormatForProvider(inputs('voight', 'z-ai/glm-5.4', plainSchema))).toMatchObject({
+      type: 'json_schema',
+      json_schema: { strict: true },
+    });
+    expect(buildResponseFormatForProvider(inputs('voight', 'z-ai/glm-5.4', recordSchema))).toEqual({ type: 'json_object' });
+  });
+
   it('anthropic + a model with the JSON output format (Sonnet 4.6) -> marker with route json_schema', () => {
     const rf = buildResponseFormatForProvider(
       inputs('anthropic', 'claude-sonnet-4-6', plainSchema),
@@ -193,7 +201,7 @@ describe('buildResponseFormatForProvider', () => {
 });
 
 it.each([
-  ['openai', true], ['bf16', true], ['openrouter', true], ['opper', true], ['gemini', true], ['ollama', true],
+  ['openai', true], ['bf16', true], ['voight', true], ['openrouter', true], ['opper', true], ['gemini', true], ['ollama', true],
   ['mistral', true], ['xai', true], ['venice', true],
   // No JSON mode, or one that depends on the vendor behind a gateway.
   ['anthropic', false], ['requesty', false], ['groq', false], ['together', false], ['minimax', false], ['gemini-cli', false],

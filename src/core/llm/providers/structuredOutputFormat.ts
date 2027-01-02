@@ -12,6 +12,7 @@
  *                  or degrades to `json_object` when the schema is not strict-compatible)
  *   - bf16       → response_format: { type: 'json_schema', json_schema: {...} }
  *                  (same strict schema normalization and `json_object` fallback as openai)
+ *   - voight     → same as openai
  *   - anthropic  → a marker carrying one object schema and its route
  *                  ({@link AnthropicStructuredOutputMarker}): the native JSON
  *                  output format (`output_config.format`) on every model that
@@ -274,6 +275,7 @@ export function buildResponseFormat(
   switch (input.provider) {
     case 'openai':
     case 'bf16':
+    case 'voight':
       return canUseStrictJsonSchema(jsonSchema)
         ? {
             type: 'json_schema',

@@ -472,7 +472,7 @@ describe('the evaluation call on the cheap default of the detected provider', ()
   /** Every variable auto-detection reads for a text model. */
   const DETECTED = [
     'OPENROUTER_API_KEY', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'GEMINI_API_KEY', 'GROQ_API_KEY', 'TOGETHER_API_KEY',
-    'MISTRAL_API_KEY', 'XAI_API_KEY', 'VENICE_API_KEY', 'REQUESTY_API_KEY', 'MINIMAX_API_KEY', 'OPPER_API_KEY',
+    'MISTRAL_API_KEY', 'XAI_API_KEY', 'VENICE_API_KEY', 'REQUESTY_API_KEY', 'MINIMAX_API_KEY', 'OPPER_API_KEY', 'VOIGHT_API_KEY',
     'OLLAMA_BASE_URL',
   ];
 

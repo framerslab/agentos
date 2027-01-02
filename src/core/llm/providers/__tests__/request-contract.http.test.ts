@@ -14,6 +14,7 @@ import { OllamaProvider } from '../implementations/OllamaProvider';
 import { OpenAIProvider } from '../implementations/OpenAIProvider';
 import { OpenRouterProvider } from '../implementations/OpenRouterProvider';
 import { OpperProvider } from '../implementations/OpperProvider';
+import { VoightProvider } from '../implementations/VoightProvider';
 import { RequestyProvider } from '../implementations/RequestyProvider';
 import { TogetherProvider } from '../implementations/TogetherProvider';
 import { VeniceProvider } from '../implementations/VeniceProvider';
@@ -93,7 +94,7 @@ let stub: ProviderStub;
 const realWait = backoff.waitForRetry;
 const retries: Record<string, unknown>[] = [];
 beforeAll(async () => {
-  stub = await startProviderStub({ 'GET /models': { json: { data: [] } }, 'GET /': { json: {} } });
+  stub = await startProviderStub({ 'GET /models': { json: { data: [] } }, 'GET /key': { json: { data: {} } }, 'GET /': { json: {} } });
 });
 afterAll(() => stub.close());
 beforeEach(() => {
@@ -399,6 +400,7 @@ describe.each<[string, () => IProvider]>([
   ['Venice', () => new VeniceProvider()],
   ['bf16.ai', () => new BF16Provider()],
   ['Opper', () => new OpperProvider()],
+  ['Voight', () => new VoightProvider()],
   ['LiteLLM', () => new LiteLLMProvider()],
   ['MiniMax', () => new MiniMaxProvider()],
 ])('%s', (_name, make) => {
